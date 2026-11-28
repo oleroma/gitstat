@@ -13,7 +13,7 @@
 
 use super::{
     Palette, StatusView, filter_key, fold, mode_text, prs_block, refresh, remote_problem_row, rim,
-    rim_width, section_color, section_text, section_tint, status_color, tip, title_bar, titles,
+    Chips, rim_width, section_color, section_text, section_tint, status_color, tip, title_bar, titles,
     tone_counts,
 };
 use crate::config::Section;
@@ -383,7 +383,7 @@ impl PanelScene {
                 Part::fill(
                     Key::Tint(sec.section),
                     sh(heading.rect),
-                    section_tint(sec.section, &p),
+                    section_tint(sec.color),
                 )
                 .clipped(),
             );
@@ -831,22 +831,25 @@ impl StatusView {
         // The sections, each with its heading and its rows unless folded;
         // the GitHub repos with no clone come last.
         let sorted = state.sorted_for_panel();
-        let (bad, good): (Vec<&RepoStatus>, Vec<&RepoStatus>) =
-            sorted.into_iter().partition(|s| !s.is_synced());
+        let categories = state.config.categories();
+        let grouped = state.categorized(sorted, crate::state::unix_now());
         let remote = state.sorted(&state.remote_statuses);
         let no_remote = remote.is_empty();
         let mut sections = Vec::new();
         let mut index = 0;
-        for (section, repos) in [
-            (Section::NeedsYou, bad),
-            (Section::Synced, good),
-            (Section::GithubOnly, remote),
-        ] {
+        let listed = grouped
+            .into_iter()
+            .enumerate()
+            .filter(|(i, _)| categories[*i].panel)
+            .map(|(i, repos)| (Section::Category(i as u8), repos))
+            .chain([(Section::GithubOnly, remote)]);
+        for (section, repos) in listed {
             if repos.is_empty() {
                 continue;
             }
             let n = repos.len();
-            let color = section_color(section, &p);
+            let color = section_color(section, &categories, &p);
+            let words = section_text(section, &categories, n, Chips::of(&repos));
             let open = !state.folded(section);
             let tooltip = match section {
                 Section::GithubOnly => Some(vec![
@@ -855,10 +858,9 @@ impl StatusView {
                 ]),
                 _ => None,
             };
-            let id = match section {
-                Section::NeedsYou => "needs-you",
-                Section::Synced => "synced",
-                _ => "remote",
+            let id: ElementId = match section {
+                Section::Category(i) => ("category", i as usize).into(),
+                _ => "remote".into(),
             };
             let slot = hit(id, true, &p)
                 .when_some(tooltip, |d, lines| d.tooltip(tip(lines, &p)))
@@ -904,7 +906,7 @@ impl StatusView {
                 count: n,
                 open,
                 color,
-                words: section_text(section, n).into(),
+                words: words.into(),
                 slot: Some(slot),
                 rows,
             });

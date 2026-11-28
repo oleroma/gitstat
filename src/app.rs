@@ -637,7 +637,10 @@ fn on_action(action: TrayAction, cx: &mut App) -> bool {
         ),
         TrayAction::SetFloatOpacity(opacity) => change_setting(|c| c.float.opacity = opacity, cx),
         TrayAction::SetFloatRecent(days) => change_setting(|c| c.float.recent_days = days, cx),
-        TrayAction::Fold(section) => change_setting(|c| c.folds.toggle(section), cx),
+        TrayAction::Fold(section) => change_setting(|c| c.toggle_fold(section), cx),
+        TrayAction::SetCategories(categories) => {
+            change_setting(|c| c.categories = categories, cx)
+        }
         TrayAction::SetInterval(minutes) => change_setting(|c| c.interval_minutes = minutes, cx),
         TrayAction::SetDepth(depth) => change_setting(|c| c.depth = depth, cx),
         TrayAction::SetFolders(path, more) => change_setting(
