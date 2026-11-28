@@ -639,7 +639,35 @@ fn on_action(action: TrayAction, cx: &mut App) -> bool {
         TrayAction::SetFloatRecent(days) => change_setting(|c| c.float.recent_days = days, cx),
         TrayAction::Fold(section) => change_setting(|c| c.toggle_fold(section), cx),
         TrayAction::SetCategories(categories) => {
-            change_setting(|c| c.categories = categories, cx)
+            // A category pinned to the floating view again brings back
+            // the repos in it that were taken out of the view.
+            let back: Vec<String> = {
+                let s = cx.global::<Ui>().state.read(cx);
+                let old = s.config.categories();
+                let now = crate::state::unix_now();
+                categories
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, c)| c.float && !old.get(*i).is_some_and(|o| o.float))
+                    .flat_map(|(_, c)| {
+                        s.statuses
+                            .iter()
+                            .filter(|r| s.picks(c, r, now))
+                            .map(AppState::listed_name)
+                            .collect::<Vec<_>>()
+                    })
+                    .collect()
+            };
+            change_setting(
+                |c| {
+                    c.categories = categories;
+                    let out = |name: &String| back.iter().any(|b| crate::config::same_name(b, name));
+                    c.float.hidden.retain(|h| !out(h));
+                    c.float.taken_out.retain(|k, _| !out(k));
+                },
+                cx,
+            );
+            overlay::sync(cx);
         }
         TrayAction::SetInterval(minutes) => change_setting(|c| c.interval_minutes = minutes, cx),
         TrayAction::SetDepth(depth) => change_setting(|c| c.depth = depth, cx),
