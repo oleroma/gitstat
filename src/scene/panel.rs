@@ -410,7 +410,7 @@ mod tests {
             buttons: 3,
             sections: vec![
                 SectionSpec {
-                    section: Section::NeedsYou,
+                    section: Section::Category(0),
                     count: 3,
                     arrow: e(9.0),
                     rows: Some(vec![
@@ -428,7 +428,7 @@ mod tests {
                     ]),
                 },
                 SectionSpec {
-                    section: Section::Synced,
+                    section: Section::Category(1),
                     count: 12,
                     arrow: e(9.0),
                     rows: None,

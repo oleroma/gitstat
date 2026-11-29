@@ -89,6 +89,8 @@ pub enum BadgeNumber {
     PullRequestsForYou,
     /// Open pull requests whose review is asked of you.
     ReviewRequests,
+    /// The repos in one of the categories, by its place in the list.
+    Category(u8),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -331,6 +333,9 @@ pub struct Config {
     /// Which sections of the repo list are folded, in the panel and the
     /// big window alike.
     pub folds: Folds,
+    /// The categories the cloned repos are sorted into; empty for the
+    /// two there were before them (see [`Config::categories`]).
+    pub categories: Vec<Category>,
     /// Repos gitstat leaves out entirely, by name as gitstat shows it
     /// (`dev\gitstat\build\src`, or `owner/name` for one only on GitHub).
     /// `*` matches any run of characters, `/` and `\` are the same, and
@@ -363,15 +368,17 @@ pub struct NotifyConfig {
 #[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Section {
-    /// Repos with something to do: dirty, ahead, behind, erroring.
-    NeedsYou,
-    Synced,
+    /// One of the categories the cloned repos are sorted into, by its
+    /// place in the list.
+    Category(u8),
     PullRequests,
     /// The GitHub repos with no clone here.
     GithubOnly,
 }
 
-/// Each section folded (true) or open.
+/// Each section folded (true) or open. The categories keep their own;
+/// `needs_you` and `synced` are from before them, and fold the two
+/// categories they become until those are changed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Folds {
@@ -392,32 +399,198 @@ impl Default for Folds {
     }
 }
 
+/// What a category picks a repo by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Filter {
+    /// Dirty, ahead, behind, no upstream, erroring or mid-operation.
+    Unsynced,
+    /// All in sync.
+    Synced,
+    /// Uncommitted changes.
+    Dirty,
+    /// Commits to push, on its branch or another.
+    Ahead,
+    /// Commits to pull.
+    Behind,
+    /// Its branch tracks nothing.
+    NoUpstream,
+    /// Its status or its fetch failed.
+    Erroring,
+    /// On another branch than its default one, or on no branch.
+    OffTrunk,
+    /// Work kept in stashes.
+    Stashes,
+    /// Open pull requests.
+    PullRequests,
+    /// Pull requests that need you: a review asked of you, failing
+    /// checks, conflicts or requested changes.
+    PullRequestsForYou,
+    /// A review asked of you.
+    ReviewRequests,
+    /// Worked on or committed to within the category's `days`.
+    Active,
+    /// Nothing committed for longer than the category's `days`.
+    Quiet,
+}
+
+/// Every filter, in the order Settings offers them, with its words.
 #[cfg_attr(not(windows), allow(dead_code))]
-impl Folds {
-    pub fn folded(&self, section: Section) -> bool {
-        *self.field(section)
+pub const FILTERS: [(Filter, &str); 14] = [
+    (Filter::Unsynced, "Unsynced"),
+    (Filter::Synced, "Synced"),
+    (Filter::Dirty, "Uncommitted changes"),
+    (Filter::Ahead, "To push"),
+    (Filter::Behind, "To pull"),
+    (Filter::NoUpstream, "No upstream"),
+    (Filter::Erroring, "Erroring"),
+    (Filter::OffTrunk, "Off the default branch"),
+    (Filter::Stashes, "Stashes"),
+    (Filter::PullRequests, "Open pull requests"),
+    (Filter::PullRequestsForYou, "Pull requests needing you"),
+    (Filter::ReviewRequests, "Reviews asked of you"),
+    (Filter::Active, "Active lately"),
+    (Filter::Quiet, "Quiet for a while"),
+];
+
+/// A category's colour: its heading's words, its wash and its spine.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Tone {
+    Red,
+    Amber,
+    Green,
+    #[default]
+    Blue,
+    Purple,
+    Grey,
+}
+
+/// Every tone, in the order Settings offers them.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub const TONES: [(Tone, &str); 6] = [
+    (Tone::Red, "Red"),
+    (Tone::Amber, "Amber"),
+    (Tone::Green, "Green"),
+    (Tone::Blue, "Blue"),
+    (Tone::Purple, "Purple"),
+    (Tone::Grey, "Grey"),
+];
+
+/// A group of the cloned repos with one collapse bar: those its filters
+/// pick. Each repo is in the first category that picks it, top to
+/// bottom; one with no filter picks every repo left.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Category {
+    pub label: String,
+    pub filters: Vec<Filter>,
+    /// A repo must pass every filter, rather than any one of them.
+    pub all: bool,
+    pub tone: Tone,
+    /// How many days `active` and `quiet` look back.
+    pub days: f64,
+    pub folded: bool,
+    /// Shown in the panel, and in the big window.
+    pub panel: bool,
+    pub window: bool,
+    /// Its repos are in the floating view, after the pinned ones.
+    pub float: bool,
+}
+
+impl Default for Category {
+    fn default() -> Self {
+        Self {
+            label: "New category".into(),
+            filters: Vec::new(),
+            all: false,
+            tone: Tone::Blue,
+            days: 7.0,
+            folded: false,
+            panel: true,
+            window: true,
+            float: false,
+        }
+    }
+}
+
+impl Category {
+    /// What there was before categories: the repos that need you, then
+    /// the synced ones, folded as `folds` says.
+    pub fn defaults(folds: &Folds) -> Vec<Category> {
+        vec![
+            Category {
+                label: "need you".into(),
+                filters: vec![Filter::Unsynced],
+                tone: Tone::Red,
+                folded: folds.needs_you,
+                ..Default::default()
+            },
+            Category {
+                label: "synced".into(),
+                filters: Vec::new(),
+                tone: Tone::Green,
+                folded: folds.synced,
+                ..Default::default()
+            },
+        ]
     }
 
-    pub fn toggle(&mut self, section: Section) {
-        let f = self.field_mut(section);
-        *f = !*f;
+    /// The mark before its heading's count.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn glyph(&self) -> &'static str {
+        match self.tone {
+            Tone::Red => "●",
+            Tone::Amber => "▲",
+            Tone::Green => "✓",
+            Tone::Blue | Tone::Purple => "◆",
+            Tone::Grey => "○",
+        }
     }
+}
 
-    fn field(&self, section: Section) -> &bool {
-        match section {
-            Section::NeedsYou => &self.needs_you,
-            Section::Synced => &self.synced,
-            Section::PullRequests => &self.pull_requests,
-            Section::GithubOnly => &self.github_only,
+impl Config {
+    /// The categories the cloned repos are sorted into: the configured
+    /// ones, or the two there were before categories.
+    pub fn categories(&self) -> Vec<Category> {
+        if self.categories.is_empty() {
+            Category::defaults(&self.folds)
+        } else {
+            self.categories.clone()
         }
     }
 
-    fn field_mut(&mut self, section: Section) -> &mut bool {
+    /// The categories to change: from here on config.json keeps them.
+    pub fn categories_mut(&mut self) -> &mut Vec<Category> {
+        if self.categories.is_empty() {
+            self.categories = Category::defaults(&self.folds);
+        }
+        &mut self.categories
+    }
+
+    /// Whether `section` is folded, in the panel and the big window alike.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn folded(&self, section: Section) -> bool {
         match section {
-            Section::NeedsYou => &mut self.needs_you,
-            Section::Synced => &mut self.synced,
-            Section::PullRequests => &mut self.pull_requests,
-            Section::GithubOnly => &mut self.github_only,
+            Section::Category(i) => self
+                .categories()
+                .get(i as usize)
+                .is_some_and(|c| c.folded),
+            Section::PullRequests => self.folds.pull_requests,
+            Section::GithubOnly => self.folds.github_only,
+        }
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn toggle_fold(&mut self, section: Section) {
+        match section {
+            Section::Category(i) => {
+                if let Some(c) = self.categories_mut().get_mut(i as usize) {
+                    c.folded = !c.folded;
+                }
+            }
+            Section::PullRequests => self.folds.pull_requests = !self.folds.pull_requests,
+            Section::GithubOnly => self.folds.github_only = !self.folds.github_only,
         }
     }
 }
@@ -448,6 +621,7 @@ impl Default for Config {
             record_frames: false,
             flip_frames: String::new(),
             folds: Folds::default(),
+            categories: Vec::new(),
             ignore: Vec::new(),
             notify: NotifyConfig::default(),
         }
@@ -1084,19 +1258,37 @@ mod tests {
     #[test]
     fn folds_default_and_toggle_one_section() {
         let parse = |text: &str| serde_json::from_str::<Config>(text);
-        let f = parse("{}").unwrap().folds;
-        assert!(!f.folded(Section::NeedsYou) && f.folded(Section::Synced));
-        assert!(!f.folded(Section::PullRequests) && f.folded(Section::GithubOnly));
-        let f = parse(r#"{ "folds": { "synced": false } }"#).unwrap().folds;
-        assert!(!f.folded(Section::Synced) && f.folded(Section::GithubOnly));
-        let mut g = f;
-        g.toggle(Section::NeedsYou);
-        assert!(g.folded(Section::NeedsYou));
+        let c = parse("{}").unwrap();
+        let (need, synced) = (Section::Category(0), Section::Category(1));
+        assert!(!c.folded(need) && c.folded(synced));
+        assert!(!c.folded(Section::PullRequests) && c.folded(Section::GithubOnly));
+        let c = parse(r#"{ "folds": { "synced": false } }"#).unwrap();
+        assert!(!c.folded(synced) && c.folded(Section::GithubOnly));
+        let mut g = c.clone();
+        g.toggle_fold(need);
+        assert!(g.folded(need));
         assert_eq!(
-            [Section::Synced, Section::PullRequests, Section::GithubOnly].map(|s| g.folded(s)),
-            [Section::Synced, Section::PullRequests, Section::GithubOnly].map(|s| f.folded(s)),
+            [synced, Section::PullRequests, Section::GithubOnly].map(|s| g.folded(s)),
+            [synced, Section::PullRequests, Section::GithubOnly].map(|s| c.folded(s)),
         );
+        // Changed once, the categories are kept as they are.
+        assert_eq!(g.categories.len(), 2);
+        assert_eq!(g.categories[0].label, "need you");
     }
+
+    #[test]
+    fn categories_read_and_badge_counts_one() {
+        let c: Config = serde_json::from_str(
+            r#"{ "categories": [ { "label": "Ship", "filters": ["ahead", "dirty"], "all": true, "float": true } ],
+                 "badge_number": { "category": 0 } }"#,
+        )
+        .unwrap();
+        let cat = &c.categories()[0];
+        assert_eq!(cat.filters, vec![Filter::Ahead, Filter::Dirty]);
+        assert!(cat.all && cat.float && cat.panel && cat.window);
+        assert_eq!(c.badge_number, BadgeNumber::Category(0));
+    }
+
 
     #[test]
     fn github_repos_default_on() {

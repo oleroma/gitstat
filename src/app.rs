@@ -67,7 +67,7 @@ impl Shared {
     fn start_monitor(&self, slot: usize, config: Config) -> Monitor {
         let tx = self.monitor_input.clone();
         Monitor::start_slot(self.config_file.clone(), slot, Some(config), move |u| {
-            let _ = tx.unbounded_send(Input::Monitor(slot, u));
+            let _ = tx.unbounded_send(Input::Monitor(slot, Box::new(u)));
         })
     }
 }
@@ -156,7 +156,7 @@ pub fn run(config_file: PathBuf, self_test: Option<PathBuf>) {
 
         let monitor_tx = tx.clone();
         let monitor = Monitor::start_slot(config_file.clone(), 0, Some(cfg.clone()), move |u| {
-            let _ = monitor_tx.unbounded_send(Input::Monitor(0, u));
+            let _ = monitor_tx.unbounded_send(Input::Monitor(0, Box::new(u)));
         });
         let icons_tx = tx.clone();
         let icons = folder_icons::Worker::start(config::data_dir(), move |skips| {
@@ -242,6 +242,7 @@ fn handle_batch(batch: Vec<Input>, cx: &mut App) -> bool {
     for input in batch {
         match input {
             Input::Monitor(slot, update) => {
+                let update = *update;
                 // A monitor being shut down for a folder no longer watched.
                 if slot >= cx.global::<Shared>().monitors.len() {
                     continue;
@@ -637,7 +638,38 @@ fn on_action(action: TrayAction, cx: &mut App) -> bool {
         ),
         TrayAction::SetFloatOpacity(opacity) => change_setting(|c| c.float.opacity = opacity, cx),
         TrayAction::SetFloatRecent(days) => change_setting(|c| c.float.recent_days = days, cx),
-        TrayAction::Fold(section) => change_setting(|c| c.folds.toggle(section), cx),
+        TrayAction::Fold(section) => change_setting(|c| c.toggle_fold(section), cx),
+        TrayAction::SetCategories(categories) => {
+            // A category pinned to the floating view again brings back
+            // the repos in it that were taken out of the view.
+            let back: Vec<String> = {
+                let s = cx.global::<Ui>().state.read(cx);
+                let old = s.config.categories();
+                let now = crate::state::unix_now();
+                categories
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, c)| c.float && !old.get(*i).is_some_and(|o| o.float))
+                    .flat_map(|(_, c)| {
+                        s.statuses
+                            .iter()
+                            .filter(|r| s.picks(c, r, now))
+                            .map(AppState::listed_name)
+                            .collect::<Vec<_>>()
+                    })
+                    .collect()
+            };
+            change_setting(
+                |c| {
+                    c.categories = categories;
+                    let out = |name: &String| back.iter().any(|b| crate::config::same_name(b, name));
+                    c.float.hidden.retain(|h| !out(h));
+                    c.float.taken_out.retain(|k, _| !out(k));
+                },
+                cx,
+            );
+            overlay::sync(cx);
+        }
         TrayAction::SetInterval(minutes) => change_setting(|c| c.interval_minutes = minutes, cx),
         TrayAction::SetDepth(depth) => change_setting(|c| c.depth = depth, cx),
         TrayAction::SetFolders(path, more) => change_setting(
