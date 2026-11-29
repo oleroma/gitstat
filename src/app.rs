@@ -67,7 +67,7 @@ impl Shared {
     fn start_monitor(&self, slot: usize, config: Config) -> Monitor {
         let tx = self.monitor_input.clone();
         Monitor::start_slot(self.config_file.clone(), slot, Some(config), move |u| {
-            let _ = tx.unbounded_send(Input::Monitor(slot, u));
+            let _ = tx.unbounded_send(Input::Monitor(slot, Box::new(u)));
         })
     }
 }
@@ -156,7 +156,7 @@ pub fn run(config_file: PathBuf, self_test: Option<PathBuf>) {
 
         let monitor_tx = tx.clone();
         let monitor = Monitor::start_slot(config_file.clone(), 0, Some(cfg.clone()), move |u| {
-            let _ = monitor_tx.unbounded_send(Input::Monitor(0, u));
+            let _ = monitor_tx.unbounded_send(Input::Monitor(0, Box::new(u)));
         });
         let icons_tx = tx.clone();
         let icons = folder_icons::Worker::start(config::data_dir(), move |skips| {
@@ -242,6 +242,7 @@ fn handle_batch(batch: Vec<Input>, cx: &mut App) -> bool {
     for input in batch {
         match input {
             Input::Monitor(slot, update) => {
+                let update = *update;
                 // A monitor being shut down for a folder no longer watched.
                 if slot >= cx.global::<Shared>().monitors.len() {
                     continue;

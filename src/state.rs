@@ -731,7 +731,7 @@ pub enum Input {
     Tray(tray_icon::TrayIconEvent),
     Menu(tray_icon::menu::MenuEvent),
     /// A monitor's update, with the slot of the folder it watches.
-    Monitor(usize, crate::monitor::Update),
+    Monitor(usize, Box<crate::monitor::Update>),
     /// A click on the badge.
     Overlay,
     /// The badge was asked to grow into the floating view, or back.
@@ -751,6 +751,13 @@ pub enum Input {
     NewBuild,
     /// A change made in the settings window.
     Action(crate::tray::TrayAction),
+}
+
+/// Now, Unix seconds.
+pub fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
 }
 
 #[cfg(test)]
@@ -1150,11 +1157,4 @@ mod tests {
         s.has_result = false;
         assert_eq!(s.badge(), Badge::Checking);
     }
-}
-
-/// Now, Unix seconds.
-pub fn unix_now() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() as i64)
 }
