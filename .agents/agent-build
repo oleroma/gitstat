@@ -180,6 +180,7 @@ build_pc() {
   commit="$(git rev-parse --short=7 HEAD)"
   guard_workflow_change
   guard_other_build "$SHA"
+  warn_own_checks
 
   # An Android repo: say at once whether the phone is on adb, so Olex can connect it while this
   # builds. The install runs after the build, so a phone connected by then still gets it.
@@ -367,6 +368,7 @@ prepare_away() {
   guard_workflow_change
   guard_other_build "$(git rev-parse HEAD)"
   warn_unbuilt "$(git rev-parse HEAD)"
+  warn_own_checks
 }
 
 build_ci() {

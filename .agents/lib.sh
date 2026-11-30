@@ -49,6 +49,27 @@ cleanup() { :; }
 # exit, after the result is printed. Its failure never changes the result.
 report() { :; }
 
+# next_step <word>: the agent's next step after this script's result <word>, printed as the
+# result's "next:" line (AGENTS.md "How agents work"). Nothing for "done": the summary says it.
+next_step() {
+  case "$SCRIPT_NAME:$1" in
+    *:failed) echo "Read the log, explain to Olex, stop." ;;
+    agent-start:other-agent) echo "Another feature holds the repo. If your task changes only files no build uses, run agent-start --continue <name>. Otherwise make no branch or edits: work out the task, ask Olex what you need, then whether to wait for that feature to merge or send the task to its thread." ;;
+    *:checks-failed) echo "Fix it, commit (agent-commit), and run the same build or check again." ;;
+    *:cancelled) echo "Olex stopped the build in its window: wait for him." ;;
+    *:other-build) echo "Tell Olex which build of which feature it would replace. If he says go on, build again with --replace." ;;
+    *:workflow-change) echo "Olex tests pipeline changes himself: tell him what changed and how to test it, and don't run it. agent-merge accepts it without a build." ;;
+    *:conflicts) echo "Resolve them, then run $SCRIPT_NAME again." ;;
+    agent-merge:needs-testing) echo "Build again (step 3); once Olex says it still works, run agent-merge again." ;;
+    agent-merge:not-built) echo "Build it (step 3). If Olex said to merge without a build, run agent-merge --unbuilt instead." ;;
+    agent-merge:needs-checks) echo "Run agent-check auto <branch> --pc-online|--pc-offline (or pc, ci, cloud where Olex said so), then agent-merge again." ;;
+    agent-merge:stuck) echo "Show Olex the files, ask what to do, stop." ;;
+    *:stuck) echo "Tell Olex what keeps failing, stop." ;;
+    *:no-build) echo "Nothing to build or publish in a library repo: run the full checks (agent-check) instead." ;;
+    *:use-pc) echo "Hand the feature's PC session the command above (.agents/docs/pc.md)." ;;
+  esac
+}
+
 # finish <word> [summary line...]: print the result and exit.
 finish() {
   set +x
@@ -62,6 +83,9 @@ finish() {
   fi
   out="result: $word"
   if [ $# -gt 0 ]; then out="$out"$'\n'"$(printf '%s\n' "$@")"; fi
+  local next
+  next="$(next_step "$word")"
+  if [ -n "$next" ]; then out="$out"$'\n'"next: $next"; fi
   out="$out"$'\n'"log: $LOG_FILE"
   printf '%s\n' "$out"
   printf '%s\n' "$out" >&3
@@ -468,7 +492,7 @@ checks_failed() {
   finish checks-failed "$@"
 }
 
-# pick_mode <branch> <pc state>: for "auto", where step 3 builds (AGENTS.md step 1): a private repo
+# pick_mode <branch> <pc state>: for "auto", where step 3 builds (AGENTS.md step 3): a private repo
 # (one with .agents/hooks/cloud-setup) with the PC online ends "use-pc"; everything else runs in CI.
 # A library repo (no build hook) never uses the PC: the cloud session when it has cloud-setup, else CI.
 # <pc state> is --pc-online or --pc-offline, from the agent's device list.
@@ -487,7 +511,7 @@ pick_mode() {
   MODE=ci
 }
 
-# Olex tests changes to the pipeline himself (AGENTS.md, "Scripts and hooks"), so a branch that
+# Olex tests changes to the pipeline himself (.agents/docs/pipeline.md), so a branch that
 # changes only pipeline files or documentation since main isn't built.
 
 # pipeline_file <path>: true for a file no build uses: the pipeline (.agents/, .github/workflows/),
@@ -518,6 +542,19 @@ only_pipeline_changes() {
   while IFS= read -r f; do
     pipeline_file "$f" || return 1
   done <<<"$CHANGES"
+}
+
+# warn_own_checks: a ⚠️ status line when the branch changed its own checks (the quick-test,
+# full-check or build hook) since main: the builds and checks run the branch's own hooks, so Olex
+# should look at that change. A branch that changed only pipeline files isn't built anyway.
+warn_own_checks() {
+  local f hooks=""
+  branch_changes
+  while IFS= read -r f; do
+    case "$f" in .agents/hooks/quick-test | .agents/hooks/full-check | .agents/hooks/build) hooks+=" ${f##*/}" ;; esac
+  done <<<"$CHANGES"
+  [ -n "$hooks" ] || return 0
+  status "⚠️ This branch changes its own checks (${hooks# }): they run as changed. Look at that change before trusting a pass."
 }
 
 # Sets BRANCH to the current branch, or stops if it isn't a feature branch.

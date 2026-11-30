@@ -26,6 +26,7 @@ if [ "$MODE" = ci ] || [ "$MODE" = cloud ]; then
   git checkout "$BRANCH" && git merge --ff-only "origin/$BRANCH" || die "Couldn't check out $BRANCH."
   require_feature_branch
   count_rounds "$BRANCH"
+  warn_own_checks
   sha="$(git rev-parse HEAD)"
   if checked "$sha"; then status "✅ Full checks already passed at ${sha:0:7}."; finish done "The full checks already passed at ${sha:0:7}."; fi
   # In the cloud session, cloud-publish.yml marks the commit checked (cloud_publish), since the
@@ -70,6 +71,7 @@ fi
 
 report() { report_pr "PC full checks" "$@"; }
 count_rounds "${AGENT_BRANCH:-}"
+warn_own_checks
 take_lock "$(git rev-parse --short=7 HEAD)"
 cleanup() { release_lock; }
 

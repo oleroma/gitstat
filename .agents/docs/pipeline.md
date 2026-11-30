@@ -1,0 +1,23 @@
+# The pipeline
+
+Read this before changing hooks, workflows, build numbers or releases.
+
+## Scripts and hooks
+- The scripts in `.agents/` are the same in every repo. When an agent finds a problem in them, the shared rules or its repo's workflows, it suggests a fix to Olex. Olex tests such changes himself: the agent pushes them and says what changed and how to test it, without running them.
+- Each repo's hooks in `.agents/hooks/` are its only repo-specific part of the pipeline. They are pipeline, not code: a branch that changes only hooks (with other pipeline files or docs) isn't built. An agent may change them when its task changes how the repo builds or tests, and says so in its summary. A branch that changes its own checks along with code gets a ⚠️ line on every build, since its builds run its changed hooks.
+  - `quick-test`: the quick tests, run before every build.
+  - `full-check`: the slower checks, run once per feature before the merge, or when Olex says "check", by `agent-check`. Every repo has one, and it doesn't repeat the quick tests.
+  - `build`: builds the repo and prints `build-file: <path> <version>` per build file (path relative to the repo). Several build files share one version, made from `BUILD_NUMBER`. A library repo has none (`.agents/docs/modules.md`).
+  - Optionally `latest-exclude`: file patterns, one per line, for parts that stay on the build pre-releases but never go on the `latest` release.
+  - Optionally `cloud-setup`: sourced by `agent-build cloud` and `agent-check cloud`. It sets the session up (such as the Android SDK, and the signing key from the cloud environment's variables). Only a repo with it can build in the cloud.
+  - Optionally `install`: run on the PC after a build with the build id and file paths. It installs the build files that aren't APKs and prints `note: <text>` lines for the summary. It never starts or restarts an app; a running app updates itself from `<exe>.new`.
+- `.github/workflows/fallback.yml` builds in CI (`agent-build ci`) and, with `checks`, runs the full checks (`agent-check ci`).
+- `.github/workflows/cloud-publish.yml` publishes a cloud session's build, or marks its full checks passed, since a cloud session can't write tags, releases or commit statuses. The session hands it the files on a `cloud-results/<n>` branch, which the run deletes. It uses about a minute of CI.
+- `.github/workflows/cache.yml` keeps `main`'s build caches warm after each push to `main`.
+
+## Build numbers and releases
+- Every build gets the repo's next build number, pushed as a `build/<n>` tag by `.agents/build-number`, and is published as a pre-release on that tag, so Obtainium on the phone can install an APK. The version is the hand-bumped version name plus the number, `<name>-<n>` (or `0.1.<n>` where the name holds it), and Android's `versionCode` is the number. A repo may start its count at the number in `.agents/hooks/first-build-number`.
+- Only the newest build, the newest build on `main` and the newest build of each open PR are kept: in CI (`prune.yml`), after each push to `main` and daily, `.agents/update-latest` first copies main's newest files to the `latest` release ("Development build", shown as Latest), then `.agents/prune-releases` deletes the other builds' tags and pre-releases. Their commits stay, so an old build can be made again.
+- `agent-publish` builds `main` in CI with every part and puts its files on `latest`. `latest` can lag `main` after a merge without a new build until the next publish.
+- `agent-merge --unbuilt` lists the merge in `.agents/unbuilt`; every build warns about it with a ⚠️ line until a later feature's build covers it, and that feature's merge removes it.
+- When bumping Gradle, run `./gradlew wrapper --gradle-version <v> --gradle-distribution-sha256-sum <sum>`, with the sum from gradle.org, so the wrapper keeps checking its download.
