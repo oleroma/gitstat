@@ -407,6 +407,10 @@ for arg in "$@"; do
   esac
 done
 
+# A library repo (no build hook, such as modules) makes no build: its tests are its full checks.
+[ -f "$WORKTREE/.agents/hooks/build" ] ||
+  finish no-build "This repo has no build (no .agents/hooks/build): its tests are the full checks. Run agent-check (step 5)."
+
 if [ "$MODE" = auto ]; then
   [ -n "$BRANCH" ] || die "$USAGE"
   pick_mode "$BRANCH" "$PC_STATE"

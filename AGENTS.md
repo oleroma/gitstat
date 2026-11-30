@@ -25,6 +25,7 @@
 | `needs-checks` | `agent-merge` | The branch is built but hasn't had its full checks: run `agent-check` (step 5), then `agent-merge` again |
 | `stuck` | `agent-merge` | Show Olex the files, ask what to do, stop |
 | `stuck` | `agent-build`, `agent-check` | The third failed round in a row: tell Olex what keeps failing, stop |
+| `no-build` | `agent-build`, `agent-publish` | A library repo (no `build` hook, such as modules): nothing to build or publish. Run the full checks (step 5) instead |
 | `use-pc` | `agent-build`, `agent-check` | The feature builds on the PC: hand the PC session the command the result names (step 3) |
 
 ## Steps
@@ -95,6 +96,11 @@ When Olex says "wdyt", give your honest opinion.
 - `.github/workflows/fallback.yml` is the PC build's fallback, started by `agent-build ci`, and with `checks` the PC's full checks' fallback, started by `agent-check ci`. Every build, PC or CI, publishes its build files as a pre-release on its `build/<n>` tag, so Obtainium on the phone can install an APK; a PC build also installs on the phone when it's reachable.
 - `.github/workflows/cloud-publish.yml` publishes a cloud session's build, or marks its full checks passed, since a cloud session can't write tags, releases or commit statuses. The session hands it the files on a `cloud-results/<n>` branch, which the run deletes.
 - `.github/workflows/cache.yml` keeps `main`'s build caches warm after each push to `main`.
+
+## Shared modules
+- Code two or more apps share lives in the private `oleroma/modules` repo, one folder per module, each with a spec, shared test cases and a Kotlin and/or Rust implementation. An app gets a new module version only through the PR that modules opens in it for each release, named after the module and version; build, test and merge it like a feature.
+- Never edit a module's copy inside an app (its folder's README says so). When a feature needs a module changed, tell Olex: the change is made in modules, released, and comes back through that PR.
+- modules is a library repo: it has no `build` hook, so it makes no builds. `agent-build` ends `no-build`, and the full checks (`agent-check`) are its test before the merge. Its own rules are below its end marker.
 
 ## Builds
 - Everything made by building, testing or running the program (outputs, logs, screenshots, caches, downloads) goes in the repo's gitignored `build/` folder, nowhere else in the repo. Leave files other tools keep in the repo (such as `.delta/` and `.gitstat/`) alone.

@@ -98,6 +98,7 @@ merge_into_main() {
 build_line() {
   local c b body where
   if [ "$UNBUILT" = 1 ]; then echo "⚠️ Not built: listed in .agents/unbuilt."; return 0; fi
+  if [ ! -f "$WORKTREE/.agents/hooks/build" ]; then echo "✅ No build: library repo, full checks passed."; return 0; fi
   c="$(last_built)"
   if [ -z "$c" ]; then echo "🔧 Not built: pipeline or docs changes only."; return 0; fi
   b="$(newest_build_tag "$c")"
@@ -193,7 +194,7 @@ fi
 # A branch that changed only pipeline files or documentation since main needs no build or full
 # checks, and neither do such commits after the branch's last build: Olex tests pipeline changes
 # himself (lib.sh only_pipeline_changes, built_but_pipeline).
-[ "$UNBUILT" = 1 ] || built has_build || only_pipeline_changes || built_but_pipeline has_build || finish not-built "$(git rev-parse --short HEAD) has no published build (a PC build's upload may still be running)." \
+[ "$UNBUILT" = 1 ] || [ ! -f "$WORKTREE/.agents/hooks/build" ] || built has_build || only_pipeline_changes || built_but_pipeline has_build || finish not-built "$(git rev-parse --short HEAD) has no published build (a PC build's upload may still be running)." \
   "Build it (step 3) and have Olex test it, then run agent-merge again."
 # Builds don't run the full checks: they run once before the merge (agent-check), or earlier when
 # Olex says "check"; a check of this same commit counts.

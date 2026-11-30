@@ -470,12 +470,17 @@ checks_failed() {
 
 # pick_mode <branch> <pc state>: for "auto", where step 3 builds (AGENTS.md step 1): a private repo
 # (one with .agents/hooks/cloud-setup) with the PC online ends "use-pc"; everything else runs in CI.
+# A library repo (no build hook) never uses the PC: the cloud session when it has cloud-setup, else CI.
 # <pc state> is --pc-online or --pc-offline, from the agent's device list.
 pick_mode() {
   case "$2" in
     --pc-online | --pc-offline) ;;
     *) die "auto needs --pc-online or --pc-offline: the PC is online when your device list shows its folder with Remote Control state \"served\"." ;;
   esac
+  if [ ! -f "$WORKTREE/.agents/hooks/build" ]; then
+    if [ -f "$WORKTREE/.agents/hooks/cloud-setup" ]; then MODE=cloud; else MODE=ci; fi
+    return 0
+  fi
   if [ "$2" = --pc-online ] && [ -f "$WORKTREE/.agents/hooks/cloud-setup" ]; then
     finish use-pc "This feature builds on the PC: hand the PC session \"bash .agents/$SCRIPT_NAME pc $1\"."
   fi

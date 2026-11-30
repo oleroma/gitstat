@@ -12,6 +12,7 @@ git fetch -q origin main
   die "Check out main at origin/main first (git checkout main && git pull --ff-only)."
 BRANCH=main
 sha="$(git rev-parse HEAD)"
+[ -f "$WORKTREE/.agents/hooks/build" ] || finish no-build "This repo has no build to publish (no .agents/hooks/build)."
 
 if ! run_fallback; then
   status "❌$(what_emoji) Publishing main failed in CI: [CI run]($RUN_URL)"
