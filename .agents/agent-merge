@@ -72,14 +72,24 @@ merge_into_main() {
   if [ "$UNBUILT" = 1 ]; then title=(-f "commit_title=Merge pull request #$n from $BRANCH (unbuilt)"); fi
   gh api -X PUT "repos/$SLUG/pulls/$n/merge" -f merge_method=merge "${title[@]}" >/dev/null ||
     die "GitHub refused to merge PR #$n, most likely because main moved meanwhile. Run agent-merge again."
-  rm -f "$attempts_file" "$files_file"
+  local old rules=()
+  old="$(cat "$rules_file")"
+  rm -f "$attempts_file" "$files_file" "$rules_file"
   if [ "$UNBUILT" = 1 ]; then
     status "🔀 Merged $BRANCH, not built: [PR #$n](https://github.com/$SLUG/pull/$n)"
-    finish done "Merged $BRANCH into main unbuilt: https://github.com/$SLUG/pull/$n" \
-      "Listed in .agents/unbuilt: every build warns about it until a later feature's build covers it." "The feature branch is kept."
+  else
+    status "🔀 Merged $BRANCH: [PR #$n](https://github.com/$SLUG/pull/$n)"
   fi
-  status "🔀 Merged $BRANCH: [PR #$n](https://github.com/$SLUG/pull/$n)"
-  finish done "Merged $BRANCH into main: https://github.com/$SLUG/pull/$n" "The feature branch is kept."
+  # The rules changed on main since this feature started (origin/main is main before this merge).
+  if ! git diff --quiet "$old" origin/main -- AGENTS.md; then
+    status "❓ The rules changed on main since this feature started ([changes](https://github.com/$SLUG/compare/${old:0:7}...$(git rev-parse --short=7 origin/main))). Switch to them?"
+    rules=("rules-changed: AGENTS.md changed on main since ${old:0:7}. Refresh the rules copy only when Olex says yes.")
+  fi
+  if [ "$UNBUILT" = 1 ]; then
+    finish done "Merged $BRANCH into main unbuilt: https://github.com/$SLUG/pull/$n" \
+      "Listed in .agents/unbuilt: every build warns about it until a later feature's build covers it." "The feature branch is kept." "${rules[@]}"
+  fi
+  finish done "Merged $BRANCH into main: https://github.com/$SLUG/pull/$n" "The feature branch is kept." "${rules[@]}"
 }
 
 # has_build <sha>: true if <sha> was built (its build/<n> pre-release has files). Passed full checks
@@ -134,6 +144,11 @@ built_but_pipeline() {
 }
 
 git fetch origin
+
+# The main this feature started from, kept in .git until the merge, even when an earlier run of
+# agent-merge already took in a newer main: the merge says when AGENTS.md changed since.
+rules_file="$attempts_file.rules"
+[ -s "$rules_file" ] || git merge-base HEAD origin/main >"$rules_file"
 
 # A merge is in progress: this is the run after the agent resolved conflicts.
 if [ -f "$(git rev-parse --git-path MERGE_HEAD)" ]; then
