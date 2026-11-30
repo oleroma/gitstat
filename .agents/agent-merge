@@ -80,6 +80,7 @@ merge_into_main() {
   else
     status "🔀 Merged $BRANCH: [PR #$n](https://github.com/$SLUG/pull/$n)"
   fi
+  status "$(build_line)"
   # The rules changed on main since this feature started (origin/main is main before this merge).
   if ! git diff --quiet "$old" origin/main -- AGENTS.md; then
     status "❓ The rules changed on main since this feature started ([changes](https://github.com/$SLUG/compare/${old:0:7}...$(git rev-parse --short=7 origin/main))). Switch to them?"
@@ -90,6 +91,23 @@ merge_into_main() {
       "Listed in .agents/unbuilt: every build warns about it until a later feature's build covers it." "The feature branch is kept." "${rules[@]}"
   fi
   finish done "Merged $BRANCH into main: https://github.com/$SLUG/pull/$n" "The feature branch is kept." "${rules[@]}"
+}
+
+# build_line: the end report's build line (AGENTS.md step 5): where the branch's last build ran and
+# what it built, with its link, or why there's none.
+build_line() {
+  local c b body where
+  if [ "$UNBUILT" = 1 ]; then echo "⚠️ Not built: listed in .agents/unbuilt."; return 0; fi
+  c="$(last_built)"
+  if [ -z "$c" ]; then echo "🔧 Not built: pipeline or docs changes only."; return 0; fi
+  b="$(newest_build_tag "$c")"
+  body="$(gh api "repos/$SLUG/releases/tags/build/$b" --jq .body 2>/dev/null || true)"
+  case "$body" in
+    *"PC build of"*) where=🖥️ ;;
+    *"Cloud build of"*) where=⛅ ;;
+    *) where=☁️ ;;
+  esac
+  echo "🔨$where$(what_emoji) [Build $b](https://github.com/$SLUG/releases/tag/build/$b) · 📦 published"
 }
 
 # has_build <sha>: true if <sha> was built (its build/<n> pre-release has files). Passed full checks
@@ -180,7 +198,7 @@ fi
 # Builds don't run the full checks: they run once before the merge (agent-check), or earlier when
 # Olex says "check"; a check of this same commit counts.
 [ "$UNBUILT" = 1 ] || built checked || only_pipeline_changes || built_but_pipeline checked || finish needs-checks "$(git rev-parse --short HEAD) is built but hasn't had its full checks." \
-  "Run them on the PC: agent-check pc $BRANCH (when the PC is offline: agent-check ci $BRANCH), then run agent-merge again."
+  "Run them with agent-check auto $BRANCH --pc-online|--pc-offline (AGENTS.md step 5), then run agent-merge again."
 
 # main hasn't moved since the branch last took it in.
 if git merge-base --is-ancestor origin/main HEAD; then

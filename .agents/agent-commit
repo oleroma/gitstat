@@ -1,12 +1,17 @@
 #!/usr/bin/env bash
 # Step 2: commit all changes with the agent's message and push.
-# Usage: .agents/agent-commit "<message>"
+# Usage: .agents/agent-commit [--other] "<message>"
+#   --other: work unrelated to the feature; the message gets "Other: " in front, and release notes
+#   list it under "Other features".
 source "$(dirname "$0")/lib.sh"
 cd "$WORKTREE"
 require_feature_branch
 
+other=0
+if [ "${1:-}" = --other ]; then other=1; shift; fi
 message="${1:-}"
-[ -n "$message" ] || die "Usage: agent-commit \"<message>\""
+[ -n "$message" ] || die "Usage: agent-commit [--other] \"<message>\""
+if [ "$other" = 1 ]; then message="Other: ${message#Other: }"; fi
 
 stage_all
 staged="$(git diff --cached --name-only)"

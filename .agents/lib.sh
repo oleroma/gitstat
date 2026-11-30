@@ -65,6 +65,7 @@ finish() {
   out="$out"$'\n'"log: $LOG_FILE"
   printf '%s\n' "$out"
   printf '%s\n' "$out" >&3
+  if [ "$word" = done ] && [ -n "${ROUNDS_FILE:-}" ]; then rm -f "$ROUNDS_FILE"; fi
   report "$out" || true
   case "$word" in
     done) exit 0 ;;
@@ -416,6 +417,69 @@ show_branch() {
     NOTES+=("Couldn't check out $branch.")
   fi
   release_lock
+}
+
+# run_hook <name> <out> [args...]: runs the repo's .agents/hooks/<name> with its output (stdout and
+# stderr) in <out>, then adds <out> to the log. When it fails, TAIL holds its last 30 lines for the
+# result, so the agent rarely needs the log.
+TAIL=()
+run_hook() {
+  local name="$1" out="$2" rc=0
+  shift 2
+  bash "$WORKTREE/.agents/hooks/$name" "$@" >"$out" 2>&1 || rc=$?
+  cat "$out"
+  TAIL=()
+  if [ "$rc" != 0 ]; then mapfile -t TAIL < <(echo "Last lines of $name:"; tail -n 30 "$out" | sed 's/^/  /'); fi
+  return "$rc"
+}
+
+# ci_tail <run>: sets TAIL to the last 30 lines up to the first error of each failed job of CI run <run>.
+ci_tail() {
+  local id
+  TAIL=()
+  while read -r id; do
+    [ -n "$id" ] || continue
+    mapfile -t -O "${#TAIL[@]}" TAIL < <(echo "Last lines of failed job $id:"
+      gh api "repos/$SLUG/actions/jobs/$id/logs" 2>/dev/null | sed -E 's/^\xEF\xBB\xBF//; s/^[0-9T:.-]+Z //' |
+        awk '/^##\[error\]/ { print; exit } !/^##\[(group|endgroup)\]/ { print }' | tail -n 31 | sed 's/^/  /')
+  done < <(gh api "repos/$SLUG/actions/runs/$1/jobs" --jq '.jobs[] | select(.conclusion == "failure") | .id' 2>/dev/null)
+}
+
+# Failed rounds in a row, per branch, counted in .git (so per PC or cloud session) by agent-build
+# and agent-check: the third ends "stuck" instead of "checks-failed", and a "done" starts over.
+ROUNDS_FILE=""
+# count_rounds <branch>: counts this run's result for <branch> (nothing without a branch).
+count_rounds() {
+  [ -n "$1" ] || return 0
+  ROUNDS_FILE="$(git -C "$WORKTREE" rev-parse --path-format=absolute --git-path "agent-failed-rounds-${1//\//-}")"
+}
+
+# checks_failed <summary line...>: finishes checks-failed, or stuck on the third failed round in a row.
+checks_failed() {
+  local n=0
+  if [ -n "$ROUNDS_FILE" ]; then
+    n=$(( $(cat "$ROUNDS_FILE" 2>/dev/null || echo 0) + 1 ))
+    echo "$n" >"$ROUNDS_FILE"
+  fi
+  if [ "$n" -ge 3 ]; then
+    status "🧱 Failed $n rounds in a row: stopped."
+    finish stuck "$@" "Failed $n rounds in a row: tell Olex what keeps failing and stop."
+  fi
+  finish checks-failed "$@"
+}
+
+# pick_mode <branch> <pc state>: for "auto", where step 3 builds (AGENTS.md step 1): a private repo
+# (one with .agents/hooks/cloud-setup) with the PC online ends "use-pc"; everything else runs in CI.
+# <pc state> is --pc-online or --pc-offline, from the agent's device list.
+pick_mode() {
+  case "$2" in
+    --pc-online | --pc-offline) ;;
+    *) die "auto needs --pc-online or --pc-offline: the PC is online when your device list shows its folder with Remote Control state \"served\"." ;;
+  esac
+  if [ "$2" = --pc-online ] && [ -f "$WORKTREE/.agents/hooks/cloud-setup" ]; then
+    finish use-pc "This feature builds on the PC: hand the PC session \"bash .agents/$SCRIPT_NAME pc $1\"."
+  fi
+  MODE=ci
 }
 
 # Olex tests changes to the pipeline himself (AGENTS.md, "Scripts and hooks"), so a branch that
