@@ -11,8 +11,9 @@
 # files or documentation: Olex tests those himself. Only Olex passes --force to build anyway.
 # Usage:
 #   .agents/agent-build pc <branch> [--replace] [--force]   on the PC, in D:\dev\<repo>: checks out <branch> there and builds it
-#   .agents/agent-build ci <branch> [--replace] [--force]   in the cloud: checks out <branch>, builds it in CI,
-#                                                           or in the cloud session itself while main's .agents/away-builds says cloud
+#   .agents/agent-build ci <branch> [--replace] [--force]   in the cloud: checks out <branch>, builds it in CI
+#   .agents/agent-build cloud <branch> [--replace] [--force]   in the cloud: checks out <branch>, builds it in the
+#                                                           cloud session itself (repos with a cloud-setup hook)
 # Without <branch> it builds what's checked out where it runs.
 source "$(dirname "$0")/lib.sh"
 cd "$WORKTREE"
@@ -312,12 +313,14 @@ build_pc() {
   finish done "${summary[@]}"
 }
 
-# build_cloud: builds in this cloud session instead of CI, while main's .agents/away-builds says
-# cloud (away_builds), to save CI minutes. The repo's cloud-setup hook sets the session up (SDK,
+# build_cloud: builds in this cloud session instead of CI, to save CI minutes (private repos, which
+# have a cloud-setup hook). The hook sets the session up (SDK,
 # signing key); quick tests and build run here, and cloud-publish.yml publishes the files as the
 # usual build/<n> pre-release (cloud_publish), since a cloud session can't.
 build_cloud() {
   local what commit sha out_file="$BUILD_DIR/logs/build-output.txt" version="" files=() names=() url
+  [ -f "$HOOKS/cloud-setup" ] || die "This repo doesn't build in the cloud session (no .agents/hooks/cloud-setup): use agent-build ci."
+  prepare_away
   what="$(what_emoji)"
   sha="$(git rev-parse HEAD)"
   commit="${sha:0:7}"
@@ -354,7 +357,9 @@ build_cloud() {
   finish done "${summary[@]}"
 }
 
-build_ci() {
+# prepare_away: what a CI or cloud build checks first: the branch is pushed, it changed more than
+# pipeline files, it doesn't replace another feature's build under test.
+prepare_away() {
   require_feature_branch
   git fetch origin "$BRANCH"
   [ "$(git rev-parse HEAD)" = "$(git rev-parse "origin/$BRANCH")" ] ||
@@ -362,7 +367,10 @@ build_ci() {
   guard_workflow_change
   guard_other_build "$(git rev-parse HEAD)"
   warn_unbuilt "$(git rev-parse HEAD)"
-  if [ "$(away_builds)" = cloud ]; then build_cloud; fi
+}
+
+build_ci() {
+  prepare_away
 
   # The run does what a PC build does: quick tests, build, publish. run_fallback shows the
   # release links as soon as the build is published. The full checks run before the merge.
@@ -380,7 +388,7 @@ build_ci() {
   finish done "${summary[@]}"
 }
 
-USAGE="Usage: agent-build pc|ci <branch> [--replace] [--force]"
+USAGE="Usage: agent-build pc|ci|cloud <branch> [--replace] [--force]"
 REPLACE=0
 FORCE=0
 BRANCH=""
@@ -406,9 +414,9 @@ if [ -n "$BRANCH" ]; then
       checkout_branch "$BRANCH"
       AGENTS_DIR="" run_from_copy agent-build pc "${FLAGS[@]}"
       ;;
-    ci)
+    ci | cloud)
       git checkout "$BRANCH" && git merge --ff-only "origin/$BRANCH" || die "Couldn't check out $BRANCH."
-      exec bash "$WORKTREE/.agents/agent-build" ci "${FLAGS[@]}" >&3 2>&3 3>&-
+      exec bash "$WORKTREE/.agents/agent-build" "$MODE" "${FLAGS[@]}" >&3 2>&3 3>&-
       ;;
   esac
 fi
@@ -416,5 +424,6 @@ fi
 case "$MODE" in
   pc) build_pc ;;
   ci) build_ci ;;
+  cloud) build_cloud ;;
   *) die "$USAGE" ;;
 esac

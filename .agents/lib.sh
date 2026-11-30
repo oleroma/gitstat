@@ -246,19 +246,6 @@ mark_checked() {
   gh api -X POST "repos/$SLUG/statuses/$1" -f state=success -f context=full-check -f description="$2" >/dev/null
 }
 
-# away_builds: where builds and full checks run while the PC is off: "cloud" (this cloud session,
-# agent-build cloud) when main's .agents/away-builds says cloud and the repo has a cloud-setup
-# hook, else "ci". Read from main, so a switch applies to open branches at once.
-away_builds() {
-  git -C "$WORKTREE" fetch -q origin main || true
-  if [ "$(git -C "$WORKTREE" show origin/main:.agents/away-builds 2>/dev/null | tr -dc a-z)" = cloud ] &&
-    [ -f "$WORKTREE/.agents/hooks/cloud-setup" ]; then
-    echo cloud
-  else
-    echo ci
-  fi
-}
-
 # cloud_publish <id> <kind> [file...]: hands a cloud session's build (kind build, with its files)
 # or passed full checks (kind check) to cloud-publish.yml, which does the GitHub writes a cloud
 # session can't: the build/<n> tag, the pre-release, the commit statuses. Pushes a commit on top

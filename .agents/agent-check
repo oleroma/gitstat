@@ -2,28 +2,30 @@
 # Before the merge (step 5), or when Olex says "check": runs the full checks (the full-check
 # hook) once on <branch>'s newest commit and marks the commit checked for agent-merge. Builds
 # don't run them. On the PC it checks out <branch> in the repo and posts its result on the feature's PR, like
-# agent-build pc; in CI it runs fallback.yml with checks only, or, while main's .agents/away-builds
-# says cloud, runs them in the cloud session itself.
+# agent-build pc; in CI it runs fallback.yml with checks only; in the cloud session (repos with a
+# cloud-setup hook) it runs them there.
 # Usage:
 #   .agents/agent-check pc <branch>   on the PC, in D:\dev\<repo>
-#   .agents/agent-check ci <branch>   in the cloud
+#   .agents/agent-check ci <branch>   in the cloud, in CI
+#   .agents/agent-check cloud <branch>   in the cloud session itself
 source "$(dirname "$0")/lib.sh"
 cd "$WORKTREE"
 
-USAGE="Usage: agent-check pc|ci <branch>"
+USAGE="Usage: agent-check pc|ci|cloud <branch>"
 MODE="${1:-}"
 BRANCH="${2:-}"
 
-if [ "$MODE" = ci ]; then
+if [ "$MODE" = ci ] || [ "$MODE" = cloud ]; then
   [ -n "$BRANCH" ] || die "$USAGE"
   git fetch origin "$BRANCH" || die "Couldn't fetch $BRANCH."
   git checkout "$BRANCH" && git merge --ff-only "origin/$BRANCH" || die "Couldn't check out $BRANCH."
   require_feature_branch
   sha="$(git rev-parse HEAD)"
   if checked "$sha"; then status "✅ Full checks already passed at ${sha:0:7}."; finish done "The full checks already passed at ${sha:0:7}."; fi
-  # While main's .agents/away-builds says cloud, the checks run in this cloud session, and
-  # cloud-publish.yml marks the commit checked (cloud_publish), since a cloud session can't.
-  if [ "$(away_builds)" = cloud ]; then
+  # In the cloud session, cloud-publish.yml marks the commit checked (cloud_publish), since the
+  # session can't.
+  if [ "$MODE" = cloud ]; then
+    [ -f "$WORKTREE/.agents/hooks/cloud-setup" ] || die "This repo doesn't run in the cloud session (no .agents/hooks/cloud-setup): use agent-check ci."
     [ -f "$WORKTREE/.github/workflows/cloud-publish.yml" ] ||
       die "This branch has no .github/workflows/cloud-publish.yml: merge main into it, then run agent-check again."
     status "🔎 Running the full checks in the cloud session (CI minutes saved)."
