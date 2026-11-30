@@ -391,6 +391,33 @@ checkout_branch() {
   git -C "$MAIN_REPO" fetch -q origin main:main 2>/dev/null || true
 }
 
+# show_branch <sha>: checks out, in the repo, the open feature branch whose build is commit <sha>,
+# as a PC build does, so the PC has the feature being tested. Skipped, with a note in NOTES, while a
+# PC build or check has the lock or tracked files have changes.
+show_branch() {
+  local branch dirty
+  branch="$(gh api "repos/$SLUG/commits/$1/pulls" \
+    --jq '[.[] | select(.state == "open" and .base.ref == "main")][0].head.ref // empty')" || return 0
+  [ -n "$branch" ] || return 0
+  if ! (set -C; echo "$$ ${MAIN_REPO##*/} $branch" >"$LOCK") 2>/dev/null; then
+    NOTES+=("$branch not checked out: a PC build or check is running.")
+    return 0
+  fi
+  dirty="$(git -C "$MAIN_REPO" status --porcelain --untracked-files=no)"
+  if [ -n "$dirty" ]; then
+    release_lock
+    NOTES+=("$branch not checked out: $MAIN_REPO has changes.")
+    return 0
+  fi
+  if git -C "$MAIN_REPO" fetch origin "$branch" && git -C "$MAIN_REPO" checkout --detach "origin/$branch"; then
+    git -C "$MAIN_REPO" fetch -q origin main:main 2>/dev/null || true
+    status "🖥️ $branch checked out on the PC."
+  else
+    NOTES+=("Couldn't check out $branch.")
+  fi
+  release_lock
+}
+
 # Olex tests changes to the pipeline himself (AGENTS.md, "Scripts and hooks"), so a branch that
 # changes only pipeline files or documentation since main isn't built.
 
