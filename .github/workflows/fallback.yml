@@ -54,20 +54,23 @@ jobs:
         run: |
           set -o pipefail
           bash .agents/hooks/build | tee "$RUNNER_TEMP/build.out"
-          file="$(sed -n 's/^build-file: \([^ ]*\) .*/\1/p' "$RUNNER_TEMP/build.out" | head -n 1)"
-          echo "file=$file" >> "$GITHUB_OUTPUT"
+          # Every build file goes on the pre-release (such as gitstat.exe and the phone APK); they share one version.
+          tr -d '\r' <"$RUNNER_TEMP/build.out" | sed -n 's/^build-file: \([^ ]*\) .*/\1/p' >"$RUNNER_TEMP/build-files"
+          test -s "$RUNNER_TEMP/build-files"
           echo "version=$(tr -d '\r' <"$RUNNER_TEMP/build.out" | sed -n 's/^build-file: [^ ]* \([^ ]*\)$/\1/p' | head -n 1)" >> "$GITHUB_OUTPUT"
-          echo "$(basename "$file")  SHA-256 \`$(sha256sum "$file" | cut -d' ' -f1)\`" >> "$GITHUB_STEP_SUMMARY"
+          while IFS= read -r file; do
+            echo "$(basename "$file")  SHA-256 \`$(sha256sum "$file" | cut -d' ' -f1)\`" >> "$GITHUB_STEP_SUMMARY"
+          done <"$RUNNER_TEMP/build-files"
 
       - name: Publish the build
         if: ${{ !inputs.checks }}
         env:
           GH_TOKEN: ${{ github.token }}
-          FILE: ${{ steps.build.outputs.file }}
           VERSION: ${{ steps.build.outputs.version }}
-        run: >-
-          gh release create "build/$BUILD_NUMBER" "$FILE" --verify-tag --prerelease
-          --title "$VERSION" --notes "$(bash .agents/release-notes "$GITHUB_SHA" "$BUILD_NUMBER" "CI fallback build of $GITHUB_REF_NAME ($GITHUB_SHA)")"
+        run: |
+          mapfile -t files <"$RUNNER_TEMP/build-files"
+          gh release create "build/$BUILD_NUMBER" "${files[@]}" --verify-tag --prerelease \
+            --title "$VERSION" --notes "$(bash .agents/release-notes "$GITHUB_SHA" "$BUILD_NUMBER" "CI fallback build of $GITHUB_REF_NAME ($GITHUB_SHA)")"
 
       - name: Full checks
         if: ${{ inputs.checks }}
