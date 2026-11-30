@@ -3,7 +3,8 @@
 # Run it on its own to install without building.
 # Usage: .agents/agent-install [<version>-<commit> | <n>]   on the PC, in D:\dev\<repo>
 #   no argument: the newest build; <version>-<commit>: that build from build/builds/;
-#   <n>: build n (a CI build too), downloaded from its build/<n> pre-release if not in build/builds/
+#   <n>: build n (a CI build too), downloaded from its build/<n> pre-release if not in build/builds/;
+#   a build of an open feature also checks out that feature's branch in the repo, as a PC build does
 # Installs each APK on the phone (in place, never a downgrade), then runs the repo's
 # install hook, if it has one, for the other build files and any setup after an install.
 # For each APK it couldn't install (no phone reachable, or the install failed), it prints
@@ -28,6 +29,8 @@ fi
 # A build number: find it in build/builds/, or download it from its pre-release.
 n="${build_id#build/}"
 if [[ "$n" =~ ^[0-9]+$ ]]; then
+  # It may check out another commit below (show_branch): go on from a copy of the scripts.
+  run_from_copy agent-install "$@"
   title="$(gh api "repos/$SLUG/releases/tags/build/$n" --jq .name)" || die "No build/$n pre-release."
   # The title becomes a folder name below: without "/" it stays inside build/builds/.
   [[ "$title" =~ ^[A-Za-z0-9._+-]+$ ]] || die "build/$n has an odd title: $title"
@@ -38,6 +41,7 @@ if [[ "$n" =~ ^[0-9]+$ ]]; then
     gh release download "build/$n" -R "$SLUG" -D "$BUILD_DIR/builds/$build_id" ||
       { rm -rf "$BUILD_DIR/builds/$build_id"; die "Couldn't download the files of build/$n."; }
   fi
+  show_branch "$sha"
 fi
 dir="$BUILD_DIR/builds/$build_id"
 [ -d "$dir" ] || die "No build $build_id in build/builds/. Builds there: $(ls -1 "$BUILD_DIR/builds" 2>/dev/null | tr '\n' ' ')"
