@@ -14,8 +14,8 @@
 #   .agents/agent-build ci <branch> [--replace] [--force]   in the cloud: checks out <branch>, builds it in CI
 #   .agents/agent-build cloud <branch> [--replace] [--force]   in the cloud: checks out <branch>, builds it in the
 #                                                           cloud session itself (repos with a cloud-setup hook)
-#   .agents/agent-build auto <branch> --pc-online|--pc-offline   in the cloud: builds in CI, or ends "use-pc"
-#                                                           when the feature builds on the PC (lib.sh pick_mode)
+#   .agents/agent-build auto <branch> --pc-online|--pc-offline   in the cloud: ends "use-pc", or "pc-offline"
+#                                                           when the PC is off (lib.sh pick_mode)
 # Without <branch> it builds what's checked out where it runs.
 source "$(dirname "$0")/lib.sh"
 cd "$WORKTREE"

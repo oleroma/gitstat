@@ -8,7 +8,7 @@
 #   .agents/agent-check pc <branch>   on the PC, in D:\dev\<repo>
 #   .agents/agent-check ci <branch>   in the cloud, in CI
 #   .agents/agent-check cloud <branch>   in the cloud session itself
-#   .agents/agent-check auto <branch> --pc-online|--pc-offline   in CI, or ends "use-pc" (lib.sh pick_mode)
+#   .agents/agent-check auto <branch> --pc-online|--pc-offline   ends "use-pc", or "pc-offline" (lib.sh pick_mode)
 source "$(dirname "$0")/lib.sh"
 cd "$WORKTREE"
 

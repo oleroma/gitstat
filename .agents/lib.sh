@@ -67,6 +67,7 @@ next_step() {
     *:stuck) echo "Tell Olex what keeps failing, stop." ;;
     *:no-build) echo "Nothing to build or publish in a library repo: run the full checks (agent-check) instead." ;;
     *:use-pc) echo "Hand the feature's PC session the command above (.agents/docs/pc.md)." ;;
+    *:pc-offline) echo "Tell Olex the PC is offline and wait for it. Run it with ci or cloud instead only when he says so." ;;
   esac
 }
 
@@ -492,23 +493,16 @@ checks_failed() {
   finish checks-failed "$@"
 }
 
-# pick_mode <branch> <pc state>: for "auto", where step 3 builds (AGENTS.md step 3): a private repo
-# (one with .agents/hooks/cloud-setup) with the PC online ends "use-pc"; everything else runs in CI.
-# A library repo (no build hook) checks on the PC too; offline, in the cloud session when it has
-# cloud-setup, else CI. <pc state> is --pc-online or --pc-offline, from the agent's device list.
+# pick_mode <branch> <pc state>: for "auto" (AGENTS.md step 3): everything runs on the PC, so with
+# the PC online it ends "use-pc", and offline "pc-offline": nothing runs until the PC is back, or
+# until Olex asks for CI or the cloud. <pc state> is --pc-online or --pc-offline, from the agent's
+# device list. <branch> is empty for agent-publish.
 pick_mode() {
   case "$2" in
-    --pc-online | --pc-offline) ;;
+    --pc-online) finish use-pc "This runs on the PC: hand the PC session \"bash .agents/$SCRIPT_NAME pc${1:+ $1}\"." ;;
+    --pc-offline) finish pc-offline "The PC is offline, so nothing ran." ;;
     *) die "auto needs --pc-online or --pc-offline: the PC is online when your device list shows its folder with Remote Control state \"served\"." ;;
   esac
-  if [ ! -f "$WORKTREE/.agents/hooks/build" ] && [ "$2" = --pc-offline ]; then
-    if [ -f "$WORKTREE/.agents/hooks/cloud-setup" ]; then MODE=cloud; else MODE=ci; fi
-    return 0
-  fi
-  if [ "$2" = --pc-online ] && [ -f "$WORKTREE/.agents/hooks/cloud-setup" ]; then
-    finish use-pc "This feature builds on the PC: hand the PC session \"bash .agents/$SCRIPT_NAME pc $1\"."
-  fi
-  MODE=ci
 }
 
 # Olex tests changes to the pipeline himself (.agents/docs/pipeline.md), so a branch that

@@ -13,7 +13,7 @@
 ## Steps
 1. **Start.** Before editing, `bash .agents/agent-start <feature-name>` makes the branch from the latest `main` and opens a draft PR. Subscribe to that PR until it's merged: every build's result shows there.
 2. **Edit.** Write the code, then `bash .agents/agent-commit "<message>"`, with a message that says what changed, such as "Add circular icon mask". Work unrelated to the feature (a bug Olex noticed elsewhere, a small tweak) goes on the open branch too, with `agent-commit --other "<message>"`; release notes list it under "Other features".
-3. **Build.** `bash .agents/agent-build auto <branch> --pc-online` when your device list shows the repo's folder (or `D:\dev`) with Remote Control state `served`, else `--pc-offline`. It builds in CI, or ends `use-pc` when the feature builds on the PC. When Olex says "build on PC", "PC busy" or "CI", or "cloud", use `pc`, `ci` or `cloud` instead of `auto`.
+3. **Build.** `bash .agents/agent-build auto <branch> --pc-online` when your device list shows the repo's folder (or `D:\dev`) with Remote Control state `served`, else `--pc-offline`. Everything runs on the PC: it ends `use-pc`, or `pc-offline` when the PC is off, and then the work waits for it. Only when Olex says "CI" or "cloud" for a feature, use `ci` or `cloud` instead of `auto`.
    - On the PC, a Remote Control session runs the commands you hand it (`.agents/docs/pc.md`). Don't open one before there's a commit to build or a build to install.
    - Run `agent-build` and `agent-install` in the background with output to a file, never through a pipe. Watch the file with the Monitor tool on `tail -F <file>`, filtered to `status:` and `result:`.
    - A branch that changes only files no build uses (pipeline, docs, rules) isn't built: Olex tests those himself.
@@ -35,7 +35,7 @@ When Olex says "sup", reply with one line per piece of current work, the ones th
 
 ## Builds
 - Everything made by building, testing or running the program (outputs, logs, screenshots, caches, downloads) goes in the repo's gitignored `build/` folder. Leave files other tools keep in the repo (such as `.delta/` and `.gitstat/`) alone.
-- Every build is a pre-release on its `build/<n>` tag; Olex can test it once its 📲 or 📦 line shows. When Olex asks to publish, run `bash .agents/agent-publish` with `main` checked out.
+- Every build is a pre-release on its `build/<n>` tag; Olex can test it once its 📲 or 📦 line shows. When Olex asks to publish, run `bash .agents/agent-publish auto --pc-online|--pc-offline` with `main` checked out (`ci` when he says CI).
 - Keep builds fast: caches on and never cleaned, daemons kept running on the PC.
 
 ## Destructive actions
