@@ -330,6 +330,9 @@ pub struct Timelines {
     /// and how wide, logical px.
     ruler_lit: bool,
     ruler_at: (f32, f32),
+    /// The time the last zoom from a tree kept put, and when: marked on
+    /// the ruler for a moment.
+    ruler_pivot: Option<(f64, Instant)>,
     /// Rows the flip closed, to open again with the panel.
     chrono_parked: Vec<PathBuf>,
     /// Which commit each stack's card shows, by its newest commit's id;
@@ -416,6 +419,7 @@ impl Timelines {
             chrono_cards: HashMap::new(),
             ruler_lit: false,
             ruler_at: (0.0, 0.0),
+            ruler_pivot: None,
             chrono_parked: Vec::new(),
             chrono_pick: HashMap::new(),
             chrono_big: None,
@@ -1166,6 +1170,16 @@ impl Timelines {
             .iter()
             .filter_map(|g| g.rows.get(g.shown).copied())
             .collect();
+        // The commit each stack's card shows, by time: Ctrl+wheel on the
+        // tree zooms about the nearest.
+        let leads: Vec<f64> = match &graph {
+            Some(g) => groups
+                .iter()
+                .filter_map(|gr| g.commits.get(*gr.rows.get(gr.shown)?))
+                .map(|c| c.time as f64)
+                .collect(),
+            None => Vec::new(),
+        };
         let painted_groups = groups.clone();
         // With one card expanded, the others' stems fade with them.
         let stem_fades: Vec<f32> = match &graph {
@@ -1455,8 +1469,9 @@ impl Timelines {
         });
         let on_strip = wheel.clone();
         let zoom_entity = this.clone();
-        // On a row open into its chronology the plain wheel zooms its
-        // ruler, and a sideways one (or Shift) pans it.
+        // On a row open into its chronology the wheel scrolls its commits
+        // through time; with Ctrl it zooms the ruler about the commit
+        // shown nearest the mouse, which stays put.
         let on_graph = move |e: &ScrollWheelEvent, cx: &mut App| {
             if !is_open {
                 on_strip(e, cx);
@@ -1465,9 +1480,26 @@ impl Timelines {
             let d = e.delta.pixel_delta(px(STEP * 3.0));
             let (x, y) = (f32::from(d.x), f32::from(d.y));
             cx.stop_propagation();
-            // On the commits the wheel scrolls them through time; the
-            // ruler at the top zooms.
+            let at = strip_bounds
+                .get()
+                .map(|b| f32::from(e.position.x - b.left()));
             zoom_entity.update(cx, |t, cx| {
+                if e.modifiers.control
+                    && y != 0.0
+                    && let Some(at) = at
+                {
+                    let (scale, _) = t.scale(Instant::now());
+                    let width = t.chrono_width;
+                    let near = leads.iter().copied().min_by(|a, b| {
+                        let d = |time: f64| (scale.x(width, time) - at).abs();
+                        d(*a).total_cmp(&d(*b))
+                    });
+                    match near {
+                        Some(time) => t.zoom_about(y / (STEP * 3.0), time, cx),
+                        None => t.zoom(y / (STEP * 3.0), at, width, cx),
+                    }
+                    return;
+                }
                 t.pan_by(if x.abs() > y.abs() { x } else { y }, cx);
             });
         };
@@ -1558,14 +1590,44 @@ impl Timelines {
         }
         let height = open * chrono::RULER;
         let (scale, moving) = t.scale(now);
-        let lit = t.ruler_lit;
+        // The pivot of the last zoom from a tree, fading.
+        let pivot = t.ruler_pivot.and_then(|(time, at)| {
+            let k = progress(at, now, chrono::PIVOT);
+            (k < 1.0).then_some((time, 1.0 - k))
+        });
+        let moving = moving || pivot.is_some();
+        // When the open rows' commits were made, for the band along its
+        // foot.
+        let mut times: Vec<i64> = t
+            .chrono
+            .keys()
+            .filter(|p| t.chrono_open(p))
+            .filter_map(|p| t.slots.get(p)?.graph.as_deref())
+            .flat_map(|g| g.commits.iter().map(|c| c.time))
+            .collect();
+        times.sort_unstable();
+        let marks = RulerMarks {
+            scale,
+            strip: t.chrono_width,
+            times,
+            pivot,
+            lit: t.ruler_lit,
+            t: open,
+            height,
+        };
         let colors = Colors::new(dark, p);
         let (hover, wheel, placed) = (this.clone(), this.clone(), this.clone());
         let painter = canvas(
             move |bounds, window, cx| {
-                // Where it is, for the wheel to zoom about the mouse.
+                // Where its time runs, for the wheel to zoom about the
+                // mouse: over the trees, which start at its left.
                 placed.update(cx, |t, _| {
-                    t.ruler_at = (f32::from(bounds.left()), f32::from(bounds.size.width));
+                    let strip = if t.chrono_width > 0.0 {
+                        t.chrono_width
+                    } else {
+                        f32::from(bounds.size.width)
+                    };
+                    t.ruler_at = (f32::from(bounds.left()), strip);
                 });
                 window.insert_hitbox(bounds, HitboxBehavior::Normal)
             },
@@ -1573,7 +1635,7 @@ impl Timelines {
                 if moving {
                     window.request_animation_frame();
                 }
-                chrono_ruler(bounds, height, scale, open, lit, &colors, window, cx);
+                chrono_ruler(bounds, &marks, &colors, window, cx);
                 window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
                     if phase != DispatchPhase::Bubble {
                         return;
@@ -2384,64 +2446,237 @@ fn wip_at(
     )
 }
 
-/// The time ruler over a row opened into its chronology, `t` of the way
-/// open: ticks and their labels along its top `ruler` px.
-#[allow(clippy::too_many_arguments)]
+/// What the time ruler shows: its scale, how wide the trees under it
+/// are (its time runs over them, its words over their labels), when the
+/// open rows' commits were made (sorted), the pivot of a zoom from a tree
+/// and how much of it is left, whether the mouse is on it, how open it
+/// is, and its height now.
+struct RulerMarks {
+    scale: chrono::Scale,
+    strip: f32,
+    times: Vec<i64>,
+    pivot: Option<(f64, f32)>,
+    lit: bool,
+    t: f32,
+    height: f32,
+}
+
+/// Paints the time ruler: weekends shaded while days show, a tier of
+/// coarse labels (each sticks at the left while its span is in view) and
+/// a tier of fine ticks, where the open rows' commits fall along its
+/// foot, now, the pivot of a zoom from a tree, and beside it, over the
+/// labels, the span in view, a tick's step, and how many commits it holds.
 fn chrono_ruler(
     bounds: Bounds<Pixels>,
-    ruler: f32,
-    scale: chrono::Scale,
-    t: f32,
-    lit: bool,
+    m: &RulerMarks,
     colors: &Colors,
     window: &mut Window,
     _cx: &mut App,
 ) {
-    let (left, right) = (f32::from(bounds.left()), f32::from(bounds.right()));
+    use crate::scene::text::{Align, Look, paint};
     let s = window.scale_factor();
-    if lit {
+    let left = f32::from(bounds.left());
+    let top = f32::from(bounds.top());
+    let strip = if m.strip > 0.0 {
+        m.strip.min(f32::from(bounds.size.width))
+    } else {
+        f32::from(bounds.size.width)
+    };
+    let right = left + strip;
+    let full = f32::from(bounds.right());
+    let scale = m.scale;
+    // The scale's x is from the trees' left end.
+    let x_of = |time: f64| left + scale.x(strip, time);
+    let h = m.height;
+    let k = h / chrono::RULER;
+    let t = if m.lit { m.t } else { m.t * 0.8 };
+    let dev = |v: f32| (v * s).round() as i32;
+    if m.lit {
         // Lit while the mouse is on it: the wheel zooms it.
         window.paint_quad(fill(
-            Bounds::new(bounds.origin, size(bounds.size.width, px(ruler))),
-            colors.ruler.opacity(0.12 * t),
+            Bounds::new(bounds.origin, size(bounds.size.width, px(h))),
+            colors.ruler.opacity(0.10 * t),
         ));
     }
-    let t = if lit { t } else { t * 0.75 };
-    let unit = chrono::unit(scale.spp, 72.0);
-    let from = scale.time(right, left - 80.0);
-    let to = scale.time(right, right);
-    let base = f32::from(bounds.top()) + ruler;
-    let tick = colors.ruler.opacity(0.55 * t);
-    let words = colors.ruler.opacity(t);
-    let look = crate::scene::text::Look::new(11.0, words);
-    // A hair line along its foot.
+    let offset = local_offset();
+    let unit = chrono::unit(scale.spp, 64.0);
+    let from = scale.time(strip, 0.0);
+    let to = scale.time(strip, strip);
+    let clip = Bounds::new(bounds.origin, size(px(strip), px(h)));
+    window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
+        // Weekends, while a day is wide enough to see.
+        if scale.spp * 20.0 < 86_400.0 {
+            let shade = colors.ruler.opacity(0.07 * t);
+            let first = (from.floor() as i64 + offset).div_euclid(86_400);
+            let last = (to.ceil() as i64 + offset).div_euclid(86_400);
+            for day in first..=last.min(first + 400) {
+                if !matches!(chrono::weekday(day), 0 | 6) {
+                    continue;
+                }
+                let a = x_of((day * 86_400 - offset) as f64).max(left);
+                let b = x_of(((day + 1) * 86_400 - offset) as f64).min(right);
+                if b > a {
+                    window.paint_quad(fill(
+                        Bounds::new(point(px(a), px(top)), size(px(b - a), px(h))),
+                        shade,
+                    ));
+                }
+            }
+        }
+        let (fine, coarse) = chrono::tiers(unit, from, to, offset);
+        // The coarse tier: a line down the ruler at each, its label beside
+        // it, the one the view starts inside held at the left until the
+        // next one pushes it off.
+        let big = Look::new(11.0, colors.ruler.opacity(t)).bold();
+        let line = colors.ruler.opacity(0.22 * t);
+        let xs: Vec<f32> = coarse.iter().map(|(c, _)| x_of(*c as f64)).collect();
+        for (i, (_, label)) in coarse.iter().enumerate() {
+            let x = ink::pos(s, xs[i], 1.0);
+            if x >= left && x <= right {
+                ink::line(window, (x, top), (x, top + h), 1.0, line, None);
+            }
+            let next = xs.get(i + 1).copied().unwrap_or(f32::INFINITY);
+            let at = (x + 4.0).max(left + 4.0).min(next - 4.0 - 90.0);
+            if at > right || next < left {
+                continue;
+            }
+            paint(
+                window,
+                &label.clone().into(),
+                &big,
+                (dev(at), dev(top + 3.0 * k)),
+                14.0,
+                None,
+                Align::Left,
+            );
+        }
+        // The fine tier.
+        let small = Look::new(10.5, colors.ruler.opacity(0.85 * t));
+        let tick = colors.ruler.opacity(0.5 * t);
+        let foot = top + 30.0 * k;
+        for (time, label) in fine {
+            let x = ink::pos(s, x_of(time as f64), 1.0);
+            if x < left - 60.0 || x > right {
+                continue;
+            }
+            ink::line(window, (x, foot - 4.0), (x, foot), 1.0, tick, None);
+            paint(
+                window,
+                &label.into(),
+                &small,
+                (dev(x + 3.0), dev(top + 17.0 * k)),
+                13.0,
+                None,
+                Align::Left,
+            );
+        }
+        // Where the commits fall: how many in each few px, as bars along
+        // its foot.
+        let bin = 3.0;
+        let n = (strip / bin).ceil().max(1.0) as usize;
+        let mut counts = vec![0u32; n];
+        let lo = m.times.partition_point(|&c| (c as f64) < from);
+        let hi = m.times.partition_point(|&c| (c as f64) <= to);
+        for &c in &m.times[lo..hi] {
+            let x = scale.x(strip, c as f64);
+            if (0.0..strip).contains(&x) {
+                counts[((x / bin) as usize).min(n - 1)] += 1;
+            }
+        }
+        let most = counts.iter().copied().max().unwrap_or(0).max(1) as f32;
+        let band = 11.0 * k;
+        let base = top + h - 2.0 * k;
+        let dots = colors.ruler.opacity(0.55 * t);
+        for (i, &c) in counts.iter().enumerate() {
+            if c == 0 {
+                continue;
+            }
+            // Even one commit shows; many grow on a gentle curve.
+            let tall = (2.0 + (band - 2.0) * ((c as f32).ln_1p() / most.ln_1p())).round();
+            let x = left + i as f32 * bin;
+            window.paint_quad(fill(
+                Bounds::new(point(px(x), px(base - tall)), size(px(bin - 1.0), px(tall))),
+                dots,
+            ));
+        }
+        // Now, when it is in view.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0.0, |d| d.as_secs_f64());
+        let x = ink::pos(s, x_of(now), 1.0);
+        if x >= left && x <= right {
+            ink::line(
+                window,
+                (x, top),
+                (x, top + h),
+                1.0,
+                colors.unpulled.opacity(0.7 * t),
+                None,
+            );
+        }
+        // The time a zoom from a tree kept put.
+        if let Some((time, left_of)) = m.pivot {
+            let x = ink::pos(s, x_of(time), 1.0);
+            let c = colors.unpushed.opacity(left_of * t);
+            ink::line(window, (x, top), (x, top + h), 1.0, c, None);
+            let tri = 4.0;
+            window.paint_quad(fill(
+                Bounds::new(
+                    point(px(x - tri), px(top + h - 2.0 * tri)),
+                    size(px(2.0 * tri), px(2.0 * tri)),
+                ),
+                c,
+            ));
+        }
+    });
+    // A hair line along its foot, under the trees and their labels both.
     ink::line(
         window,
-        (left, ink::pos(s, base - 0.5, 1.0)),
-        (right, ink::pos(s, base - 0.5, 1.0)),
+        (left, ink::pos(s, top + h - 0.5, 1.0)),
+        (full, ink::pos(s, top + h - 0.5, 1.0)),
         1.0,
-        colors.ruler.opacity(0.18 * t),
+        colors.ruler.opacity(0.2 * t),
         None,
     );
-    for (time, label) in chrono::ticks(unit, from, to, local_offset()) {
-        let x = ink::pos(s, scale.x(right, time as f64), 1.0);
-        if x < left - 80.0 || x > right {
-            continue;
-        }
-        ink::line(window, (x, base - 5.0), (x, base - 0.5), 1.0, tick, None);
-        let at = (
-            ((x + 3.0) * s).round() as i32,
-            ((base - 16.0) * s).round() as i32,
-        );
-        crate::scene::text::paint(
+    // Over the labels: what is in view.
+    if full - right > 40.0 {
+        let x = ink::pos(s, right, 1.0);
+        ink::line(
             window,
-            &label.into(),
-            &look,
-            at,
-            14.0,
+            (x, top),
+            (x, top + h),
+            1.0,
+            colors.ruler.opacity(0.2 * t),
             None,
-            crate::scene::text::Align::Left,
         );
+        let count = m.times.partition_point(|&c| (c as f64) <= to)
+            - m.times.partition_point(|&c| (c as f64) < from);
+        let lines = [
+            (
+                chrono::span_words(from, to, offset),
+                Look::new(11.0, colors.ruler.opacity(t)).bold(),
+            ),
+            (
+                format!(
+                    "tick: {} · {count} commit{}",
+                    chrono::unit_words(unit),
+                    if count == 1 { "" } else { "s" }
+                ),
+                Look::new(10.5, colors.ruler.opacity(0.85 * t)),
+            ),
+        ];
+        let max = dev(full - right - 16.0);
+        for (i, (text, look)) in lines.into_iter().enumerate() {
+            paint(
+                window,
+                &text.into(),
+                &look,
+                (dev(right + 10.0), dev(top + (6.0 + 16.0 * i as f32) * k)),
+                14.0,
+                Some(max),
+                Align::Left,
+            );
+        }
     }
 }
 

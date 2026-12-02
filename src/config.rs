@@ -280,6 +280,12 @@ pub enum Folder {
     Overlaps(PathBuf),
 }
 
+/// The panel's width, logical px, until it is dragged wider or narrower.
+pub const PANEL_WIDTH: f32 = 480.0;
+/// The panel's label column (icon, name, checkout and status), logical px,
+/// until its handle is dragged.
+pub const PANEL_LABEL: f32 = 168.0;
+
 /// `PartialEq` lets the app ignore reloads of its own writes.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -633,8 +639,8 @@ impl Default for Config {
             scroll_together: true,
             flip_animation: true,
             panel_slide_ms: 150,
-            panel_width: crate::scene::panel::WIDTH,
-            panel_label: crate::scene::panel::LABEL,
+            panel_width: PANEL_WIDTH,
+            panel_label: PANEL_LABEL,
             flip_ms: 560,
             record_frames: false,
             flip_frames: String::new(),

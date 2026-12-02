@@ -15,8 +15,12 @@ use gpui::{
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-/// Logical px the time ruler takes above an open row's tree.
-pub const RULER: f32 = 18.0;
+/// Logical px the time ruler under the panel's top bar takes: a tier of
+/// coarse labels (the month or year), a tier of fine ones, and a band
+/// showing where the open rows' commits fall.
+pub const RULER: f32 = 46.0;
+/// How long the mark of the time a zoom keeps put stays on the ruler.
+pub const PIVOT: Duration = Duration::from_millis(700);
 /// How long a row takes to open into its chronology, or close.
 const MORPH: Duration = Duration::from_millis(340);
 /// A wheel step's zoom glides over this long.
@@ -293,7 +297,26 @@ impl Timelines {
         if width <= 0.0 {
             return;
         }
-        self.zoom(notches, f32::from(x) - left, width, cx);
+        // Over the words beside the trees, it zooms about the newest end.
+        let x = (f32::from(x) - left).min(width);
+        self.ruler_pivot = None;
+        self.zoom(notches, x, width, cx);
+    }
+
+    /// Zooms the ruler by `notches` about `time`, which stays where it is
+    /// (the wheel on a tree: about the commit its nearest stack shows).
+    pub(super) fn zoom_about(&mut self, notches: f32, time: f64, cx: &mut Context<Self>) {
+        let width = self.chrono_width;
+        if width <= 0.0 {
+            return;
+        }
+        let at = Scale {
+            spp: self.ruler.spp,
+            pan: self.ruler.pan,
+            anchor: self.ruler.anchor,
+        };
+        self.ruler_pivot = Some((time, Instant::now()));
+        self.zoom(notches, at.x(width, time), width, cx);
     }
 
     /// Zooms the ruler by `notches` of the wheel (up zooms in), keeping the
@@ -1457,6 +1480,99 @@ pub(super) fn ticks(unit: Unit, from: f64, to: f64, offset: i64) -> Vec<(i64, St
     out
 }
 
+/// Ticks on the ruler: each one's time and its label.
+pub(super) type Ticks = Vec<(i64, String)>;
+
+const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+
+/// The weekday of local day `days` from 1970-01-01, 0 for Sunday.
+pub(super) fn weekday(days: i64) -> usize {
+    (days + 4).rem_euclid(7) as usize
+}
+
+/// The ruler's two tiers for fine ticks of `unit` from `from` to `to`
+/// (Unix seconds, local time `offset` seconds ahead of UTC): the fine
+/// ticks, labelled within the coarse ones, and the coarse ones (each
+/// day, month or year), with the one the view starts inside first.
+pub(super) fn tiers(unit: Unit, from: f64, to: f64, offset: i64) -> (Ticks, Ticks) {
+    let fine = ticks(unit, from, to, offset)
+        .into_iter()
+        .map(|(t, _)| {
+            let local = t + offset;
+            let (y, m, d) = civil(local.div_euclid(86_400));
+            let label = match unit {
+                Unit::Minutes(_) | Unit::Hours(_) => {
+                    let secs = local.rem_euclid(86_400);
+                    format!("{:02}:{:02}", secs / 3_600, secs % 3_600 / 60)
+                }
+                Unit::Days(_) => d.to_string(),
+                Unit::Months(_) => MONTHS[(m - 1) as usize].to_string(),
+                Unit::Years(_) => y.to_string(),
+            };
+            (t, label)
+        })
+        .collect();
+    let coarse = match unit {
+        Unit::Minutes(_) | Unit::Hours(_) => Unit::Days(1),
+        Unit::Days(_) => Unit::Months(1),
+        Unit::Months(_) => Unit::Years(1),
+        Unit::Years(_) => return (fine, Vec::new()),
+    };
+    let coarse = ticks(coarse, from - coarse.approx_secs() * 1.1, to, offset)
+        .into_iter()
+        .map(|(t, _)| {
+            let local = t + offset;
+            let days = local.div_euclid(86_400);
+            let (y, m, d) = civil(days);
+            let label = match unit {
+                Unit::Minutes(_) | Unit::Hours(_) => format!(
+                    "{} {} {d}, {y}",
+                    DAYS[weekday(days)],
+                    MONTHS[(m - 1) as usize]
+                ),
+                Unit::Days(_) => format!("{} {y}", MONTHS[(m - 1) as usize]),
+                _ => y.to_string(),
+            };
+            (t, label)
+        })
+        .collect();
+    (fine, coarse)
+}
+
+/// The span from `from` to `to` (Unix seconds, local time `offset`
+/// seconds ahead of UTC) in words: "Mar 12 – Jun 3, 2026".
+pub(super) fn span_words(from: f64, to: f64, offset: i64) -> String {
+    let day = |t: f64| civil((t.floor() as i64 + offset).div_euclid(86_400));
+    let ((y0, m0, d0), (y1, m1, d1)) = (day(from), day(to));
+    let (a, b) = (MONTHS[(m0 - 1) as usize], MONTHS[(m1 - 1) as usize]);
+    if (y0, m0, d0) == (y1, m1, d1) {
+        format!("{a} {d0}, {y0}")
+    } else if y0 == y1 {
+        format!("{a} {d0} – {b} {d1}, {y1}")
+    } else {
+        format!("{a} {d0}, {y0} – {b} {d1}, {y1}")
+    }
+}
+
+/// What one fine tick of `unit` is, in words.
+pub(super) fn unit_words(unit: Unit) -> String {
+    let n = |n: i64, one: &str, many: &str| {
+        if n == 1 {
+            one.to_string()
+        } else {
+            format!("{n} {many}")
+        }
+    };
+    match unit {
+        Unit::Minutes(k) => n(k, "minute", "minutes"),
+        Unit::Hours(k) => n(k, "hour", "hours"),
+        Unit::Days(7) => "week".to_string(),
+        Unit::Days(k) => n(k, "day", "days"),
+        Unit::Months(k) => n(k, "month", "months"),
+        Unit::Years(k) => n(k, "year", "years"),
+    }
+}
+
 /// Seconds local time is ahead of UTC now.
 #[cfg(windows)]
 pub(super) fn local_offset() -> i64 {
@@ -1484,6 +1600,22 @@ pub(super) fn local_offset() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ruler_tiers() {
+        // 2025-12-02 12:00 UTC, an hour ahead locally.
+        let t = 1_764_676_800.0;
+        let (fine, coarse) = tiers(Unit::Days(1), t - 10.0 * 86_400.0, t, 3_600);
+        assert_eq!(fine[0].1, "23");
+        assert_eq!(coarse.last().unwrap().1, "Dec 2025");
+        let (_, coarse) = tiers(Unit::Hours(3), t - 86_400.0, t, 3_600);
+        assert_eq!(coarse.last().unwrap().1, "Tue Dec 2, 2025");
+        assert_eq!(
+            span_words(t - 4.0 * 86_400.0, t, 3_600),
+            "Nov 28 – Dec 2, 2025"
+        );
+        assert_eq!(unit_words(Unit::Days(7)), "week");
+    }
 
     #[test]
     fn cards_stack_until_they_fit_side_by_side() {

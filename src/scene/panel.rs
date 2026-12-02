@@ -12,11 +12,11 @@ use crate::layout::Rect;
 
 /// The panel's width, logical px: wide enough for a timeline strip next to
 /// each repo's name.
-pub const WIDTH: f32 = 480.0;
+pub const WIDTH: f32 = crate::config::PANEL_WIDTH;
 /// A row's height.
 pub const STRIP: f32 = 36.0;
 /// The label column at a row's right: icon, name, checkout and status.
-pub const LABEL: f32 = 168.0;
+pub const LABEL: f32 = crate::config::PANEL_LABEL;
 /// The label column of a row that is its repo's icon alone: the floating
 /// view's.
 pub const ICON_LABEL: f32 = 40.0;
@@ -179,7 +179,8 @@ pub struct Layout {
     pub max_scroll: i32,
     pub headings: Vec<Heading>,
     pub rows: Vec<Row>,
-    /// The time ruler over the trees, when it shows.
+    /// The time ruler across the panel under its top bar, when it shows:
+    /// its time runs over the trees, its words over their labels.
     pub ruler: Option<Rect>,
     pub tail: Vec<Rect>,
     pub footer: Option<Rect>,
@@ -317,7 +318,7 @@ pub fn layout(spec: &Spec) -> Layout {
     let label_l = if spec.label > 0.0 { spec.label } else { LABEL };
     let label_w = e(label_l).min((w - e(TREES_MIN)).max(e(LABEL_MIN)));
     let label_left = (w - label_w).max(0);
-    let ruler = (ruler_h > 0.0).then(|| Rect::new(0, e(header_h), label_left, list_top));
+    let ruler = (ruler_h > 0.0).then(|| Rect::new(0, e(header_h), w, list_top));
     let mut headings = Vec::new();
     let mut rows = Vec::new();
     for p in &placed {
