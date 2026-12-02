@@ -83,7 +83,16 @@ impl Timelines {
     /// Scrolls a column `rows` rows down (negative: up), loading more
     /// history near the end. With `together`, every column moves to the
     /// same row, as far as it has rows.
-    fn scroll_column(&mut self, path: &Path, rows: f32, together: bool, cx: &mut Context<Self>) {
+    /// `glide`, it glides there; else it is there at once, as under a
+    /// dragging mouse.
+    fn scroll_column(
+        &mut self,
+        path: &Path,
+        rows: f32,
+        together: bool,
+        glide: bool,
+        cx: &mut Context<Self>,
+    ) {
         let Some(own) = self.slots.get(path).and_then(|s| {
             let g = s.graph.as_ref()?;
             Some((s.top, last_top(g)))
@@ -122,7 +131,12 @@ impl Timelines {
             if !g.end && (g.commits.len() as f32 - top) * STEP < super::PRELOAD {
                 more.push(p.clone());
             }
-            slot.glide_top_to(top, now);
+            if glide {
+                slot.glide_top_to(top, now);
+            } else {
+                slot.top = top;
+                slot.top_glide = None;
+            }
         }
         for p in more {
             self.load_more(&p, cx);
@@ -133,7 +147,14 @@ impl Timelines {
 
     /// Scrolls a column `dy` px down (negative: up), through its open rows
     /// as they are tall.
-    fn scroll_column_px(&mut self, path: &Path, dy: f32, together: bool, cx: &mut Context<Self>) {
+    fn scroll_column_px(
+        &mut self,
+        path: &Path,
+        dy: f32,
+        together: bool,
+        glide: bool,
+        cx: &mut Context<Self>,
+    ) {
         let Some((g, top)) = self
             .slots
             .get(path)
@@ -144,7 +165,64 @@ impl Timelines {
         let dirty = self.dirty_of(path, cx);
         let geo = self.geometry(path, &g, dirty, top, Instant::now());
         let rows = geo.pos_at(geo.start(top) + dy) - top;
-        self.scroll_column(path, rows, together, cx);
+        self.scroll_column(path, rows, together, glide, cx);
+    }
+
+    /// A press on `path`'s column, on commit `row` if any: it opens the
+    /// row when let go where it was, or grabs the table when it moves.
+    fn press(&mut self, path: &Path, row: Option<usize>, ctrl: bool, at: Point<Pixels>) {
+        self.press = Some(Press {
+            path: path.to_path_buf(),
+            row,
+            ctrl,
+            start: at,
+            last: at,
+            dragging: false,
+        });
+    }
+
+    /// The mouse moved to `at` with its button down: once it has gone
+    /// further than a click would, the table follows it, the columns
+    /// up and down here, and the px it moved sideways for the window to
+    /// move the table by.
+    pub fn drag(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) -> Option<f32> {
+        let p = self.press.as_mut()?;
+        if !p.dragging {
+            let (dx, dy) = (f32::from(at.x - p.start.x), f32::from(at.y - p.start.y));
+            if dx.hypot(dy) < DRAG_SLOP {
+                return None;
+            }
+            p.dragging = true;
+        }
+        let (dx, dy) = (f32::from(at.x - p.last.x), f32::from(at.y - p.last.y));
+        p.last = at;
+        let path = p.path.clone();
+        self.unhover();
+        if dy != 0.0 {
+            let together = self.state.read(cx).config.scroll_together;
+            self.scroll_column_px(&path, -dy, together, false, cx);
+        }
+        Some(dx)
+    }
+
+    /// The button went up: a press that didn't move was a click.
+    pub fn release(&mut self, cx: &mut Context<Self>) {
+        let Some(p) = self.press.take() else { return };
+        if let (false, Some(row)) = (p.dragging, p.row) {
+            let together = self.state.read(cx).config.scroll_together;
+            self.toggle_open(&p.path, row, p.ctrl, together, cx);
+        }
+    }
+
+    /// The button went up where the window doesn't see it: the press is
+    /// over, a click or not.
+    pub fn forget_press(&mut self) {
+        self.press = None;
+    }
+
+    /// Whether the table is being dragged.
+    pub fn dragging(&self) -> bool {
+        self.press.as_ref().is_some_and(|p| p.dragging)
     }
 
     /// Where `path`'s rows sit with its top row at `top`, its open rows
@@ -425,14 +503,16 @@ impl Timelines {
                     {
                         return;
                     }
-                    // Each click of a double click is a click of its own.
-                    let hit = at_row(&dots2, e.position);
-                    // A click opens or closes the row; with Ctrl, the one
-                    // commit, whole.
-                    if let Some((_, Dot::Commit(row))) = hit {
-                        let whole = e.modifiers.control;
-                        e2.update(cx, |t, cx| t.toggle_open(&path2, row, whole, together, cx));
-                    }
+                    // A click opens or closes the row (with Ctrl, the one
+                    // commit, whole) as the button goes up where it went
+                    // down; a press that moves grabs the table. Each click
+                    // of a double click is a click of its own.
+                    let row = match at_row(&dots2, e.position) {
+                        Some((_, Dot::Commit(row))) => Some(row),
+                        _ => None,
+                    };
+                    let ctrl = e.modifiers.control;
+                    e2.update(cx, |t, _| t.press(&path2, row, ctrl, e.position));
                 });
             },
         )
@@ -477,7 +557,7 @@ impl Timelines {
                 }
                 cx.stop_propagation();
                 entity.update(cx, |t, cx| {
-                    t.scroll_column_px(&wheel_path, -y, together, cx)
+                    t.scroll_column_px(&wheel_path, -y, together, true, cx)
                 });
             })
             .child(painter)
@@ -747,6 +827,19 @@ impl Timelines {
             )
             .into_any_element()
     }
+}
+
+/// Px a press may move and still be a click.
+const DRAG_SLOP: f32 = 4.0;
+
+/// A press on a column, until the button goes up.
+pub(super) struct Press {
+    path: PathBuf,
+    row: Option<usize>,
+    ctrl: bool,
+    start: Point<Pixels>,
+    last: Point<Pixels>,
+    dragging: bool,
 }
 
 /// Px under an open cell's card.

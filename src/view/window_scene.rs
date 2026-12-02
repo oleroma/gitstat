@@ -33,8 +33,8 @@ use crate::timeline::Timelines;
 use gpui::{
     AnyElement, App, Bounds, ContentMask, Context, DispatchPhase, Element, ElementId,
     GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId, IntoElement, LayoutId,
-    MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, ParentElement, Pixels,
-    ScrollHandle, ScrollWheelEvent, SharedString, Style, Styled, Window, WindowAppearance,
+    MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, ParentElement,
+    Pixels, ScrollHandle, ScrollWheelEvent, SharedString, Style, Styled, Window, WindowAppearance,
     WindowControlArea, div, point, prelude::*, px, relative,
 };
 use std::path::PathBuf;
@@ -750,6 +750,40 @@ impl Element for WindowScene {
                 cx.stop_propagation();
             }
         });
+        // A press on a column that moves drags the table: sideways here,
+        // the columns up and down in the timelines. Let go unmoved, it was
+        // a click on the row.
+        if let Some(t) = cx
+            .try_global::<crate::view::Ui>()
+            .map(|ui| ui.timelines.clone())
+        {
+            let (scroll, max) = (self.scroll.clone(), px(l.max_scroll as f32 / s));
+            let moved = t.clone();
+            window.on_mouse_event(move |e: &MouseMoveEvent, phase, window, cx| {
+                if phase != DispatchPhase::Bubble {
+                    return;
+                }
+                if e.pressed_button != Some(MouseButton::Left) {
+                    // The button went up off the window.
+                    moved.update(cx, |t, _| t.forget_press());
+                    return;
+                }
+                let Some(dx) = moved.update(cx, |t, cx| t.drag(e.position, cx)) else {
+                    return;
+                };
+                let was = scroll.offset();
+                let x = (was.x + px(dx)).clamp(-max, px(0.0));
+                if x != was.x {
+                    scroll.set_offset(point(x, px(0.0)));
+                    window.refresh();
+                }
+            });
+            window.on_mouse_event(move |e: &MouseUpEvent, phase, _, cx| {
+                if phase == DispatchPhase::Bubble && e.button == MouseButton::Left {
+                    t.update(cx, |t, cx| t.release(cx));
+                }
+            });
+        }
         // A double click on the health bar takes every column back to its
         // newest commits.
         if let Some(bar) = laid.layout.header.bar.map(|r| paint::bounds(r, laid.at, s)) {

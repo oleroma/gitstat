@@ -306,6 +306,8 @@ pub struct Timelines {
     open: Vec<open::Open>,
     /// The last open row's id.
     open_next: u64,
+    /// A press on a big mode column, until the button goes up.
+    press: Option<column::Press>,
 }
 
 /// A repo's strip in the panel ([`Timelines::strip`]).
@@ -367,6 +369,7 @@ impl Timelines {
             messages_pending: HashSet::new(),
             open: Vec::new(),
             open_next: 0,
+            press: None,
         }
     }
 
@@ -778,6 +781,10 @@ impl Timelines {
         window: Option<isize>,
         cx: &mut Context<Self>,
     ) {
+        // Dragging the table, no dot is hovered.
+        if self.dragging() {
+            return;
+        }
         // On the card that shows, the dots it covers are out of reach.
         if self.card && self.hover.is_some() && card_holds_mouse(cx) {
             return;
