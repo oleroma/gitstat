@@ -242,6 +242,8 @@ pub struct Hover {
     pub dirty: bool,
     /// The window it is in: only that one shows its card.
     pub window: Option<isize>,
+    /// Its card shows: not in big mode, whose rows open to show it all.
+    pub card: bool,
 }
 
 /// What a queued load reads.
@@ -772,13 +774,15 @@ impl Timelines {
         }
     }
 
-    /// The mouse moved to `pos` over `path`'s strip, onto a dot or off them.
+    /// The mouse moved to `pos` over `path`'s strip, onto a dot or off them;
+    /// `card`, the dot's card shows once the mouse settles.
     fn hover_at(
         &mut self,
         path: &Path,
         pos: Point<Pixels>,
         hit: Option<(Dot, Point<Pixels>, bool, bool)>,
         window: Option<isize>,
+        card: bool,
         cx: &mut Context<Self>,
     ) {
         // Dragging the table, no dot is hovered.
@@ -797,6 +801,7 @@ impl Timelines {
                 above,
                 dirty,
                 window,
+                card,
             }),
             // Another strip's hover is not ours to clear.
             None if self.hover.as_ref().is_some_and(|h| h.repo != path) => return,
@@ -875,7 +880,9 @@ impl Timelines {
             cx.spawn(async move |this, cx| {
                 timer.await;
                 this.update(cx, |this, cx| {
-                    if this.hover_generation == generation {
+                    if this.hover_generation == generation
+                        && this.hover.as_ref().is_some_and(|h| h.card)
+                    {
                         this.card = true;
                         this.card_shown += 1;
                         let hover = this.hover.clone();
@@ -1110,7 +1117,7 @@ impl Timelines {
                         return;
                     }
                     let win = crate::win::hwnd(window);
-                    e1.update(cx, |t, cx| t.hover_at(&path1, e.position, found, win, cx));
+                    e1.update(cx, |t, cx| t.hover_at(&path1, e.position, found, win, true, cx));
                 });
                 window.on_mouse_event(move |e: &MouseDownEvent, phase, window, cx| {
                     if phase != DispatchPhase::Bubble

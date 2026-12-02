@@ -494,7 +494,10 @@ impl Timelines {
                             (dot, at, above, dirty)
                         });
                     let win = crate::win::hwnd(window);
-                    e1.update(cx, |t, cx| t.hover_at(&path1, e.position, found, win, cx));
+                    // Rows open to show all a card would: no card here.
+                    e1.update(cx, |t, cx| {
+                        t.hover_at(&path1, e.position, found, win, false, cx)
+                    });
                 });
                 window.on_mouse_event(move |e: &MouseDownEvent, phase, window, cx| {
                     if phase != DispatchPhase::Bubble
