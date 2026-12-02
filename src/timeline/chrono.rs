@@ -13,6 +13,7 @@ use gpui::{
     prelude::FluentBuilder, px,
 };
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Logical px the time ruler under the panel's top bar takes: a tier of
@@ -30,8 +31,9 @@ const ZOOM_GLIDE: Duration = Duration::from_millis(160);
 /// One wheel notch zooms by this much.
 const ZOOM_STEP: f32 = 1.3;
 /// The closest and the farthest the ruler zooms: seconds per px. Closest,
-/// a second is 2000 px, room for the commits made within it to part.
-const MIN_SPP: f32 = 0.0005;
+/// a second is a card wide; past that the strip lays each commit out in
+/// its own slot.
+const MIN_SPP: f32 = 1.0 / SLOT;
 const MAX_SPP: f32 = 86_400.0 * 30.0;
 /// Opened alone, a row's newest this many commits fill its strip.
 const FIT: usize = 20;
@@ -101,6 +103,148 @@ pub(super) struct Ruler {
     /// What a zoom keeps put while it glides: a time, at `x` px from the
     /// left end of a strip `right` px wide.
     pivot: Option<Pivot>,
+    /// Laid out as a strip of slots rather than in time, and how.
+    level: Option<Level>,
+    /// A change of layout on its way: from which, at what pan.
+    shift: Option<Shift>,
+}
+
+/// How the strip lays its commits out past the deepest zoom: each commit
+/// in its own slot, a card wide, or each day, week, month or year in one,
+/// its commits stacked there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Level {
+    Each,
+    Day,
+    Week,
+    Month,
+    Year,
+}
+
+impl Level {
+    pub const ALL: [Level; 5] = [
+        Level::Each,
+        Level::Day,
+        Level::Week,
+        Level::Month,
+        Level::Year,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Level::Each => "each",
+            Level::Day => "day",
+            Level::Week => "week",
+            Level::Month => "month",
+            Level::Year => "year",
+        }
+    }
+
+    /// The next finer level, which a zoom in goes to.
+    fn finer(self) -> Option<Level> {
+        match self {
+            Level::Each => None,
+            Level::Day => Some(Level::Each),
+            Level::Week => Some(Level::Day),
+            Level::Month => Some(Level::Week),
+            Level::Year => Some(Level::Month),
+        }
+    }
+
+    /// Where the slot holding `time` starts (local time `offset` seconds
+    /// ahead of UTC): for `Each`, the commit's own moment.
+    fn start(self, time: f64, offset: i64) -> f64 {
+        let local = time.floor() as i64 + offset;
+        let days = local.div_euclid(86_400);
+        let day = match self {
+            Level::Each => return time,
+            Level::Day => days,
+            Level::Week => days - ((weekday(days) + 6) % 7) as i64,
+            Level::Month => {
+                let (y, m, _) = civil(days);
+                days_from_civil(y, m, 1)
+            }
+            Level::Year => {
+                let (y, _, _) = civil(days);
+                days_from_civil(y, 1, 1)
+            }
+        };
+        (day * 86_400 - offset) as f64
+    }
+}
+
+/// The slots of the open rows at each level, and what they were made
+/// from.
+pub(super) type Layouts =
+    std::cell::RefCell<std::collections::HashMap<Level, (Vec<(usize, i64)>, Arc<Slots>)>>;
+
+/// What a slot of `level` starting at `start` (local time `offset`
+/// seconds ahead of UTC) says on the ruler, and the span around it the
+/// ruler's coarse tier marks: its key, and what it says.
+pub(super) fn slot_words(level: Level, start: f64, offset: i64) -> (String, i64, String) {
+    let local = start.floor() as i64 + offset;
+    let days = local.div_euclid(86_400);
+    let (y, m, d) = civil(days);
+    let mon = MONTHS[(m - 1) as usize];
+    let secs = local.rem_euclid(86_400);
+    match level {
+        Level::Each => (
+            format!(
+                "{:02}:{:02}:{:02}",
+                secs / 3_600,
+                secs % 3_600 / 60,
+                secs % 60
+            ),
+            days,
+            format!("{} {mon} {d}, {y}", DAYS[weekday(days)]),
+        ),
+        Level::Day => (
+            format!("{} {d}", DAYS[weekday(days)]),
+            y * 12 + m,
+            format!("{mon} {y}"),
+        ),
+        Level::Week => (format!("{mon} {d}"), y * 12 + m, format!("{mon} {y}")),
+        Level::Month => (mon.to_string(), y, y.to_string()),
+        Level::Year => (y.to_string(), 0, String::new()),
+    }
+}
+
+/// A change of layout: from `from` (None: in time) at `pan`, how far.
+#[derive(Clone, Copy)]
+struct Shift {
+    from: Option<Level>,
+    pan: f64,
+    morph: Chrono,
+}
+
+/// Px between slots: a card and the gap between cards, and a hair more so
+/// that neighbours never stack.
+pub const SLOT: f32 = CARD_W + CARD_GAP + 2.0;
+
+/// The slots of a strip laid out past the deepest zoom: where each starts,
+/// oldest first.
+#[derive(Debug, PartialEq)]
+pub struct Slots {
+    pub level: Level,
+    pub starts: Vec<f64>,
+}
+
+impl Slots {
+    /// The slot `time` falls in.
+    fn index(&self, time: f64) -> usize {
+        self.starts
+            .partition_point(|&t| t <= time)
+            .saturating_sub(1)
+    }
+}
+
+/// The layout a change of layout leaves: its slots (None: in time), its
+/// pan, and how far the change has come.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Was {
+    pub slots: Option<Arc<Slots>>,
+    pub pan: f64,
+    pub e: f32,
 }
 
 #[derive(Clone, Copy)]
@@ -118,31 +262,84 @@ impl Default for Ruler {
             anchor: 0.0,
             glide: None,
             pivot: None,
+            level: None,
+            shift: None,
         }
     }
 }
 
-/// The ruler as drawn at a moment: seconds per px, pan and anchor.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// The ruler as drawn at a moment: seconds per px, pan and anchor; laid
+/// out in slots instead, and the layout it is changing from.
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct Scale {
     pub spp: f32,
     pub pan: f64,
     pub anchor: f64,
+    pub slots: Option<Arc<Slots>>,
+    pub was: Option<Was>,
 }
 
 impl Scale {
     pub fn plain(spp: f32, pan: f64, anchor: f64) -> Self {
-        Self { spp, pan, anchor }
+        Self {
+            spp,
+            pan,
+            anchor,
+            slots: None,
+            was: None,
+        }
     }
 
-    /// Where `time` sits on a strip whose right end is at `right`.
+    fn lay(&self, slots: Option<&Slots>, pan: f64, right: f32, time: f64) -> f32 {
+        let end = (right - PAD) as f64 + pan;
+        match slots {
+            None => (end - (self.anchor - time) / self.spp as f64) as f32,
+            Some(s) => {
+                let n = s.starts.len();
+                let i = s.index(time);
+                (end - SLOT as f64 * n.saturating_sub(1 + i) as f64) as f32
+            }
+        }
+    }
+
+    /// Where `time` sits on a strip whose right end is at `right`: on the
+    /// way between two layouts, between where each puts it.
     pub fn x(&self, right: f32, time: f64) -> f32 {
-        ((right - PAD) as f64 - (self.anchor - time) / self.spp as f64 + self.pan) as f32
+        let to = self.lay(self.slots.as_deref(), self.pan, right, time);
+        match &self.was {
+            Some(w) if w.e < 1.0 => {
+                let from = self.lay(w.slots.as_deref(), w.pan, right, time);
+                from + (to - from) * w.e
+            }
+            _ => to,
+        }
     }
 
-    /// The time at `x` on a strip whose right end is at `right`.
+    /// The time at `x` on a strip whose right end is at `right`: in slots,
+    /// where the slot there starts.
     pub fn time(&self, right: f32, x: f32) -> f64 {
-        self.anchor - ((right - PAD - x) as f64 + self.pan) * self.spp as f64
+        let back = (right - PAD - x) as f64 + self.pan;
+        match &self.slots {
+            None => self.anchor - back * self.spp as f64,
+            Some(s) if !s.starts.is_empty() => {
+                let n = s.starts.len() as f64;
+                let i = ((n - 1.0) - (back / SLOT as f64).round()).clamp(0.0, n - 1.0);
+                s.starts[i as usize]
+            }
+            Some(_) => self.anchor,
+        }
+    }
+
+    /// How far it is laid out in slots: 0 in time, 1 in slots.
+    pub fn slotted(&self) -> f32 {
+        let to = if self.slots.is_some() { 1.0 } else { 0.0 };
+        match &self.was {
+            Some(w) if w.e < 1.0 => {
+                let from = if w.slots.is_some() { 1.0 } else { 0.0 };
+                from + (to - from) * w.e
+            }
+            _ => to,
+        }
     }
 }
 
@@ -190,6 +387,16 @@ impl Ruler {
         self.glide = Some((s.spp, s.pan, s.anchor, now, over));
         self.pivot = None;
     }
+
+    /// Whatever glides ends where it shows at `now`.
+    fn settle(&mut self, now: Instant) {
+        let (s, _) = self.shown(now);
+        self.spp = s.spp;
+        self.pan = s.pan;
+        self.anchor = s.anchor;
+        self.glide = None;
+        self.pivot = None;
+    }
 }
 
 /// A press on an open row: a drag pans the ruler, a press let go where it
@@ -219,12 +426,105 @@ impl Timelines {
     pub(super) fn chrono_moving(&self, now: Instant) -> bool {
         self.chrono.values().any(|c| c.shown(now).1)
             || self.ruler.shown(now).1
+            || self.ruler.shift.is_some_and(|s| s.morph.shown(now).1)
             || self.big_moving(now)
     }
 
-    /// The ruler as it shows now.
+    /// The ruler as it shows now: in slots past the deepest zoom, and on
+    /// its way from one layout to another.
     pub(super) fn scale(&self, now: Instant) -> (Scale, bool) {
-        self.ruler.shown(now)
+        let (mut s, moving) = self.ruler.shown(now);
+        s.slots = self.ruler.level.map(|l| self.slots_for(l));
+        let mut shifting = false;
+        if let Some(sh) = self.ruler.shift {
+            let (e, going) = sh.morph.shown(now);
+            shifting = going;
+            if e < 1.0 {
+                s.was = Some(Was {
+                    slots: sh.from.map(|l| self.slots_for(l)),
+                    pan: sh.pan,
+                    e,
+                });
+            }
+        }
+        (s, moving || shifting)
+    }
+
+    /// The slots of the open rows' commits at `level`, kept until their
+    /// history changes.
+    fn slots_for(&self, level: Level) -> Arc<Slots> {
+        let rows: Vec<&RepoGraph> = self
+            .chrono
+            .iter()
+            .filter(|(_, c)| c.open)
+            .filter_map(|(p, _)| self.slots.get(p)?.graph.as_deref())
+            .collect();
+        let key: Vec<(usize, i64)> = rows
+            .iter()
+            .map(|g| (g.commits.len(), g.commits.first().map_or(0, |c| c.time)))
+            .collect();
+        if let Some((k, s)) = self.chrono_layouts.borrow().get(&level)
+            && *k == key
+        {
+            return s.clone();
+        }
+        let offset = local_offset();
+        let mut starts: Vec<f64> = rows
+            .iter()
+            .flat_map(|g| (0..g.commits.len()).map(|r| level.start(moment(g, r), offset)))
+            .collect();
+        starts.sort_by(f64::total_cmp);
+        starts.dedup();
+        let s = Arc::new(Slots { level, starts });
+        self.chrono_layouts
+            .borrow_mut()
+            .insert(level, (key, s.clone()));
+        s
+    }
+
+    /// The layout: in time (None), or in slots at a level; changed about
+    /// `x` px along a strip `right` px wide, where what shows stays put.
+    fn lay_out(&mut self, to: Option<Level>, x: f32, right: f32, cx: &mut Context<Self>) {
+        if self.ruler.level == to {
+            return;
+        }
+        let now = Instant::now();
+        let (shown, _) = self.scale(now);
+        let time = shown.time(right, x);
+        self.ruler.settle(now);
+        let from = (self.ruler.level, self.ruler.pan);
+        self.ruler.level = to;
+        let mut new = Scale::plain(self.ruler.spp, 0.0, self.ruler.anchor);
+        new.slots = to.map(|l| self.slots_for(l));
+        self.ruler.pan = (x - new.x(right, time)) as f64;
+        self.ruler.shift = Some(Shift {
+            from: from.0,
+            pan: from.1,
+            morph: Chrono {
+                open: true,
+                from: 0.0,
+                start: now,
+                over: MORPH,
+            },
+        });
+        self.ruler_pivot = None;
+        self.chrono_more(cx);
+        self.unhover();
+        cx.notify();
+    }
+
+    /// The strip laid out in time, or in slots at `level`, from the ruler's
+    /// buttons: about the middle of the strip.
+    pub(super) fn set_layout(&mut self, to: Option<Level>, cx: &mut Context<Self>) {
+        let width = self.chrono_width;
+        if width > 0.0 {
+            self.lay_out(to, width / 2.0, width, cx);
+        }
+    }
+
+    /// The layout the strip has, or goes to.
+    pub(super) fn layout(&self) -> Option<Level> {
+        self.ruler.level
     }
 
     /// Whether `path`'s row is open, or opening.
@@ -274,6 +574,8 @@ impl Timelines {
                     anchor: top as f64,
                     glide: None,
                     pivot: None,
+                    level: self.ruler.level,
+                    shift: None,
                 };
             }
         } else if let Some(top) = self.open_newest() {
@@ -362,7 +664,7 @@ impl Timelines {
         };
         self.ruler_pivot = Some((time, now));
         // Where it shows now, which is where it stays.
-        let (at, _) = self.ruler.shown(now);
+        let (at, _) = self.scale(now);
         let x = at.x(width, time);
         let x = if (0.0..=width).contains(&x) {
             x
@@ -382,7 +684,7 @@ impl Timelines {
         }
         let now = Instant::now();
         self.ruler_pivot = Some((time, now));
-        let (at, _) = self.ruler.shown(now);
+        let (at, _) = self.scale(now);
         self.zoom(notches, at.x(width, time), width, cx);
     }
 
@@ -391,14 +693,34 @@ impl Timelines {
     pub(super) fn zoom(&mut self, notches: f32, x: f32, right: f32, cx: &mut Context<Self>) {
         let now = Instant::now();
         self.chrono_width = right;
+        // Not while the layout changes: one notch, one step.
+        if self.ruler.shift.is_some_and(|s| s.morph.shown(now).1) {
+            return;
+        }
+        if let Some(level) = self.ruler.level {
+            // In slots, zooming in goes finer, down to each commit;
+            // zooming out goes back to time.
+            if notches > 0.0 {
+                if let Some(finer) = level.finer() {
+                    self.lay_out(Some(finer), x, right, cx);
+                }
+            } else if notches < 0.0 {
+                self.lay_out(None, x, right, cx);
+            }
+            return;
+        }
         let to = (self.ruler.spp / ZOOM_STEP.powf(notches)).clamp(MIN_SPP, MAX_SPP);
         let to = snap(self.ruler.spp, to, (right - 2.0 * PAD).max(STEP));
         if (to - self.ruler.spp).abs() < f32::EPSILON {
+            // Past the deepest zoom: each commit in its own slot.
+            if notches > 0.0 && self.ruler.spp <= MIN_SPP * 1.001 {
+                self.lay_out(Some(Level::Each), x, right, cx);
+            }
             return;
         }
         // The time shown at `x` now stays there, through the glide and
         // after: past the newest end too, rather than move.
-        let (shown, _) = self.ruler.shown(now);
+        let (shown, _) = self.scale(now);
         let time = shown.time(right, x);
         let new = Scale::plain(to, 0.0, self.ruler.anchor);
         self.ruler.glide_from(now, ZOOM_GLIDE);
@@ -416,10 +738,8 @@ impl Timelines {
     /// already left it.
     fn pan_bounds(&self) -> (f64, f64) {
         let right = self.chrono_width;
-        let (spp, anchor) = (self.ruler.spp as f64, self.ruler.anchor);
-        let room = (right - 2.0 * PAD).max(0.0) as f64;
-        let mut top = None::<i64>;
-        let mut oldest = None::<i64>;
+        let mut top = None::<f64>;
+        let mut oldest = None::<f64>;
         let mut all = true;
         for (p, _) in self.chrono.iter().filter(|(_, c)| c.open) {
             let Some(g) = self.slots.get(p).and_then(|s| s.graph.as_deref()) else {
@@ -427,16 +747,21 @@ impl Timelines {
             };
             all &= g.end;
             if let Some(n) = newest(g) {
-                top = Some(top.map_or(n, |t| t.max(n)));
+                let n = n as f64 + 0.999;
+                top = Some(top.map_or(n, |t: f64| t.max(n)));
             }
             if let Some(last) = g.commits.iter().map(|c| c.time).min() {
-                oldest = Some(oldest.map_or(last, |o| o.min(last)));
+                let last = last as f64;
+                oldest = Some(oldest.map_or(last, |o: f64| o.min(last)));
             }
         }
+        // Where they are, unpanned, in the layout the ruler goes to.
+        let mut at = Scale::plain(self.ruler.spp, 0.0, self.ruler.anchor);
+        at.slots = self.ruler.level.map(|l| self.slots_for(l));
         let floor = self.ruler.pan.min(0.0);
-        let lo = top.map_or(floor, |n| floor.max((anchor - n as f64) / spp - room));
+        let lo = top.map_or(floor, |n| floor.max((PAD - at.x(right, n)) as f64));
         let hi = match (all, oldest) {
-            (true, Some(o)) => ((anchor - o as f64) / spp).max(lo),
+            (true, Some(o)) => ((right - PAD - at.x(right, o)) as f64).max(lo),
             _ => f64::INFINITY,
         };
         (lo, hi)
@@ -475,7 +800,7 @@ impl Timelines {
     /// Loads older history for open rows whose loaded commits end within
     /// reach of the strip's left end.
     fn chrono_more(&mut self, cx: &mut Context<Self>) {
-        let (s, _) = self.ruler.shown(Instant::now());
+        let (s, _) = self.scale(Instant::now());
         let width = self.chrono_width;
         let more: Vec<PathBuf> = self
             .chrono
@@ -878,7 +1203,7 @@ impl Timelines {
             )
             .absolute()
             .inset_0();
-            // Its corner: the expand button, and a stack's place in it.
+            // Its corner: a stack's expand button, and its place in it.
             let corner = div()
                 .absolute()
                 .top(px(4.0))
@@ -887,31 +1212,35 @@ impl Timelines {
                 .flex_col()
                 .items_end()
                 .gap_1()
-                .child(
-                    div()
-                        .id(ElementId::Name(format!("chrono-big-{lead}").into()))
-                        .size(px(16.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded_sm()
-                        .text_xs()
-                        .text_color(p.muted)
-                        .cursor_pointer()
-                        .hover(|d| d.bg(p.hover).text_color(p.text))
-                        .child(if expanded { "✕" } else { "⤢" })
-                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(move |_, _, cx| {
-                            expander.update(cx, |t, cx| {
-                                t.toggle_big(
-                                    &big_path,
-                                    &big_lead,
-                                    (stack_ids.clone(), stack_left),
-                                    cx,
-                                )
-                            });
-                        }),
-                )
+                .when(n > 1 || expanded, |d| {
+                    d.child(
+                        div()
+                            .id(ElementId::Name(format!("chrono-big-{lead}").into()))
+                            .size(px(16.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_sm()
+                            .text_xs()
+                            .text_color(p.muted)
+                            .cursor_pointer()
+                            .hover(|d| d.bg(p.hover).text_color(p.text))
+                            .child(if expanded { "✕" } else { "⤢" })
+                            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation()
+                            })
+                            .on_click(move |_, _, cx| {
+                                expander.update(cx, |t, cx| {
+                                    t.toggle_big(
+                                        &big_path,
+                                        &big_lead,
+                                        (stack_ids.clone(), stack_left),
+                                        cx,
+                                    )
+                                });
+                            }),
+                    )
+                })
                 .when(n > 1, |d| {
                     d.child(
                         div()
@@ -1781,6 +2110,32 @@ mod tests {
             assert_eq!(days_from_civil(y, m, d), days);
         }
         assert_eq!(civil(0), (1970, 1, 1));
+    }
+
+    #[test]
+    fn slots_lay_commits_a_card_apart() {
+        let noon = (days_from_civil(2025, 12, 3) * 86_400 + 43_200) as f64;
+        let monday = (days_from_civil(2025, 12, 1) * 86_400) as f64;
+        assert_eq!(Level::Week.start(noon, 0), monday);
+        assert_eq!(
+            Level::Day.start(noon, 3_600),
+            monday + 2.0 * 86_400.0 - 3_600.0
+        );
+        let mut s = Scale::plain(1.0, 0.0, 30.0);
+        s.slots = Some(Arc::new(Slots {
+            level: Level::Each,
+            starts: vec![10.0, 20.0, 30.0],
+        }));
+        assert_eq!(s.x(500.0, 30.0), 500.0 - PAD);
+        assert_eq!(s.x(500.0, 20.0), 500.0 - PAD - SLOT);
+        assert_eq!(s.x(500.0, 25.0), s.x(500.0, 20.0));
+        assert_eq!(s.time(500.0, s.x(500.0, 20.0)), 20.0);
+        s.was = Some(Was {
+            slots: None,
+            pan: 0.0,
+            e: 0.5,
+        });
+        assert_eq!(s.slotted(), 0.5);
     }
 
     #[test]

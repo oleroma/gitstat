@@ -346,6 +346,9 @@ pub struct Timelines {
     /// An open stack shows as a deck around the commit picked, else as a
     /// plain list.
     chrono_deck: bool,
+    /// The slots of the open rows at each level, and what they were made
+    /// from.
+    chrono_layouts: chrono::Layouts,
 }
 
 /// A repo's strip in the panel ([`Timelines::strip`]).
@@ -427,6 +430,7 @@ impl Timelines {
             chrono_stack_scroll: 0.0,
             chrono_stack_h: 0.0,
             chrono_deck: true,
+            chrono_layouts: Default::default(),
         }
     }
 
@@ -1119,7 +1123,7 @@ impl Timelines {
             t.chrono_shown(&path, now)
         };
         let (scale, zooming) = t.scale(now);
-        let time = (open_t > 0.0).then_some((scale, open_t));
+        let time = (open_t > 0.0).then_some((scale.clone(), open_t));
         // The ruler is the panel's own, at its top.
         let ruler = 0.0;
         let below = open_t * chrono::BELOW;
@@ -1684,6 +1688,41 @@ impl Timelines {
             t: open,
             height,
         };
+        // Beside the trees, under what is in view: how they are laid out,
+        // in time or a card for each commit, day, week, month or year.
+        let layout = t.layout();
+        let chips_left = t.chrono_width + 10.0;
+        let chips = div()
+            .absolute()
+            .left(px(chips_left))
+            .top(px(31.0 * open))
+            .flex()
+            .gap(px(5.0))
+            .text_size(px(10.0))
+            .opacity(open)
+            .children(
+                std::iter::once(None)
+                    .chain(chrono::Level::ALL.into_iter().map(Some))
+                    .map(|to| {
+                        let on = to == layout;
+                        let pick = this.clone();
+                        div()
+                            .id(gpui::ElementId::Name(
+                                format!("chrono-layout-{}", to.map_or("time", |l| l.name())).into(),
+                            ))
+                            .cursor_pointer()
+                            .text_color(if on { p.text } else { p.muted })
+                            .when(on, |d| d.font_weight(gpui::FontWeight::SEMIBOLD))
+                            .hover(|d| d.text_color(p.text))
+                            .child(to.map_or("time", |l| l.name()))
+                            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation()
+                            })
+                            .on_click(move |_, _, cx| {
+                                pick.update(cx, |t, cx| t.set_layout(to, cx));
+                            })
+                    }),
+            );
         let colors = Colors::new(dark, p);
         let (hover, wheel, placed) = (this.clone(), this.clone(), this.clone());
         let painter = canvas(
@@ -1736,6 +1775,7 @@ impl Timelines {
                 });
             })
             .child(painter)
+            .when(chips_left > 0.0 && open > 0.5, |d| d.child(chips))
             .into_any_element();
         (height, Some(bar))
     }
@@ -2573,6 +2613,11 @@ fn chrono_ruler(
     let to = scale.time(strip, strip);
     let clip = Bounds::new(bounds.origin, size(px(strip), px(h)));
     window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
+        // In time, or in slots past the deepest zoom, or on the way
+        // between: each fades as the other comes.
+        let slotted = scale.slotted();
+        let all_t = t;
+        let t = all_t * (1.0 - slotted);
         // Weekends, while a day is wide enough to see.
         if scale.spp * 20.0 < 86_400.0 {
             let shade = colors.ruler.opacity(0.07 * t);
@@ -2697,6 +2742,75 @@ fn chrono_ruler(
                 c,
             ));
         }
+        // In slots: a tick at each, what it holds, and where the day (or
+        // month, or year) changes, a line and its name, held at the left
+        // while its span is in view.
+        let slots = scale
+            .slots
+            .clone()
+            .or_else(|| scale.was.as_ref().and_then(|w| w.slots.clone()));
+        let t = all_t * slotted;
+        if let Some(slots) = slots.filter(|_| t > 0.0) {
+            let small = Look::new(10.5, colors.ruler.opacity(0.85 * t));
+            let big = Look::new(11.0, colors.ruler.opacity(t)).bold();
+            let tick = colors.ruler.opacity(0.5 * t);
+            let line = colors.ruler.opacity(0.22 * t);
+            let foot = top + 30.0 * k;
+            let half = chrono::SLOT / 2.0;
+            let mut spans: Vec<(f32, String)> = Vec::new();
+            let mut last_key = None;
+            for &start in &slots.starts {
+                let x = left + scale.x(strip, start);
+                // Only those in view are read: the first one's span holds
+                // at the left whenever it began.
+                if x < left - chrono::SLOT || x > right + chrono::SLOT {
+                    continue;
+                }
+                let (words, key, span) = chrono::slot_words(slots.level, start, offset);
+                if last_key != Some(key) {
+                    let at = if last_key.is_none() {
+                        left - half
+                    } else {
+                        x - half
+                    };
+                    last_key = Some(key);
+                    if !span.is_empty() {
+                        spans.push((at, span));
+                    }
+                }
+                let x = ink::pos(s, x, 1.0);
+                ink::line(window, (x, foot - 5.0), (x, foot), 1.0, tick, None);
+                paint(
+                    window,
+                    &words.into(),
+                    &small,
+                    (dev(x + 3.0), dev(top + 17.0 * k)),
+                    13.0,
+                    Some(dev(chrono::SLOT - 10.0)),
+                    Align::Left,
+                );
+            }
+            for (i, (x, label)) in spans.iter().enumerate() {
+                let next = spans.get(i + 1).map_or(f32::INFINITY, |n| n.0);
+                if next < left || *x > right {
+                    continue;
+                }
+                let lx = ink::pos(s, *x, 1.0);
+                if lx >= left {
+                    ink::line(window, (lx, top), (lx, top + h), 1.0, line, None);
+                }
+                let at = (x + 4.0).max(left + 4.0).min(next - 4.0 - 120.0);
+                paint(
+                    window,
+                    &label.clone().into(),
+                    &big,
+                    (dev(at), dev(top + 3.0 * k)),
+                    14.0,
+                    None,
+                    Align::Left,
+                );
+            }
+        }
     });
     // A hair line along its foot, under the trees and their labels both.
     ink::line(
@@ -2727,8 +2841,17 @@ fn chrono_ruler(
             ),
             (
                 format!(
-                    "tick: {} · {count} commit{}",
-                    chrono::unit_words(unit),
+                    "{}: {} · {count} commit{}",
+                    if scale.slots.is_some() {
+                        "card"
+                    } else {
+                        "tick"
+                    },
+                    match &scale.slots {
+                        Some(sl) if sl.level == chrono::Level::Each => "each commit".to_string(),
+                        Some(sl) => sl.level.name().to_string(),
+                        None => chrono::unit_words(unit),
+                    },
                     if count == 1 { "" } else { "s" }
                 ),
                 Look::new(10.5, colors.ruler.opacity(0.85 * t)),
