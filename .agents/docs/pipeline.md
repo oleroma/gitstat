@@ -11,6 +11,7 @@ Read this before changing hooks, workflows, build numbers or releases.
   - Optionally `latest-exclude`: file patterns, one per line, for parts that stay on the build pre-releases but never go on the `latest` release.
   - Optionally `cloud-setup`: sourced by `agent-build cloud` and `agent-check cloud`. It sets the session up (such as the Android SDK, and the signing key from the cloud environment's variables). Only a repo with it can build in the cloud.
   - Optionally `install`: run on the PC after a build with the build id and file paths. It installs the build files that aren't APKs and prints `note: <text>` lines for the summary. It never starts or restarts an app; a running app updates itself from `<exe>.new`.
+- `.claude/settings.json` holds the shared deny rules, which the sync puts first in every repo. A repo may add its own Claude Code hooks and deny rules there, such as a guard for the phone or a deny on a module's copy; the sync keeps them. Like `.agents/hooks/`, they're pipeline: Olex tests them himself.
 - `.github/workflows/fallback.yml` builds in CI (`agent-build ci`) and, with `checks`, runs the full checks (`agent-check ci`).
 - `.github/workflows/cloud-publish.yml` publishes a cloud session's build, or marks its full checks passed, since a cloud session can't write tags, releases or commit statuses. The session hands it the files on a `cloud-results/<n>` branch, which the run deletes. It uses about a minute of CI.
 - `.github/workflows/cache.yml` keeps `main`'s build caches warm after each push to `main`.
