@@ -19,6 +19,8 @@ use std::time::{Duration, Instant};
 /// coarse labels (the month or year), a tier of fine ones, and a band
 /// showing where the open rows' commits fall.
 pub const RULER: f32 = 46.0;
+/// How long after a zoom from a tree the next one keeps its commit.
+const PIVOT_HOLD: Duration = Duration::from_millis(900);
 /// How long the mark of the time a zoom keeps put stays on the ruler.
 pub const PIVOT: Duration = Duration::from_millis(700);
 /// How long a row takes to open into its chronology, or close.
@@ -94,6 +96,16 @@ pub(super) struct Ruler {
     anchor: f64,
     /// A zoom or an anchor's change glides: from what, since when.
     glide: Option<(f32, f32, f64, Instant, Duration)>,
+    /// What a zoom keeps put while it glides: a time, at `x` px from the
+    /// left end of a strip `right` px wide.
+    pivot: Option<Pivot>,
+}
+
+#[derive(Clone, Copy)]
+struct Pivot {
+    time: f64,
+    x: f32,
+    right: f32,
 }
 
 impl Default for Ruler {
@@ -103,6 +115,7 @@ impl Default for Ruler {
             pan: 0.0,
             anchor: 0.0,
             glide: None,
+            pivot: None,
         }
     }
 }
@@ -143,19 +156,27 @@ impl Ruler {
         }
         // Zoomed in steps of a ratio: glides evenly in its log.
         let spp = (spp.ln() + (to.spp.ln() - spp.ln()) * t).exp();
-        (
-            Scale {
-                spp,
-                pan: pan + (to.pan - pan) * t,
-                anchor: anchor + (to.anchor - anchor) * t as f64,
-            },
-            true,
-        )
+        let anchor = anchor + (to.anchor - anchor) * t as f64;
+        let pan = match self.pivot {
+            // A zoom: its pivot stays exactly where it is on every frame,
+            // not only where the glide ends.
+            Some(p) => {
+                let at = Scale {
+                    spp,
+                    pan: 0.0,
+                    anchor,
+                };
+                p.x - at.x(p.right, p.time)
+            }
+            None => pan + (to.pan - pan) * t,
+        };
+        (Scale { spp, pan, anchor }, true)
     }
 
     fn glide_from(&mut self, now: Instant, over: Duration) {
         let (s, _) = self.shown(now);
         self.glide = Some((s.spp, s.pan, s.anchor, now, over));
+        self.pivot = None;
     }
 }
 
@@ -240,6 +261,7 @@ impl Timelines {
                     pan: 0.0,
                     anchor: top as f64,
                     glide: None,
+                    pivot: None,
                 };
             }
         } else if let Some(top) = self.open_newest() {
@@ -310,12 +332,16 @@ impl Timelines {
         if width <= 0.0 {
             return;
         }
-        let at = Scale {
-            spp: self.ruler.spp,
-            pan: self.ruler.pan,
-            anchor: self.ruler.anchor,
+        let now = Instant::now();
+        // Wheeled on, it keeps the commit it started with, though the
+        // stacks regroup under the mouse as it zooms.
+        let time = match self.ruler_pivot {
+            Some((kept, at)) if now.duration_since(at) < PIVOT_HOLD => kept,
+            _ => time,
         };
-        self.ruler_pivot = Some((time, Instant::now()));
+        self.ruler_pivot = Some((time, now));
+        // Where it shows now, which is where it stays.
+        let (at, _) = self.ruler.shown(now);
         self.zoom(notches, at.x(width, time), width, cx);
     }
 
@@ -329,20 +355,56 @@ impl Timelines {
         if (to - self.ruler.spp).abs() < f32::EPSILON {
             return;
         }
-        let at = Scale {
-            spp: self.ruler.spp,
-            pan: self.ruler.pan,
+        // The time shown at `x` now stays there, through the glide and
+        // after: past the newest end too, rather than move.
+        let (shown, _) = self.ruler.shown(now);
+        let time = shown.time(right, x);
+        let new = Scale {
+            spp: to,
+            pan: 0.0,
             anchor: self.ruler.anchor,
         };
-        let time = at.time(right, x);
-        let new = Scale { spp: to, ..at };
-        let pan = at.pan + (x - new.x(right, time));
         self.ruler.glide_from(now, ZOOM_GLIDE);
+        self.ruler.pivot = Some(Pivot { time, x, right });
         self.ruler.spp = to;
-        self.ruler.pan = pan.max(0.0);
+        self.ruler.pan = x - new.x(right, time);
         self.chrono_more(cx);
         self.unhover();
         cx.notify();
+    }
+
+    /// The pan the ruler may have: the open rows' newest commit kept in
+    /// view on its left, and, once their whole history is loaded, their
+    /// oldest on its right. Past the newest end only as far as a zoom has
+    /// already left it.
+    fn pan_bounds(&self) -> (f32, f32) {
+        let right = self.chrono_width;
+        let (spp, anchor) = (self.ruler.spp as f64, self.ruler.anchor);
+        let room = (right - 2.0 * PAD).max(0.0);
+        let mut top = None::<i64>;
+        let mut oldest = None::<i64>;
+        let mut all = true;
+        for (p, _) in self.chrono.iter().filter(|(_, c)| c.open) {
+            let Some(g) = self.slots.get(p).and_then(|s| s.graph.as_deref()) else {
+                continue;
+            };
+            all &= g.end;
+            if let Some(n) = newest(g) {
+                top = Some(top.map_or(n, |t| t.max(n)));
+            }
+            if let Some(last) = g.commits.iter().map(|c| c.time).min() {
+                oldest = Some(oldest.map_or(last, |o| o.min(last)));
+            }
+        }
+        let floor = self.ruler.pan.min(0.0);
+        let lo = top.map_or(floor, |n| {
+            floor.max(((anchor - n as f64) / spp) as f32 - room)
+        });
+        let hi = match (all, oldest) {
+            (true, Some(o)) => (((anchor - o as f64) / spp) as f32).max(lo),
+            _ => f32::INFINITY,
+        };
+        (lo, hi)
     }
 
     /// Pans the ruler to `pan` px into the past, at once (a drag).
@@ -355,7 +417,8 @@ impl Timelines {
             self.ruler.anchor = shown.anchor;
             self.ruler.glide = None;
         }
-        self.ruler.pan = pan.max(0.0);
+        let (lo, hi) = self.pan_bounds();
+        self.ruler.pan = pan.clamp(lo, hi);
         self.chrono_more(cx);
         self.unhover();
         cx.notify();
@@ -365,7 +428,8 @@ impl Timelines {
     pub(super) fn pan_by(&mut self, dx: f32, cx: &mut Context<Self>) {
         let now = Instant::now();
         self.ruler.glide_from(now, ZOOM_GLIDE);
-        self.ruler.pan = (self.ruler.pan + dx).max(0.0);
+        let (lo, hi) = self.pan_bounds();
+        self.ruler.pan = (self.ruler.pan + dx).clamp(lo, hi);
         self.chrono_more(cx);
         self.unhover();
         cx.notify();
