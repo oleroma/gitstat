@@ -165,18 +165,15 @@ impl Timelines {
         Geometry::new(g, dirty, top).with_tall(tall)
     }
 
-    /// A double click on a column: back to its top, or every column's when
-    /// they scroll together.
-    fn column_home(&mut self, path: &Path, together: bool, cx: &mut Context<Self>) {
-        if together {
-            self.table_top = 0.0;
-        }
+    /// Every column back to its newest commits, gliding: a double click
+    /// on the health bar.
+    pub fn columns_home(&mut self, cx: &mut Context<Self>) {
+        self.table_top = 0.0;
         let now = Instant::now();
-        for (p, slot) in self.slots.iter_mut() {
-            if together || p == path {
-                slot.glide_top_to(0.0, now);
-            }
+        for slot in self.slots.values_mut() {
+            slot.glide_top_to(0.0, now);
         }
+        self.unhover();
         cx.notify();
     }
 
@@ -428,13 +425,7 @@ impl Timelines {
                     {
                         return;
                     }
-                    // The second click of a double click goes to the top,
-                    // leaving the row as the first click left it: taking
-                    // that back would flash the row open and shut.
-                    if e.click_count >= 2 {
-                        e2.update(cx, |t, cx| t.column_home(&path2, together, cx));
-                        return;
-                    }
+                    // Each click of a double click is a click of its own.
                     let hit = at_row(&dots2, e.position);
                     // A click opens or closes the row; with Ctrl, the one
                     // commit, whole.

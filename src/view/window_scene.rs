@@ -33,9 +33,9 @@ use crate::timeline::Timelines;
 use gpui::{
     AnyElement, App, Bounds, ContentMask, Context, DispatchPhase, Element, ElementId,
     GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId, IntoElement, LayoutId,
-    MouseExitEvent, MouseMoveEvent, ParentElement, Pixels, ScrollHandle, ScrollWheelEvent,
-    SharedString, Style, Styled, Window, WindowAppearance, WindowControlArea, div, point,
-    prelude::*, px, relative,
+    MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, ParentElement, Pixels,
+    ScrollHandle, ScrollWheelEvent, SharedString, Style, Styled, Window, WindowAppearance,
+    WindowControlArea, div, point, prelude::*, px, relative,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -750,6 +750,27 @@ impl Element for WindowScene {
                 cx.stop_propagation();
             }
         });
+        // A double click on the health bar takes every column back to its
+        // newest commits.
+        if let Some(bar) = laid.layout.header.bar.map(|r| paint::bounds(r, laid.at, s)) {
+            let whole = hits.whole.clone();
+            window.on_mouse_event(move |e: &MouseDownEvent, phase, window, cx| {
+                if phase != DispatchPhase::Bubble
+                    || e.button != MouseButton::Left
+                    || e.click_count != 2
+                    || !bar.contains(&e.position)
+                    || !whole.is_hovered(window)
+                {
+                    return;
+                }
+                if let Some(t) = cx
+                    .try_global::<crate::view::Ui>()
+                    .map(|ui| ui.timelines.clone())
+                {
+                    t.update(cx, |t, cx| t.columns_home(cx));
+                }
+            });
+        }
         Self::paint_slots(slots, window, cx);
         picture.paint_over(window, cx);
         crate::flip::painted();
