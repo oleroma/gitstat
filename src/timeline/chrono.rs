@@ -979,7 +979,8 @@ impl Timelines {
         for (k, &row) in rows.iter().enumerate() {
             let c = &g.commits[row];
             let color = colors.node(&g, row);
-            if k == pick {
+            // As a deck only the picked commit is open; as a list, all.
+            if k == pick || !deck {
                 let mut lines = t
                     .commit_card(&g, row, &b.path, &colors, p, true)
                     .unwrap_or_default();
@@ -1053,9 +1054,13 @@ impl Timelines {
                         .p(px(CARD_PAD))
                         .rounded_md()
                         .border_1()
-                        .border_color(color.opacity(0.7))
+                        .border_color(if k == pick {
+                            color.opacity(0.7)
+                        } else {
+                            p.border
+                        })
                         .bg(p.bg)
-                        .shadow_md()
+                        .when(k == pick, |d| d.shadow_md())
                         .child(graphic)
                         .children(lines)
                         .into_any_element(),
@@ -1065,13 +1070,8 @@ impl Timelines {
                 let lead = b.lead.clone();
                 // Set back behind the front card: further and fainter the
                 // farther it is from it, its header still readable.
-                // As a list, every line alike.
                 let far = (k as i64 - pick as i64).unsigned_abs() as f32;
-                let (inset, fade) = if deck {
-                    ((far * 4.0).min(16.0), (1.0 - 0.14 * far).max(0.4))
-                } else {
-                    (0.0, 1.0)
-                };
+                let (inset, fade) = ((far * 4.0).min(16.0), (1.0 - 0.14 * far).max(0.4));
                 items.push(
                     div()
                         .id(ElementId::Name(format!("stack-line-{}", c.id).into()))
@@ -1082,7 +1082,9 @@ impl Timelines {
                         .gap_2()
                         .px(px(CARD_PAD))
                         .rounded_md()
-                        .when(deck, |d| d.border_1().border_color(p.border).bg(p.bg))
+                        .border_1()
+                        .border_color(p.border)
+                        .bg(p.bg)
                         .opacity(fade)
                         .cursor_pointer()
                         .hover(|d| d.bg(p.hover).opacity(1.0))
@@ -1215,7 +1217,7 @@ impl Timelines {
                     .hover(|d| d.bg(p.hover).text_color(p.text))
                     .child(if deck { "Deck" } else { "List" })
                     .tooltip(crate::view::tip(
-                        vec![("Show the stack as a list, or as a deck".to_string(), p.text)],
+                        vec![("A deck: the picked commit in front. A list: every commit open, scrolled".to_string(), p.text)],
                         p,
                     ))
                     .on_click(move |_, _, cx| {
@@ -1254,7 +1256,8 @@ impl Timelines {
                 cx.stop_propagation();
                 let d = f32::from(ev.delta.pixel_delta(px(FLIP_NOTCH)).y);
                 scroller.update(cx, |t, cx| {
-                    if ev.modifiers.control {
+                    // As a list, every commit open, the wheel only scrolls.
+                    if ev.modifiers.control && t.chrono_deck {
                         t.flip(&lead, len, d, cx);
                         // The one picked stays in sight.
                         let k = t.chrono_pick.get(&lead).copied().unwrap_or(0) as f32;
@@ -1264,7 +1267,8 @@ impl Timelines {
                             t.chrono_stack_scroll = (top - STACK_LINE).max(0.0);
                         }
                     } else {
-                        t.chrono_stack_scroll = (t.chrono_stack_scroll - d).max(0.0);
+                        let most = (t.chrono_stack_h - STACK_LINE * 2.0).max(0.0);
+                        t.chrono_stack_scroll = (t.chrono_stack_scroll - d).clamp(0.0, most);
                     }
                     cx.notify();
                 });
