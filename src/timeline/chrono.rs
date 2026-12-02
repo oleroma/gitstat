@@ -13,6 +13,7 @@ use gpui::{
     prelude::FluentBuilder, px,
 };
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Logical px the time ruler under the panel's top bar takes: a tier of
@@ -84,7 +85,7 @@ impl Chrono {
 }
 
 /// The time ruler every open row shares.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) struct Ruler {
     /// Seconds per logical px.
     spp: f32,
@@ -99,6 +100,51 @@ pub(super) struct Ruler {
     /// What a zoom keeps put while it glides: a time, at `x` px from the
     /// left end of a strip `right` px wide.
     pivot: Option<Pivot>,
+    /// Commits made in one push, spread side by side past the deepest
+    /// zoom.
+    burst: Option<Burst>,
+}
+
+/// Commits made in one push (so close in time they stack at the deepest
+/// zoom), spread out evenly, a card's width apart, as the ruler opens
+/// them: their repo, and how far open they are.
+#[derive(Clone)]
+pub(super) struct Burst {
+    pub path: PathBuf,
+    set: Arc<Pushed>,
+    morph: Chrono,
+}
+
+/// A push's commits, oldest first, and when each was made.
+#[derive(Debug, PartialEq)]
+pub(super) struct Pushed {
+    pub ids: Vec<String>,
+    pub times: Vec<f64>,
+}
+
+/// Px between a push's commits spread side by side: their cards' width.
+pub const SPREAD: f32 = CARD_W + CARD_GAP;
+
+/// A push as the ruler shows it at a moment: how far spread.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Spread {
+    pub set: Arc<Pushed>,
+    pub e: f32,
+}
+
+impl Spread {
+    /// The oldest and newest of its commits' times.
+    pub fn span(&self) -> (f64, f64) {
+        (self.set.times[0], self.set.times[self.set.times.len() - 1])
+    }
+
+    /// Px it takes spread all the way, past what it takes in time at
+    /// `spp`.
+    fn extra(&self, spp: f32) -> f32 {
+        let (t0, t1) = self.span();
+        let wide = SPREAD * (self.set.times.len() - 1) as f32;
+        wide - ((t1 - t0) / spp as f64) as f32
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -116,61 +162,176 @@ impl Default for Ruler {
             anchor: 0.0,
             glide: None,
             pivot: None,
+            burst: None,
         }
     }
 }
 
-/// The ruler as drawn at a moment: seconds per px, pan and anchor.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// The ruler as drawn at a moment: seconds per px, pan and anchor, and
+/// a push spread open on it.
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct Scale {
     pub spp: f32,
     pub pan: f32,
     pub anchor: f64,
+    pub spread: Option<Spread>,
 }
 
 impl Scale {
+    /// A scale with nothing spread.
+    pub fn plain(spp: f32, pan: f32, anchor: f64) -> Self {
+        Self {
+            spp,
+            pan,
+            anchor,
+            spread: None,
+        }
+    }
+
+    fn base(&self, right: f32, time: f64) -> f32 {
+        right - PAD - ((self.anchor - time) / self.spp as f64) as f32 + self.pan
+    }
+
     /// Where `time` sits on a strip whose right end is at `right`.
     pub fn x(&self, right: f32, time: f64) -> f32 {
-        right - PAD - ((self.anchor - time) / self.spp as f64) as f32 + self.pan
+        self.place(right, time, None)
+    }
+
+    /// Where the commit `id`, made at `time`, sits: in a spread push, at
+    /// its own place among its commits.
+    pub fn x_id(&self, right: f32, time: f64, id: &str) -> f32 {
+        self.place(right, time, Some(id))
+    }
+
+    fn place(&self, right: f32, time: f64, id: Option<&str>) -> f32 {
+        let base = self.base(right, time);
+        let Some(sp) = self.spread.as_ref().filter(|sp| sp.e > 0.0) else {
+            return base;
+        };
+        let (t0, t1) = sp.span();
+        let set = &sp.set;
+        let slot = id.and_then(|id| set.ids.iter().position(|i| i == id));
+        if slot.is_none() {
+            // Newer than the push stays; older moves out of its way.
+            if time > t1 {
+                return base;
+            }
+            if time < t0 {
+                return base - sp.e * sp.extra(self.spp);
+            }
+        }
+        // Spread: the newest where it was, the rest a card apart.
+        let n = set.times.len();
+        let right_end = self.base(right, t1);
+        let at = |i: usize| right_end - SPREAD * (n - 1 - i) as f32;
+        let spread = match slot {
+            Some(i) => at(i),
+            None => {
+                // A time some of them share: the first of those.
+                let k = set.times.partition_point(|&t| t < time);
+                if k >= n {
+                    at(n - 1)
+                } else if k == 0 || set.times[k] == time {
+                    at(k)
+                } else {
+                    let (a, b) = (set.times[k - 1], set.times[k]);
+                    let f = if b > a {
+                        ((time - a) / (b - a)) as f32
+                    } else {
+                        0.0
+                    };
+                    at(k - 1) + (at(k) - at(k - 1)) * f
+                }
+            }
+        };
+        base + (spread - base) * sp.e
     }
 
     /// The time at `x` on a strip whose right end is at `right`.
     pub fn time(&self, right: f32, x: f32) -> f64 {
-        self.anchor - (right - PAD + self.pan - x) as f64 * self.spp as f64
+        let plain = |x: f32| self.anchor - (right - PAD + self.pan - x) as f64 * self.spp as f64;
+        let Some(sp) = self.spread.as_ref().filter(|sp| sp.e > 0.0) else {
+            return plain(x);
+        };
+        let (t0, t1) = sp.span();
+        let (xl, xr) = (self.x(right, t0), self.x(right, t1));
+        if x >= xr {
+            plain(x)
+        } else if x <= xl {
+            plain(x + sp.e * sp.extra(self.spp))
+        } else {
+            t0 + (t1 - t0) * ((x - xl) / (xr - xl).max(1e-3)) as f64
+        }
     }
 }
 
 impl Ruler {
-    pub(super) fn shown(&self, now: Instant) -> (Scale, bool) {
-        let to = Scale {
-            spp: self.spp,
-            pan: self.pan,
-            anchor: self.anchor,
-        };
-        let Some((spp, pan, anchor, start, over)) = self.glide else {
-            return (to, false);
-        };
-        let t = progress(start, now, over);
-        if t >= 1.0 {
-            return (to, false);
-        }
-        // Zoomed in steps of a ratio: glides evenly in its log.
-        let spp = (spp.ln() + (to.spp.ln() - spp.ln()) * t).exp();
-        let anchor = anchor + (to.anchor - anchor) * t as f64;
-        let pan = match self.pivot {
-            // A zoom: its pivot stays exactly where it is on every frame,
-            // not only where the glide ends.
-            Some(p) => {
-                let at = Scale {
-                    spp,
-                    pan: 0.0,
-                    anchor,
-                };
-                p.x - at.x(p.right, p.time)
+    /// The push spread open at `now`, and whether it is on its way.
+    fn spread(&self, now: Instant) -> (Option<Spread>, bool) {
+        match &self.burst {
+            Some(b) => {
+                let (e, moving) = b.morph.shown(now);
+                let spread = (e > 0.0).then(|| Spread {
+                    set: b.set.clone(),
+                    e,
+                });
+                (spread, moving)
             }
-            None => pan + (to.pan - pan) * t,
+            None => (None, false),
+        }
+    }
+
+    pub(super) fn shown(&self, now: Instant) -> (Scale, bool) {
+        let (spread, spreading) = self.spread(now);
+        let (spp, pan, anchor, gliding) = match self.glide {
+            Some((spp, pan, anchor, start, over)) if progress(start, now, over) < 1.0 => {
+                let t = progress(start, now, over);
+                // Zoomed in steps of a ratio: glides evenly in its log.
+                let spp = (spp.ln() + (self.spp.ln() - spp.ln()) * t).exp();
+                let anchor = anchor + (self.anchor - anchor) * t as f64;
+                (spp, pan + (self.pan - pan) * t, anchor, true)
+            }
+            _ => (self.spp, self.pan, self.anchor, false),
         };
-        (Scale { spp, pan, anchor }, true)
+        let mut s = Scale {
+            spp,
+            pan,
+            anchor,
+            spread,
+        };
+        // A zoom: its pivot stays exactly where it is on every frame, not
+        // only where the glide ends; while a push closes with it too.
+        if let Some(p) = self.pivot
+            && (gliding || spreading)
+        {
+            s.pan = 0.0;
+            s.pan = p.x - s.x(p.right, p.time);
+        }
+        (s, gliding || spreading)
+    }
+
+    /// Px the push takes spread all the way, past its time, once it is
+    /// open: what everything older than it is moved by.
+    fn burst_extra(&self) -> f32 {
+        match &self.burst {
+            Some(b) if b.morph.open => Spread {
+                set: b.set.clone(),
+                e: 1.0,
+            }
+            .extra(self.spp),
+            _ => 0.0,
+        }
+    }
+
+    /// The push shuts as it shows at `now`, gliding.
+    fn shut_burst(&mut self, now: Instant) {
+        if let Some(b) = &mut self.burst
+            && b.morph.open
+        {
+            b.morph.from = b.morph.linear(now);
+            b.morph.open = false;
+            b.morph.start = now;
+        }
     }
 
     fn glide_from(&mut self, now: Instant, over: Duration) {
@@ -237,6 +398,9 @@ impl Timelines {
         let was_alone = !self.chrono.values().any(|c| c.open);
         let open = !self.chrono_open(path);
         let from = self.chrono.get(path).map_or(0.0, |c| c.linear(now));
+        if !open && self.ruler.burst.as_ref().is_some_and(|b| b.path == path) {
+            self.drop_burst();
+        }
         self.chrono.insert(
             path.to_path_buf(),
             Chrono {
@@ -262,6 +426,7 @@ impl Timelines {
                     anchor: top as f64,
                     glide: None,
                     pivot: None,
+                    burst: None,
                 };
             }
         } else if let Some(top) = self.open_newest() {
@@ -291,6 +456,9 @@ impl Timelines {
             c.start = now;
         }
         self.ruler.glide = None;
+        if let Some(b) = &mut self.ruler.burst {
+            b.morph.from = if b.morph.open { 1.0 } else { 0.0 };
+        }
         self.ruler_lit = false;
         self.chrono_big = None;
     }
@@ -331,15 +499,23 @@ impl Timelines {
     /// `home` px from the strip's left end, stays put instead: zoomed out,
     /// the commit comes in towards its card, and from where it shows on,
     /// stays put itself.
+    ///
+    /// At the deepest zoom, zooming in further spreads the stack's commits
+    /// (`stack`, newest first, of `path`'s repo) side by side, when they
+    /// are more than one: a push.
     pub(super) fn zoom_about(
         &mut self,
         notches: f32,
-        time: f64,
-        home: f32,
+        (time, home): (f64, f32),
+        stack: (&Path, &[(String, i64)]),
         cx: &mut Context<Self>,
     ) {
         let width = self.chrono_width;
         if width <= 0.0 {
+            return;
+        }
+        if notches > 0.0 && self.ruler.spp <= MIN_SPP * 1.001 {
+            self.open_burst(stack.0, stack.1, cx);
             return;
         }
         let now = Instant::now();
@@ -372,15 +548,13 @@ impl Timelines {
             return;
         }
         // The time shown at `x` now stays there, through the glide and
-        // after: past the newest end too, rather than move.
+        // after: past the newest end too, rather than move. A spread push
+        // shuts with it.
         let (shown, _) = self.ruler.shown(now);
         let time = shown.time(right, x);
-        let new = Scale {
-            spp: to,
-            pan: 0.0,
-            anchor: self.ruler.anchor,
-        };
+        let new = Scale::plain(to, 0.0, self.ruler.anchor);
         self.ruler.glide_from(now, ZOOM_GLIDE);
+        self.ruler.shut_burst(now);
         self.ruler.pivot = Some(Pivot { time, x, right });
         self.ruler.spp = to;
         self.ruler.pan = x - new.x(right, time);
@@ -417,10 +591,108 @@ impl Timelines {
             floor.max(((anchor - n as f64) / spp) as f32 - room)
         });
         let hi = match (all, oldest) {
-            (true, Some(o)) => (((anchor - o as f64) / spp) as f32).max(lo),
+            (true, Some(o)) => {
+                (((anchor - o as f64) / spp) as f32 + self.ruler.burst_extra()).max(lo)
+            }
             _ => f32::INFINITY,
         };
         (lo, hi)
+    }
+
+    /// Spreads the commits of `stack` (newest first) of `path`'s repo side
+    /// by side, the newest where it is, the rest towards the past; slid
+    /// into the strip as far as the oldest needs.
+    fn open_burst(&mut self, path: &Path, stack: &[(String, i64)], cx: &mut Context<Self>) {
+        if stack.len() < 2 {
+            return;
+        }
+        let ids: Vec<String> = stack.iter().rev().map(|(id, _)| id.clone()).collect();
+        let times: Vec<f64> = stack.iter().rev().map(|&(_, t)| t as f64).collect();
+        if self
+            .ruler
+            .burst
+            .as_ref()
+            .is_some_and(|b| b.morph.open && b.set.ids == ids)
+        {
+            return;
+        }
+        self.drop_burst();
+        let now = Instant::now();
+        self.ruler.burst = Some(Burst {
+            path: path.to_path_buf(),
+            set: Arc::new(Pushed { ids, times }),
+            morph: Chrono {
+                open: true,
+                from: 0.0,
+                start: now,
+                over: MORPH,
+            },
+        });
+        self.ruler_pivot = None;
+        self.ruler.pivot = None;
+        // Its oldest card in the strip.
+        let width = self.chrono_width;
+        let (mut open, _) = self.ruler.shown(now);
+        open.pan = self.ruler.pan;
+        open.spp = self.ruler.spp;
+        open.anchor = self.ruler.anchor;
+        if let Some(sp) = &mut open.spread {
+            sp.e = 1.0;
+        }
+        if let Some(sp) = open.spread.clone() {
+            let (t0, _) = sp.span();
+            let left = open.x(width, t0) - CARD_W / 2.0;
+            if left < 0.0 {
+                self.ruler.glide_from(now, MORPH);
+                self.ruler.pan -= left;
+            }
+        }
+        self.unhover();
+        cx.notify();
+    }
+
+    /// The spread push goes at once, its commits back to their times;
+    /// when it is mostly on the newer side of the strip, what is older
+    /// than it, on show, stays where it is.
+    fn drop_burst(&mut self) {
+        let now = Instant::now();
+        let (shown, _) = self.ruler.shown(now);
+        let Some(sp) = shown.spread.clone() else {
+            self.ruler.burst = None;
+            return;
+        };
+        let width = self.chrono_width;
+        let (_, t1) = sp.span();
+        if shown.x(width, t1) > width / 2.0 {
+            let extra = sp.e * sp.extra(shown.spp);
+            self.ruler.pan -= extra;
+            if let Some(g) = &mut self.ruler.glide {
+                g.1 -= extra;
+            }
+            if let Some(p) = &mut self.chrono_press {
+                p.pan -= extra;
+            }
+        }
+        self.ruler.burst = None;
+        self.ruler.pivot = None;
+    }
+
+    /// Scrolled past the spread push, it goes.
+    fn burst_passed(&mut self) {
+        let Some(b) = self.ruler.burst.as_ref().filter(|b| b.morph.open) else {
+            return;
+        };
+        let mut at = Scale::plain(self.ruler.spp, self.ruler.pan, self.ruler.anchor);
+        at.spread = Some(Spread {
+            set: b.set.clone(),
+            e: 1.0,
+        });
+        let width = self.chrono_width;
+        let (t0, t1) = at.spread.as_ref().map(Spread::span).unwrap_or_default();
+        let gone = at.x(width, t0) - CARD_W / 2.0 > width || at.x(width, t1) + CARD_W / 2.0 < 0.0;
+        if gone {
+            self.drop_burst();
+        }
     }
 
     /// Pans the ruler to `pan` px into the past, at once (a drag).
@@ -435,6 +707,9 @@ impl Timelines {
         }
         let (lo, hi) = self.pan_bounds();
         self.ruler.pan = pan.clamp(lo, hi);
+        // Not held by a zoom's pivot any more.
+        self.ruler.pivot = None;
+        self.burst_passed();
         self.chrono_more(cx);
         self.unhover();
         cx.notify();
@@ -446,6 +721,7 @@ impl Timelines {
         self.ruler.glide_from(now, ZOOM_GLIDE);
         let (lo, hi) = self.pan_bounds();
         self.ruler.pan = (self.ruler.pan + dx).clamp(lo, hi);
+        self.burst_passed();
         self.chrono_more(cx);
         self.unhover();
         cx.notify();
@@ -454,11 +730,7 @@ impl Timelines {
     /// Loads older history for open rows whose loaded commits end within
     /// reach of the strip's left end.
     fn chrono_more(&mut self, cx: &mut Context<Self>) {
-        let s = Scale {
-            spp: self.ruler.spp,
-            pan: self.ruler.pan,
-            anchor: self.ruler.anchor,
-        };
+        let (s, _) = self.ruler.shown(Instant::now());
         let width = self.chrono_width;
         let more: Vec<PathBuf> = self
             .chrono
@@ -1736,12 +2008,29 @@ mod tests {
     }
 
     #[test]
+    fn push_spreads_its_commits() {
+        let set = Arc::new(Pushed {
+            ids: vec!["a".into(), "b".into(), "c".into()],
+            times: vec![1000.0, 1000.0, 1010.0],
+        });
+        let mut s = Scale::plain(2.0, 0.0, 1100.0);
+        let shut = s.clone();
+        s.spread = Some(Spread { set, e: 1.0 });
+        // The newest stays; the others a card apart, older ones moved on.
+        let c = s.x_id(1000.0, 1010.0, "c");
+        assert_eq!(c, shut.x(1000.0, 1010.0));
+        assert_eq!(s.x_id(1000.0, 1000.0, "b"), c - SPREAD);
+        assert_eq!(s.x_id(1000.0, 1000.0, "a"), c - 2.0 * SPREAD);
+        assert_eq!(s.x(1000.0, 1011.0), shut.x(1000.0, 1011.0));
+        assert!((s.x(1000.0, 999.0) - (c - 2.0 * SPREAD - 0.5)).abs() < 1e-3);
+        for t in [900.0, 1005.0, 1050.0] {
+            assert!((s.time(1000.0, s.x(1000.0, t)) - t).abs() < 1e-3);
+        }
+    }
+
+    #[test]
     fn scale_maps_time_both_ways() {
-        let s = Scale {
-            spp: 60.0,
-            pan: 30.0,
-            anchor: 1_000_000.0,
-        };
+        let s = Scale::plain(60.0, 30.0, 1_000_000.0);
         let x = s.x(400.0, 994_000.0);
         assert!((s.time(400.0, x) - 994_000.0).abs() < 1e-3);
         assert!((s.x(400.0, 1_000_000.0) - (400.0 - PAD + 30.0)).abs() < 1e-3);

@@ -1119,7 +1119,7 @@ impl Timelines {
             t.chrono_shown(&path, now)
         };
         let (scale, zooming) = t.scale(now);
-        let time = (open_t > 0.0).then_some((scale, open_t));
+        let time = (open_t > 0.0).then_some((scale.clone(), open_t));
         // The ruler is the panel's own, at its top.
         let ruler = 0.0;
         let below = open_t * chrono::BELOW;
@@ -1131,7 +1131,7 @@ impl Timelines {
                     .commits
                     .iter()
                     .enumerate()
-                    .map(|(row, c)| (row, scale.x(width, c.time as f64)))
+                    .map(|(row, c)| (row, scale.x_id(width, c.time as f64, &c.id)))
                     .collect();
                 let mut groups = chrono::groups(&dots, width);
                 for gr in &mut groups {
@@ -1174,12 +1174,19 @@ impl Timelines {
         // tree zooms about the nearest.
         // Where each stack's card meets its stem, and when the commit it
         // shows was made.
-        let leads: Vec<(f32, f64)> = match &graph {
+        type Lead = (f32, f64, Vec<(String, i64)>);
+        let leads: Vec<Lead> = match &graph {
             Some(g) => groups
                 .iter()
                 .filter_map(|gr| {
                     let c = g.commits.get(*gr.rows.get(gr.shown)?)?;
-                    Some((gr.attach, c.time as f64))
+                    let stack = gr
+                        .rows
+                        .iter()
+                        .filter_map(|&r| g.commits.get(r))
+                        .map(|c| (c.id.clone(), c.time))
+                        .collect();
+                    Some((gr.attach, c.time as f64, stack))
                 })
                 .collect(),
             None => Vec::new(),
@@ -1275,12 +1282,19 @@ impl Timelines {
                         copied,
                         dirty,
                         (tree, true),
-                        time,
+                        time.as_ref().map(|(s, t)| (s, *t)),
                         &colors,
                         window,
                     )
                 });
-                let (older, newer) = strip_hidden(band, &g, scroll, dirty, time, window);
+                let (older, newer) = strip_hidden(
+                    band,
+                    &g,
+                    scroll,
+                    dirty,
+                    time.as_ref().map(|(s, t)| (s, *t)),
+                    window,
+                );
                 fade(bounds, surface, (older, newer), window);
                 if let Some((_, t)) = time {
                     let top = f32::from(band.bottom()) + chrono::STEM;
@@ -1473,6 +1487,7 @@ impl Timelines {
         });
         let on_strip = wheel.clone();
         let zoom_entity = this.clone();
+        let lead_path = path.clone();
         // On a row open into its chronology the wheel scrolls its commits
         // through time; with Ctrl it zooms the ruler about the commit
         // shown nearest the mouse, which stays put.
@@ -1496,10 +1511,11 @@ impl Timelines {
                     // The stack whose card is nearest the mouse.
                     let near = leads
                         .iter()
-                        .copied()
                         .min_by(|a, b| (a.0 - at).abs().total_cmp(&(b.0 - at).abs()));
                     match near {
-                        Some((home, time)) => t.zoom_about(y / (STEP * 3.0), time, home, cx),
+                        Some((home, time, stack)) => {
+                            t.zoom_about(y / (STEP * 3.0), (*time, *home), (&lead_path, stack), cx)
+                        }
                         None => t.zoom(y / (STEP * 3.0), at, width, cx),
                     }
                     return;
@@ -2221,7 +2237,7 @@ fn paint_strip(
     copied: Option<usize>,
     dirty: bool,
     (tree, marks): (bool, bool),
-    time: Option<(chrono::Scale, f32)>,
+    time: Option<(&chrono::Scale, f32)>,
     colors: &Colors,
     window: &mut Window,
 ) -> Vec<(Point<Pixels>, Dot)> {
@@ -2406,7 +2422,7 @@ fn paint_strip(
 fn row_x(
     geo: &StripGeo,
     g: &RepoGraph,
-    time: Option<(chrono::Scale, f32)>,
+    time: Option<(&chrono::Scale, f32)>,
     right: f32,
     row: f32,
 ) -> f32 {
@@ -2417,7 +2433,8 @@ fn row_x(
     let n = g.commits.len();
     let r = row.max(0.0) as usize;
     let at = if r < n {
-        scale.x(right, g.commits[r].time as f64)
+        let c = &g.commits[r];
+        scale.x_id(right, c.time as f64, &c.id)
     } else if let Some(last) = g.commits.last() {
         scale.x(right, last.time as f64) - STEP * (r + 1 - n) as f32
     } else {
@@ -2431,7 +2448,7 @@ fn row_x(
 fn wip_at(
     geo: &StripGeo,
     g: &RepoGraph,
-    time: Option<(chrono::Scale, f32)>,
+    time: Option<(&chrono::Scale, f32)>,
     right: f32,
     r: f32,
 ) -> Wip {
@@ -2488,7 +2505,7 @@ fn chrono_ruler(
     };
     let right = left + strip;
     let full = f32::from(bounds.right());
-    let scale = m.scale;
+    let scale = &m.scale;
     // The scale's x is from the trees' left end.
     let x_of = |time: f64| left + scale.x(strip, time);
     let h = m.height;
@@ -2525,6 +2542,29 @@ fn chrono_ruler(
                         shade,
                     ));
                 }
+            }
+        }
+        // A push spread open: a darker stretch, saying what it holds.
+        if let Some(sp) = &scale.spread {
+            let set = &sp.set;
+            let n = set.ids.len();
+            let a = left + scale.x_id(strip, set.times[0], &set.ids[0]) - 14.0;
+            let b = left + scale.x_id(strip, set.times[n - 1], &set.ids[n - 1]) + 14.0;
+            let (a, b) = (a.max(left), b.min(right));
+            if b > a {
+                window.paint_quad(fill(
+                    Bounds::new(point(px(a), px(top)), size(px(b - a), px(h))),
+                    colors.ruler.opacity(0.18 * sp.e * t),
+                ));
+                paint(
+                    window,
+                    &format!("{n} commits in one push").into(),
+                    &Look::new(10.5, colors.ruler.opacity(sp.e * t)).bold(),
+                    (dev(a + 6.0), dev(top + 17.0 * k)),
+                    13.0,
+                    Some(dev(b - a - 8.0)),
+                    Align::Left,
+                );
             }
         }
         let (fine, coarse) = chrono::tiers(unit, from, to, offset);
@@ -2808,7 +2848,7 @@ fn strip_hidden(
     g: &RepoGraph,
     scroll: f32,
     dirty: bool,
-    time: Option<(chrono::Scale, f32)>,
+    time: Option<(&chrono::Scale, f32)>,
     window: &Window,
 ) -> (f32, f32) {
     let rows = g.layout.nodes.len();
