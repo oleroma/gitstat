@@ -49,6 +49,28 @@ cleanup() { :; }
 # exit, after the result is printed. Its failure never changes the result.
 report() { :; }
 
+# next_step <word>: the agent's next step after this script's result <word>, printed as the
+# result's "next:" line (AGENTS.md "How agents work"). Nothing for "done": the summary says it.
+next_step() {
+  case "$SCRIPT_NAME:$1" in
+    *:failed) echo "Read the log, explain to Olex, stop." ;;
+    agent-start:other-agent) echo "Another feature holds the repo. If your task changes only files no build uses, run agent-start --continue <name>. Otherwise make no branch or edits: work out the task, ask Olex what you need, then whether to wait for that feature to merge or send the task to its thread." ;;
+    *:checks-failed) echo "Fix it, commit (agent-commit), and run the same build or check again." ;;
+    *:cancelled) echo "Olex stopped the build in its window: wait for him." ;;
+    *:other-build) echo "Tell Olex which build of which feature it would replace. If he says go on, build again with --replace." ;;
+    *:workflow-change) echo "Olex tests pipeline changes himself: tell him what changed and how to test it, and don't run it. agent-merge accepts it without a build." ;;
+    *:conflicts) echo "Resolve them, then run $SCRIPT_NAME again." ;;
+    agent-merge:needs-testing) echo "Build again (step 3); once Olex says it still works, run agent-merge again." ;;
+    agent-merge:not-built) echo "Build it (step 3). If Olex said to merge without a build, run agent-merge --unbuilt instead." ;;
+    agent-merge:needs-checks) echo "Run agent-check auto <branch> --pc-online|--pc-offline (or pc, ci, cloud where Olex said so), then agent-merge again." ;;
+    agent-merge:stuck) echo "Show Olex the files, ask what to do, stop." ;;
+    *:stuck) echo "Tell Olex what keeps failing, stop." ;;
+    *:no-build) echo "Nothing to build or publish in a library repo: run the full checks (agent-check) instead." ;;
+    *:use-pc) echo "Hand the feature's PC session the command above (.agents/docs/pc.md)." ;;
+    *:pc-offline) echo "Tell Olex the PC is offline and wait for it. Run it with ci or cloud instead only when he says so." ;;
+  esac
+}
+
 # finish <word> [summary line...]: print the result and exit.
 finish() {
   set +x
@@ -62,9 +84,13 @@ finish() {
   fi
   out="result: $word"
   if [ $# -gt 0 ]; then out="$out"$'\n'"$(printf '%s\n' "$@")"; fi
+  local next
+  next="$(next_step "$word")"
+  if [ -n "$next" ]; then out="$out"$'\n'"next: $next"; fi
   out="$out"$'\n'"log: $LOG_FILE"
   printf '%s\n' "$out"
   printf '%s\n' "$out" >&3
+  if [ "$word" = done ] && [ -n "${ROUNDS_FILE:-}" ]; then rm -f "$ROUNDS_FILE"; fi
   report "$out" || true
   case "$word" in
     done) exit 0 ;;
@@ -246,6 +272,48 @@ mark_checked() {
   gh api -X POST "repos/$SLUG/statuses/$1" -f state=success -f context=full-check -f description="$2" >/dev/null
 }
 
+# cloud_publish <id> <kind> [file...]: hands a cloud session's build (kind build, with its files)
+# or passed full checks (kind check) to cloud-publish.yml, which does the GitHub writes a cloud
+# session can't: the build/<n> tag, the pre-release, the commit statuses. Pushes a commit on top
+# of HEAD that adds build/cloud-result/ (result.env and the files) to the branch cloud-results/<id>,
+# then waits for that run, which deletes the branch. Sets RUN and RUN_URL; returns 1 if the run failed.
+cloud_publish() {
+  local id="$1" kind="$2" sha idx f commit i state
+  shift 2
+  sha="$(git -C "$WORKTREE" rev-parse HEAD)"
+  idx="$BUILD_DIR/cloud-index"
+  rm -f "$idx"
+  printf 'kind=%s\nsha=%s\nbranch=%s\nnumber=%s\nversion=%s\n' \
+    "$kind" "$sha" "$BRANCH" "${BUILD_NUMBER:-}" "${VERSION:-}" >"$BUILD_DIR/cloud-result.env"
+  GIT_INDEX_FILE="$idx" git -C "$WORKTREE" read-tree HEAD
+  GIT_INDEX_FILE="$idx" git -C "$WORKTREE" update-index --add --cacheinfo \
+    "100644,$(git -C "$WORKTREE" hash-object -w "$BUILD_DIR/cloud-result.env"),build/cloud-result/result.env"
+  for f in "$@"; do
+    GIT_INDEX_FILE="$idx" git -C "$WORKTREE" update-index --add --cacheinfo \
+      "100644,$(git -C "$WORKTREE" hash-object -w "$f"),build/cloud-result/files/$(basename "$f")"
+  done
+  commit="$(git -C "$WORKTREE" commit-tree "$(GIT_INDEX_FILE="$idx" git -C "$WORKTREE" write-tree)" -p "$sha" -m "Cloud $kind of ${sha:0:7}")"
+  rm -f "$idx"
+  git -C "$WORKTREE" push -q origin "$commit:refs/heads/cloud-results/$id" ||
+    die "Couldn't push the cloud $kind to cloud-results/$id."
+  RUN=""
+  for i in $(seq 1 30); do
+    sleep 4
+    RUN="$(gh run list -R "$SLUG" --workflow cloud-publish.yml --branch "cloud-results/$id" --limit 10 \
+      --json databaseId,headSha --jq "[.[] | select(.headSha == \"$commit\")][0].databaseId // empty")"
+    if [ -n "$RUN" ]; then break; fi
+  done
+  [ -n "$RUN" ] || die "Pushed the cloud $kind to cloud-results/$id but couldn't find its cloud-publish run."
+  RUN_URL="https://github.com/$SLUG/actions/runs/$RUN"
+  while :; do
+    sleep 10
+    state="$(gh_retry api "repos/$SLUG/actions/runs/$RUN" --jq '"\(.status) \(.conclusion // "")"')" ||
+      die "Lost contact with GitHub while cloud-publish was running: $RUN_URL (the run goes on)."
+    case "$state" in completed*) break ;; esac
+  done
+  [ "$state" = "completed success" ]
+}
+
 # report_pr <what> <result text>: posts a PC script's result, whatever it is, as a comment on the
 # open PR whose head is this commit ("PC build of <sha> finished: ..."). The thread agent watches
 # its PR, so the comment wakes it even when the Remote Control report never reaches it.
@@ -349,14 +417,102 @@ checkout_branch() {
   git -C "$MAIN_REPO" fetch -q origin main:main 2>/dev/null || true
 }
 
-# Olex tests changes to the pipeline himself (AGENTS.md, "Scripts and hooks"), so a branch that
+# show_branch <sha>: checks out, in the repo, the open feature branch whose build is commit <sha>,
+# as a PC build does, so the PC has the feature being tested. Skipped, with a note in NOTES, while a
+# PC build or check has the lock or tracked files have changes.
+show_branch() {
+  local branch dirty
+  branch="$(gh api "repos/$SLUG/commits/$1/pulls" \
+    --jq '[.[] | select(.state == "open" and .base.ref == "main")][0].head.ref // empty')" || return 0
+  [ -n "$branch" ] || return 0
+  if ! (set -C; echo "$$ ${MAIN_REPO##*/} $branch" >"$LOCK") 2>/dev/null; then
+    NOTES+=("$branch not checked out: a PC build or check is running.")
+    return 0
+  fi
+  dirty="$(git -C "$MAIN_REPO" status --porcelain --untracked-files=no)"
+  if [ -n "$dirty" ]; then
+    release_lock
+    NOTES+=("$branch not checked out: $MAIN_REPO has changes.")
+    return 0
+  fi
+  if git -C "$MAIN_REPO" fetch origin "$branch" && git -C "$MAIN_REPO" checkout --detach "origin/$branch"; then
+    git -C "$MAIN_REPO" fetch -q origin main:main 2>/dev/null || true
+    status "🖥️ $branch checked out on the PC."
+  else
+    NOTES+=("Couldn't check out $branch.")
+  fi
+  release_lock
+}
+
+# run_hook <name> <out> [args...]: runs the repo's .agents/hooks/<name> with its output (stdout and
+# stderr) in <out>, then adds <out> to the log. When it fails, TAIL holds its last 30 lines for the
+# result, so the agent rarely needs the log.
+TAIL=()
+run_hook() {
+  local name="$1" out="$2" rc=0
+  shift 2
+  bash "$WORKTREE/.agents/hooks/$name" "$@" >"$out" 2>&1 || rc=$?
+  cat "$out"
+  TAIL=()
+  if [ "$rc" != 0 ]; then mapfile -t TAIL < <(echo "Last lines of $name:"; tail -n 30 "$out" | sed 's/^/  /'); fi
+  return "$rc"
+}
+
+# ci_tail <run>: sets TAIL to the last 30 lines up to the first error of each failed job of CI run <run>.
+ci_tail() {
+  local id
+  TAIL=()
+  while read -r id; do
+    [ -n "$id" ] || continue
+    mapfile -t -O "${#TAIL[@]}" TAIL < <(echo "Last lines of failed job $id:"
+      gh api "repos/$SLUG/actions/jobs/$id/logs" 2>/dev/null | sed -E 's/^\xEF\xBB\xBF//; s/^[0-9T:.-]+Z //' |
+        awk '/^##\[error\]/ { print; exit } !/^##\[(group|endgroup)\]/ { print }' | tail -n 31 | sed 's/^/  /')
+  done < <(gh api "repos/$SLUG/actions/runs/$1/jobs" --jq '.jobs[] | select(.conclusion == "failure") | .id' 2>/dev/null)
+}
+
+# Failed rounds in a row, per branch, counted in .git (so per PC or cloud session) by agent-build
+# and agent-check: the third ends "stuck" instead of "checks-failed", and a "done" starts over.
+ROUNDS_FILE=""
+# count_rounds <branch>: counts this run's result for <branch> (nothing without a branch).
+count_rounds() {
+  [ -n "$1" ] || return 0
+  ROUNDS_FILE="$(git -C "$WORKTREE" rev-parse --path-format=absolute --git-path "agent-failed-rounds-${1//\//-}")"
+}
+
+# checks_failed <summary line...>: finishes checks-failed, or stuck on the third failed round in a row.
+checks_failed() {
+  local n=0
+  if [ -n "$ROUNDS_FILE" ]; then
+    n=$(( $(cat "$ROUNDS_FILE" 2>/dev/null || echo 0) + 1 ))
+    echo "$n" >"$ROUNDS_FILE"
+  fi
+  if [ "$n" -ge 3 ]; then
+    status "🧱 Failed $n rounds in a row: stopped."
+    finish stuck "$@" "Failed $n rounds in a row: tell Olex what keeps failing and stop."
+  fi
+  finish checks-failed "$@"
+}
+
+# pick_mode <branch> <pc state>: for "auto" (AGENTS.md step 3): everything runs on the PC, so with
+# the PC online it ends "use-pc", and offline "pc-offline": nothing runs until the PC is back, or
+# until Olex asks for CI or the cloud. <pc state> is --pc-online or --pc-offline, from the agent's
+# device list. <branch> is empty for agent-publish.
+pick_mode() {
+  case "$2" in
+    --pc-online) finish use-pc "This runs on the PC: hand the PC session \"bash .agents/$SCRIPT_NAME pc${1:+ $1}\"." ;;
+    --pc-offline) finish pc-offline "The PC is offline, so nothing ran." ;;
+    *) die "auto needs --pc-online or --pc-offline: the PC is online when your device list shows its folder with Remote Control state \"served\"." ;;
+  esac
+}
+
+# Olex tests changes to the pipeline himself (.agents/docs/pipeline.md), so a branch that
 # changes only pipeline files or documentation since main isn't built.
 
 # pipeline_file <path>: true for a file no build uses: the pipeline (.agents/, .github/workflows/),
 # documentation and rules (*.md files and docs/), and git and agent settings.
 pipeline_file() {
   case "$1" in
-    .agents/* | .github/workflows/* | *.md | docs/* | .gitignore | .gitattributes | .claude/* | LICENSE*) return 0 ;;
+    .agents/* | .github/workflows/* | *.md | docs/* | .gitignore | .gitattributes | .claude/* | .gitstat/* | LICENSE*) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -380,6 +536,19 @@ only_pipeline_changes() {
   while IFS= read -r f; do
     pipeline_file "$f" || return 1
   done <<<"$CHANGES"
+}
+
+# warn_own_checks: a ⚠️ status line when the branch changed its own checks (the quick-test,
+# full-check or build hook) since main: the builds and checks run the branch's own hooks, so Olex
+# should look at that change. A branch that changed only pipeline files isn't built anyway.
+warn_own_checks() {
+  local f hooks=""
+  branch_changes
+  while IFS= read -r f; do
+    case "$f" in .agents/hooks/quick-test | .agents/hooks/full-check | .agents/hooks/build) hooks+=" ${f##*/}" ;; esac
+  done <<<"$CHANGES"
+  [ -n "$hooks" ] || return 0
+  status "⚠️ This branch changes its own checks (${hooks# }): they run as changed. Look at that change before trusting a pass."
 }
 
 # Sets BRANCH to the current branch, or stops if it isn't a feature branch.

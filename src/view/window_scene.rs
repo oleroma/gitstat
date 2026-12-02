@@ -15,7 +15,7 @@
 use super::panel_scene::{centred, count_words, hit, measure, put, width};
 use super::{
     Cell, Mode, Palette, StatusView, cell_of, filter_key, prs_block, refresh, repo_row, rim,
-    rim_width, section_tint, spine, status_color, table_cells, title_bar, titles, tone_counts,
+    rim_width, section_color, section_text, section_tint, spine, status_color, table_cells, title_bar, titles, tone_counts,
 };
 use crate::config::Section;
 use crate::git::RepoStatus;
@@ -76,7 +76,8 @@ pub(crate) fn caption_font(cx: &App) -> &'static str {
 /// A cell of the table: a section's spine or a repo's column, with what
 /// it shows when it is in sight.
 enum CellPart {
-    Spine(Section, Option<AnyElement>),
+    /// A section's spine, in its colour.
+    Spine(Section, Hsla, Option<AnyElement>),
     Column(Option<Box<ColumnPart>>),
 }
 
@@ -376,10 +377,9 @@ impl WindowScene {
         let line = place::px(1.0, s).max(1);
         for ((cell, r), c) in self.cells.iter().zip(&l.cells).zip(&l.columns) {
             match (cell, c) {
-                (CellPart::Spine(section, _), _) => {
+                (CellPart::Spine(section, color, _), _) => {
                     parts.push(
-                        Part::fill(Key::Tint(*section), sh(*r), section_tint(*section, &p))
-                            .clipped(),
+                        Part::fill(Key::Tint(*section), sh(*r), section_tint(*color)).clipped(),
                     );
                     let edge = Rect::new(r.right - line, r.top, r.right, r.bottom);
                     parts.push(Part::fill(own.clone(), sh(edge), p.border).clipped());
@@ -515,7 +515,7 @@ impl WindowScene {
                 .zip(&layout.columns)
             {
                 match (cell, column) {
-                    (CellPart::Spine(_, slot), _) => {
+                    (CellPart::Spine(_, _, slot), _) => {
                         if let Some(slot) = slot.take()
                             && r.right > left
                             && r.left < right
@@ -881,6 +881,7 @@ impl StatusView {
         match &timelines {
             Some(t) if !empty => {
                 let all = table_cells(state);
+                let categories = state.config.categories();
                 let kinds: Vec<CellSpec> = all
                     .iter()
                     .map(|c| match c {
@@ -904,12 +905,23 @@ impl StatusView {
                     table.set_offset(point(px(-(scroll as f32) / s), px(0.0)));
                 }
                 for (i, cell) in all.iter().enumerate() {
-                    let seen = edges[i + 1] > scroll && edges[i] < scroll + view;
+                    // A flip builds them all: the repos out of sight turn
+                    // and travel to their own places with the rest, and
+                    // the table cuts them off there.
+                    let seen = staged.is_some()
+                        || (edges[i + 1] > scroll && edges[i] < scroll + view);
                     cells.push(match *cell {
-                        Cell::Spine(section, n) => CellPart::Spine(
-                            section,
-                            seen.then(|| spine(section, n, state.folded(section), &p)),
-                        ),
+                        Cell::Spine(section, n, chips) => {
+                            let color = section_color(section, &categories, &p);
+                            CellPart::Spine(
+                                section,
+                                color,
+                                seen.then(|| {
+                                    let words = section_text(section, &categories, n, chips);
+                                    spine(section, color, words, state.folded(section), &p)
+                                }),
+                            )
+                        }
                         Cell::Repo(repo) => CellPart::Column(seen.then(|| {
                             let c = Timelines::column(t, i, repo, &p, dark, live, window, cx);
                             Box::new(ColumnPart {

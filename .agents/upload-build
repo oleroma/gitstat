@@ -22,6 +22,12 @@ main() {
   fi
   gh release create "build/$n" "$@" -R "$SLUG" --verify-tag --prerelease --title "$version" --notes "$notes" >/dev/null ||
     die "Publishing build $n failed: gh release create didn't finish."
+  # A private repo (one with cloud-setup) runs prune.yml only by hand, to spend no CI minutes, so
+  # each PC build refreshes the latest release and deletes old builds here. A failure here keeps them.
+  if [ -f "$WORKTREE/.agents/hooks/cloud-setup" ]; then
+    bash "$AGENTS_DIR/update-latest" >/dev/null 2>&1 || true
+    bash "$AGENTS_DIR/prune-releases" >/dev/null 2>&1 || true
+  fi
   finish done "Published build $n: https://github.com/$SLUG/releases/tag/build/$n"
 }
 main "$@"

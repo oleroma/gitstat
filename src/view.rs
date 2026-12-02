@@ -1,7 +1,7 @@
 //! The status list, shared by the flyout panel and the normal window, plus
 //! the normal window itself (`show_window`, `close_window`).
 
-use crate::config::Section;
+use crate::config::{Category, Section};
 use crate::git::RepoStatus;
 use crate::github::{Checks, Mergeable, Pr, PrState, Review};
 use crate::monitor::WatchMode;
@@ -13,7 +13,8 @@ use crate::tray::TraySnapshot;
 use crate::win;
 use futures::channel::mpsc::UnboundedSender;
 use gpui::{
-    AnyElement, App, AppContext, Bounds, Context, Entity, FocusHandle, Global, Hsla, IntoElement,
+    AnyElement, App, AppContext, Bounds, Context, ElementId, Entity, FocusHandle, Global, Hsla,
+    IntoElement,
     ParentElement, Render, ScrollHandle, SharedString, Styled, Window, WindowAppearance,
     WindowBounds, WindowHandle, WindowKind, WindowOptions, canvas, div, point, prelude::*, px, rgb,
     size,
@@ -659,9 +660,15 @@ pub fn panel_rows(state: &AppState) -> usize {
         _ if state.folded(s) => 1,
         n => n + 1,
     };
-    let unsynced = state.unsynced();
-    let synced = state.statuses.len() - unsynced;
-    let repos = (section(unsynced, Section::NeedsYou) + section(synced, Section::Synced)).max(1);
+    let categories = state.config.categories();
+    let grouped = state.categorized(state.statuses.iter().collect(), crate::state::unix_now());
+    let repos = grouped
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| categories[*i].panel)
+        .map(|(i, repos)| section(repos.len(), Section::Category(i as u8)))
+        .sum::<usize>()
+        .max(1);
     // The pull requests' heading and rows, or the one GitHub problem line.
     let prs = match state.open_prs().len() {
         0 => usize::from(state.github_problem.is_some()),
@@ -690,8 +697,9 @@ pub(crate) const SPINE_WIDTH: f32 = 30.0;
 /// One cell of big mode's table, left to right.
 #[derive(Clone, Copy)]
 pub(crate) enum Cell<'a> {
-    /// A section's spine, with how many repos it holds.
-    Spine(Section, usize),
+    /// A section's spine, with how many repos it holds and what they
+    /// have to do.
+    Spine(Section, usize, Chips),
     Repo(&'a RepoStatus),
 }
 
@@ -705,23 +713,26 @@ impl Cell<'_> {
 }
 
 /// Big mode's table: each section with repos as its spine, then its
-/// repos' columns unless it is folded. Needs you, synced, then the GitHub
-/// repos with no clone, each in the configured order.
+/// repos' columns unless it is folded. The categories the big window
+/// shows, then the GitHub repos with no clone, each in the configured
+/// order.
 pub(crate) fn table_cells(state: &AppState) -> Vec<Cell<'_>> {
     let sorted = state.sorted(&state.statuses);
-    let (bad, good): (Vec<&RepoStatus>, Vec<&RepoStatus>) =
-        sorted.into_iter().partition(|s| !s.is_synced());
+    let categories = state.config.categories();
+    let grouped = state.categorized(sorted, crate::state::unix_now());
     let remote = state.sorted(&state.remote_statuses);
     let mut cells = Vec::new();
-    for (section, repos) in [
-        (Section::NeedsYou, bad),
-        (Section::Synced, good),
-        (Section::GithubOnly, remote),
-    ] {
+    let sections = grouped
+        .into_iter()
+        .enumerate()
+        .filter(|(i, _)| categories[*i].window)
+        .map(|(i, repos)| (Section::Category(i as u8), repos))
+        .chain([(Section::GithubOnly, remote)]);
+    for (section, repos) in sections {
         if repos.is_empty() {
             continue;
         }
-        cells.push(Cell::Spine(section, repos.len()));
+        cells.push(Cell::Spine(section, repos.len(), Chips::of(&repos)));
         if !state.folded(section) {
             cells.extend(repos.into_iter().map(Cell::Repo));
         }
@@ -736,45 +747,107 @@ pub(crate) fn cell_of(cells: &[Cell], path: &std::path::Path) -> Option<usize> {
         .position(|c| matches!(c, Cell::Repo(s) if s.path == path))
 }
 
+/// What a section's repos have to do, for its heading: how many have
+/// uncommitted changes, commits to push and commits to pull.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Chips {
+    pub dirty: usize,
+    pub ahead: usize,
+    pub behind: usize,
+}
+
+impl Chips {
+    pub(crate) fn of(repos: &[&RepoStatus]) -> Self {
+        let n = |f: fn(&RepoStatus) -> bool| repos.iter().filter(|s| f(s)).count();
+        Self {
+            dirty: n(|s| s.dirty),
+            ahead: n(|s| s.ahead > 0 || !s.unpushed_branches.is_empty()),
+            behind: n(|s| s.behind > 0),
+        }
+    }
+
+    /// As words after a heading: `· 3 changed ⬆2 ⬇1`, the ones there are.
+    fn words(&self) -> String {
+        let mut parts = Vec::new();
+        if self.dirty > 0 {
+            parts.push(format!("{} changed", self.dirty));
+        }
+        if self.ahead > 0 {
+            parts.push(format!("⬆{}", self.ahead));
+        }
+        if self.behind > 0 {
+            parts.push(format!("⬇{}", self.behind));
+        }
+        if parts.is_empty() {
+            String::new()
+        } else {
+            format!("  · {}", parts.join(" "))
+        }
+    }
+}
+
+/// A category's colour.
+pub(crate) fn tone_color(tone: crate::config::Tone, p: &Palette) -> Hsla {
+    use crate::config::Tone;
+    match tone {
+        Tone::Red => p.red,
+        Tone::Amber => p.amber,
+        Tone::Green => p.green,
+        Tone::Blue => p.button,
+        Tone::Purple => gpui::hsla(272.0 / 360.0, 0.62, 0.68, 1.0),
+        Tone::Grey => p.muted,
+    }
+}
+
 /// A section's colour: its heading's words in the panel and its spine's
 /// in the big window.
-pub(crate) fn section_color(section: Section, p: &Palette) -> Hsla {
+pub(crate) fn section_color(section: Section, categories: &[Category], p: &Palette) -> Hsla {
     match section {
-        Section::NeedsYou => p.red,
-        Section::Synced => p.green,
+        Section::Category(i) => categories
+            .get(i as usize)
+            .map_or(p.muted, |c| tone_color(c.tone, p)),
         Section::GithubOnly | Section::PullRequests => p.muted,
     }
 }
 
-/// A panel section heading's words.
 /// A section's heading words, alike in the panel and on its spine.
-pub(crate) fn section_text(section: Section, n: usize) -> String {
+pub(crate) fn section_text(
+    section: Section,
+    categories: &[Category],
+    n: usize,
+    chips: Chips,
+) -> String {
     match section {
-        Section::NeedsYou => format!("● {n} need you"),
-        Section::Synced => format!("✓ {n} synced"),
+        Section::Category(i) => match categories.get(i as usize) {
+            Some(c) => format!("{} {n} {}{}", c.glyph(), c.label, chips.words()),
+            None => n.to_string(),
+        },
         Section::PullRequests => format!("{n} pull requests"),
         Section::GithubOnly => format!("◌ {n} on GitHub only"),
     }
 }
 
-/// The faint wash of its colour behind a section's heading in the panel
+/// The faint wash of a section's colour behind its heading in the panel
 /// and its spine in the big window, alike.
-pub(crate) fn section_tint(section: Section, p: &Palette) -> Hsla {
-    section_color(section, p).opacity(0.10)
+pub(crate) fn section_tint(color: Hsla) -> Hsla {
+    color.opacity(0.10)
 }
 
 /// A section's spine in big mode: its fold arrow, count and name down a
 /// narrow column; a click folds or opens it. Its wash and the line at its
 /// side are the scene's parts, drawn under this.
-pub(crate) fn spine(section: Section, count: usize, folded: bool, p: &Palette) -> AnyElement {
-    let color = section_color(section, p);
-    let id = match section {
-        Section::NeedsYou => "spine-needs-you",
-        Section::Synced => "spine-synced",
-        Section::GithubOnly => "spine-github-only",
-        Section::PullRequests => "spine-prs",
+pub(crate) fn spine(
+    section: Section,
+    color: Hsla,
+    label: String,
+    folded: bool,
+    p: &Palette,
+) -> AnyElement {
+    let id: ElementId = match section {
+        Section::Category(i) => ("spine-category", i as usize).into(),
+        Section::GithubOnly => "spine-github-only".into(),
+        Section::PullRequests => "spine-prs".into(),
     };
-    let label = section_text(section, count);
     let len = crate::turned_text::length(&label, SPINE_TEXT);
     div()
         .id(id)

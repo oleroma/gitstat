@@ -1,6 +1,6 @@
 //! The app's shared state and the one input type the UI loop consumes.
 
-use crate::config::{BadgeNumber, Config};
+use crate::config::{BadgeNumber, Category, Config, Filter};
 use crate::git::RepoStatus;
 use crate::icon::Badge;
 use crate::monitor::WatchMode;
@@ -144,7 +144,62 @@ impl AppState {
             }
             BadgeNumber::PullRequestsForYou => prs(crate::github::Pr::needs_attention),
             BadgeNumber::ReviewRequests => prs(|p| p.review_requested),
+            BadgeNumber::Category(i) => self
+                .categorized(self.statuses.iter().collect(), unix_now())
+                .get(i as usize)
+                .map_or(0, Vec::len),
         }
+    }
+
+    /// Whether `s` passes `filter`, in a category that looks back `days`.
+    pub fn passes(&self, filter: Filter, s: &RepoStatus, days: f64, now: i64) -> bool {
+        let prs = || self.prs.get(&s.path).into_iter().flatten();
+        let within = (days.max(0.0) * 86_400.0) as i64;
+        match filter {
+            Filter::Unsynced => !s.is_synced(),
+            Filter::Synced => s.is_synced(),
+            Filter::Dirty => s.dirty,
+            Filter::Ahead => s.ahead > 0 || !s.unpushed_branches.is_empty(),
+            Filter::Behind => s.behind > 0,
+            Filter::NoUpstream => !s.has_upstream && s.error.is_none(),
+            Filter::Erroring => s.error.is_some() || s.fetch_failed || s.fetch_errored,
+            Filter::OffTrunk => s.off_trunk(),
+            Filter::Stashes => s.stashes > 0,
+            Filter::PullRequests => prs().next().is_some(),
+            Filter::PullRequestsForYou => prs().any(crate::github::Pr::needs_attention),
+            Filter::ReviewRequests => prs().any(|p| p.review_requested),
+            Filter::Active => {
+                let last = s.last_worked.max(s.last_commit);
+                last > 0 && now - last <= within
+            }
+            Filter::Quiet => s.last_commit > 0 && now - s.last_commit > within,
+        }
+    }
+
+    /// Whether `category` picks `s`: any of its filters, or all of them;
+    /// one with none picks every repo.
+    pub fn picks(&self, category: &Category, s: &RepoStatus, now: i64) -> bool {
+        let pass = |f: &Filter| self.passes(*f, s, category.days, now);
+        if category.filters.is_empty() {
+            true
+        } else if category.all {
+            category.filters.iter().all(pass)
+        } else {
+            category.filters.iter().any(pass)
+        }
+    }
+
+    /// `repos` sorted into the categories, in their order: each in the
+    /// first that picks it; one no category picks is in none.
+    pub fn categorized<'a>(&self, repos: Vec<&'a RepoStatus>, now: i64) -> Vec<Vec<&'a RepoStatus>> {
+        let categories = self.config.categories();
+        let mut out = vec![Vec::new(); categories.len()];
+        for s in repos {
+            if let Some(i) = categories.iter().position(|c| self.picks(c, s, now)) {
+                out[i].push(s);
+            }
+        }
+        out
     }
 
     /// The badge's number in words, when it counts something other than
@@ -171,6 +226,14 @@ impl AppState {
                 plural("pull request needs you", "pull requests need you")
             }
             BadgeNumber::ReviewRequests => plural("review asked of you", "reviews asked of you"),
+            BadgeNumber::Category(i) => {
+                let label = self
+                    .config
+                    .categories()
+                    .get(i as usize)
+                    .map_or_else(String::new, |c| c.label.clone());
+                format!("in {label}")
+            }
         };
         Some(format!("{n} {what}"))
     }
@@ -351,7 +414,7 @@ impl AppState {
     /// mode share it, and config.json keeps it.
     #[cfg_attr(not(windows), allow(dead_code))]
     pub fn folded(&self, section: crate::config::Section) -> bool {
-        self.filter.trim().is_empty() && self.config.folds.folded(section)
+        self.filter.trim().is_empty() && self.config.folded(section)
     }
 
     /// The listed repos' open pull requests, most pressing first.
@@ -397,6 +460,30 @@ impl AppState {
                 && !listed.iter().any(|l| l.path == s.path)
             {
                 listed.push(s);
+            }
+        }
+        // The repos of the categories pinned to it, but for the ones
+        // taken out of it.
+        let pinned_categories: Vec<usize> = self
+            .config
+            .categories()
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.float)
+            .map(|(i, _)| i)
+            .collect();
+        if !pinned_categories.is_empty() {
+            let sorted = self.sorted(&self.statuses);
+            let sorted = self.categorized(sorted, now);
+            for i in pinned_categories {
+                for s in &sorted[i] {
+                    let name = Self::listed_name(s);
+                    let out = lists.hidden.iter().any(|h| same_name(h, &name))
+                        || lists.taken_out.iter().any(|(k, _)| same_name(k, &name));
+                    if !out && !listed.iter().any(|l| l.path == s.path) {
+                        listed.push(s);
+                    }
+                }
             }
         }
         if let Some(within) = self.config.float_recent_secs() {
@@ -644,7 +731,7 @@ pub enum Input {
     Tray(tray_icon::TrayIconEvent),
     Menu(tray_icon::menu::MenuEvent),
     /// A monitor's update, with the slot of the folder it watches.
-    Monitor(usize, crate::monitor::Update),
+    Monitor(usize, Box<crate::monitor::Update>),
     /// A click on the badge.
     Overlay,
     /// The badge was asked to grow into the floating view, or back.
@@ -664,6 +751,13 @@ pub enum Input {
     NewBuild,
     /// A change made in the settings window.
     Action(crate::tray::TrayAction),
+}
+
+/// Now, Unix seconds.
+pub fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
 }
 
 #[cfg(test)]
@@ -816,9 +910,9 @@ mod tests {
         assert_eq!(order(&s), ["a", "b", "c"]);
         s.filter = "B".into();
         assert_eq!(order(&s), ["b"]);
-        assert!(!s.folded(crate::config::Section::Synced));
+        assert!(!s.folded(crate::config::Section::Category(1)));
         s.filter.clear();
-        assert!(s.folded(crate::config::Section::Synced));
+        assert!(s.folded(crate::config::Section::Category(1)));
         s.config.sort = RepoSort::Status;
         assert_eq!(order(&s), ["a", "b", "c"]);
         s.config.sort = RepoSort::LastCommit;

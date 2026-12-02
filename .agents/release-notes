@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Prints a build's pre-release notes: "What's new since build <m>", one line per commit
 # message since the newest earlier build/<m> whose commit this build contains (merges,
-# "Start <feature>" and rules-sync commits left out), then the given footer line. Reads GitHub only, so it works on the PC and in CI.
+# "Start <feature>" and rules-sync commits left out), with "Other: " commits under "Other features",
+# then the given footer line. Reads GitHub only, so it works on the PC and in CI.
 # Usage: .agents/release-notes <sha> <n> "<footer>"
 set -uo pipefail
 sha="$1" n="$2" footer="${3:-}"
@@ -20,10 +21,11 @@ if [ -n "$prev" ]; then
   lines="$(gh api "repos/$slug/compare/${prev#* }...$sha" --jq '.commits[]
     | select((.parents | length) < 2) | .commit.message | split("\n")[0]
     | select(startswith("Start ") or startswith("Sync shared agent rules") | not) | "- " + .' 2>/dev/null | tail -n 30)"
-  if [ -n "$lines" ]; then
-    printf "**What's new since build %s**\n%s\n\n" "${prev%% *}" "$lines"
-  else
-    printf "Same code as build %s.\n\n" "${prev%% *}"
-  fi
+  # Commits for work unrelated to the feature start with "Other: " and get their own section.
+  feature="$(grep -v '^- Other: ' <<<"$lines" || true)"
+  other="$(grep '^- Other: ' <<<"$lines" | sed 's/^- Other: /- /' || true)"
+  if [ -n "$feature" ]; then printf "**What's new since build %s**\n%s\n\n" "${prev%% *}" "$feature"; fi
+  if [ -n "$other" ]; then printf "**Other features**\n%s\n\n" "$other"; fi
+  if [ -z "$lines" ]; then printf "Same code as build %s.\n\n" "${prev%% *}"; fi
 fi
 printf '%s\n' "$footer"
