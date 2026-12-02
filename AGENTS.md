@@ -48,3 +48,28 @@ When Olex says "sup", reply with one line per piece of current work, the ones th
 - So that every session has the latest rules, project memory keeps an exact copy of this repo's `AGENTS.md` in files `rules-1` to `rules-N`, and the first line of the memory index says "Read rules-1 to rules-N before any work." At the start of every session, run `bash .agents/agent-rules <commit in rules-1>`; when it writes a new copy, replace the rules files with its files, adding only each memory file's header, and fix N. When `agent-merge` prints a `rules-changed` line, post its ❓ line with one line on what changed, and run `agent-rules` only when Olex says yes. Keep no other rules in memory or project instructions. A coordinator passes Olex's words on by attaching his message, not by rewording it.
 - Rules for one repo go below the end marker, written by Olex or by an agent when Olex asks. Where they disagree with a shared rule, the repo rule wins in that repo. Otherwise leave all agent instruction files alone and bring any needed change to Olex.
 <!-- shared rules: end -->
+
+# gitstat
+
+A Windows tray app (Rust, GPUI 0.2.2) that watches every git repo under one folder and shows whether each is in sync with its remote, plus a GitHub-only Android app in `android/`. How the code is laid out: `README.md` "How it works".
+
+## Checks
+- Quick tests (`.agents/hooks/quick-test`): `cargo test --locked`, and `:core:test` for the phone. Full checks (`.agents/hooks/full-check`): `cargo clippy --locked --all-targets -- -D warnings`, and `:app:lintRelease`.
+- A cloud session can't build the exe or check Windows-only code (GPUI compiles its shaders only on Windows); it can lint and test the rest: see the `cloud-check` skill.
+
+## Traps
+- `tests/self_test.rs` opens gitstat on the screen; it runs only with `GITSTAT_SELF_TEST` set. Never set it unless Olex asks.
+- When Olex reports odd behaviour, first make sure which exe he runs: the installed one (`%LOCALAPPDATA%\Programs\gitstat`) or `D:\dev\gitstat\build\gitstat.exe`.
+- An update may restart a running gitstat but never start a stopped one.
+
+## Decisions
+- Animations (flip, morph, slide, scroll) must be pixel-perfect on every frame: the light rim keeps its thickness, nothing blips or fades while anything moves, shared parts land exactly on their twins, and drawn shadows hand over seamlessly to Windows' own. Opening and closing are coherent reverses; check every change in both directions. Any scroll before a flip is an animated glide, never a jump. Prefer more padding to moving things.
+- Always the correct fix, not a workaround; smooth and snappy beats feature count.
+
+## Docs
+- `.claude/rules/ui.md`: GPUI and window traps; loads for `src/`.
+- `.claude/rules/phone.md`: the Android app; loads for `android/`.
+- `.claude/skills/cloud-check/SKILL.md`: lint and test in a cloud session, and what that can't cover.
+- `README.md`: what gitstat does, its settings, and "How it works" (a map of `src/`).
+- `inspiration.md`: every outside product named in gitstat; add to it when code or docs name a new one.
+- `tools/flip-check.py`: compares recorded flip frames (Settings > Diagnostics > Record frames) for one-frame blips.
