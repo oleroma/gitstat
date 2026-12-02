@@ -95,13 +95,41 @@ yet. Click the row to open the details, which list the hanging and in-review
 branches by name with their age, the worktrees and the last merge; click
 again to fold them.
 
+Click a column's header to show the repo's **health** in place of its
+commits: its pull requests, its branches by fate, a 30-day activity chart and
+its sync state.
+
 Below the header runs the repo's history, newest at the top. The wheel
 over it scrolls it; anywhere else in the window, column headers included, the
-wheel scrolls the table sideways. A double-click goes back to the top. With
+wheel scrolls the table sideways. Pressing and dragging pans the table
+sideways, up and down or diagonally. A double-click on the health bar takes
+every column back to its top. With
 **Settings ▸ Status views ▸ Scroll columns together** (on by default) every column scrolls with it, row
 for row like the panel's strips, and thin lines between the rows line them
-up across the table; a column with fewer commits stops at its last. Hover a
-commit for its card, which shows the commit's whole message.
+up across the table; a column with fewer commits stops at its last.
+
+**Click a row** to open it across the table: each commit in it shows its card
+with the commit's whole message (long cards are capped; Ctrl+wheel scrolls
+them), and the tree's lines stretch to fit. A double-click on a row goes to
+the top without closing the row. **Ctrl+click** a commit to open that one
+whole in its own column until the next row opens; in an open row, Ctrl+click
+shows that cell whole until the next click.
+
+### Categories
+
+The panel and the window sort the cloned repos into **categories**, each
+with its label, colour and a collapse bar that counts what its repos have to
+do. Out of the box there are two: "need you" (the unsynced repos) and
+"synced" (the rest). **Settings ▸ Categories** adds, removes and reorders
+them. A category picks repos by filters (unsynced, synced, uncommitted
+changes, to push, to pull, no upstream, erroring, off the default branch,
+stashes, open pull requests, pull requests needing you, reviews asked of you,
+active lately, quiet for a while), matching any or all of them; one with no
+filter takes every repo left. Each repo is in the first category that picks
+it, top to bottom. Per category, switches show it in the panel, the big
+window and the floating view, and it can keep its own order, optionally
+turned round so the latest is at the bottom. The badge's number can count a
+category.
 
 A repo's name is its path below `path`, such as `dev\gitstat`, and lists
 everywhere sort by it.
@@ -114,7 +142,8 @@ everywhere sort by it.
 - **Settings…**, which opens the settings window: General (start with
   Windows, the folders to watch, folder depth, watching for changes, how
   often to fetch), Status views, Icon and badge (notifications, the corner
-  badge, the number on the icon), Folder icons and GitHub
+  badge, the number on the icon), Categories, Folder icons, GitHub and
+  Diagnostics
 - **Quit**
 
 With the panel turned off, a left-click opens the window instead; with both
@@ -484,6 +513,22 @@ running. gitstat.exe is a windowed app, so run it from PowerShell as
 `.\gitstat.exe --once | Out-Host` to have the terminal wait for its output
 and set `$LASTEXITCODE`, or from cmd as `start /wait gitstat.exe --once`.
 
+## Phone app
+
+`android/` holds gitstat for Android, built with the PC app as
+`gitstat-phone.apk` (the same version number). It reads only GitHub, with a
+fine-grained token that can only read, kept encrypted on the phone; nothing
+is cloned there. A repo's dot is red while some branch has commits that
+aren't on the default branch yet, and green when everything is merged.
+
+- **The app** shows one repo per screen with its tree filling the width:
+  swipe sideways for the next repo (red ones first) and scroll down through
+  its history. Tapping the name opens its branches and pull requests.
+- **The widget** lists a row per repo, red ones first, each with its dot,
+  name and tree as a strip, newest commit on the right, as in the tray.
+- **In the background** it refreshes every 15 minutes while online and
+  notifies when a repo turns red, naming the branches that aren't merged.
+
 ## Build from source
 
 You need [Rust](https://rustup.rs/) and the Visual Studio C++ build tools with
@@ -526,6 +571,9 @@ folder-icon tests. They also run on Linux, where only `--once` is available.
 - `src/repo_menu.rs` is a repo's right-click menu, run on a thread of its
   own; `src/notify.rs` works out and shows the notifications;
   `src/settings.rs` is the settings window.
+- `android/core` is the phone app's GitHub reader, model and trees (`Tree.kt`
+  ports `src/graph.rs`); `android/app` is its screens, widget and background
+  refresh.
 - `src/config.rs` reads and writes `config.json`. `src/autostart.rs` adds or
   removes gitstat under
   `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.

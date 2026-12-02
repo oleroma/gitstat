@@ -70,6 +70,6 @@ A Windows tray app (Rust, GPUI 0.2.2) that watches every git repo under one fold
 - `.claude/rules/ui.md`: GPUI and window traps; loads for `src/`.
 - `.claude/rules/phone.md`: the Android app; loads for `android/`.
 - `.claude/skills/cloud-check/SKILL.md`: lint and test in a cloud session, and what that can't cover.
-- `README.md`: what gitstat does, its settings, and "How it works" (a map of `src/`).
+- `README.md`: what gitstat does, its settings, categories, the phone app, and "How it works" (a map of `src/` and `android/`). Update it when a feature or setting changes.
 - `inspiration.md`: every outside product named in gitstat; add to it when code or docs name a new one.
 - `tools/flip-check.py`: compares recorded flip frames (Settings > Diagnostics > Record frames) for one-frame blips.
