@@ -76,6 +76,8 @@ pub enum TrayAction {
     SetFloatSort(Option<RepoSort>, bool),
     /// The panel was dragged to this width, logical px.
     SetPanelWidth(f32),
+    /// The panel's label column was dragged to this width, logical px.
+    SetPanelLabel(f32),
 
     /// Folds or opens a section of the repo list, in the panel and big
     /// mode both.

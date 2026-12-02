@@ -73,6 +73,10 @@ pub struct PanelSlot {
     fitted: Option<Instant>,
     /// Its inner edge being dragged to resize it.
     resize: Option<Resize>,
+    /// The edge between its trees and its labels being dragged: where
+    /// the mouse went down (physical px), the labels' width then and now
+    /// (logical px).
+    split: Option<(i32, f32, f32)>,
 }
 
 /// A drag of the panel's inner edge: where the mouse went down (physical
@@ -184,6 +188,78 @@ pub fn end_resize(cx: &mut App) {
         let width = r.width.round();
         let _ = ui.input.unbounded_send(crate::state::Input::Action(
             crate::tray::TrayAction::SetPanelWidth(width),
+        ));
+    }
+}
+
+/// The width of the panel's label column, logical px: as it is being
+/// dragged, else as set.
+pub fn label_width(cx: &App) -> f32 {
+    let live = cx
+        .try_global::<PanelSlot>()
+        .and_then(|s| s.split.map(|(_, _, w)| w));
+    let set = || {
+        cx.try_global::<Ui>()
+            .map_or(crate::scene::panel::LABEL, |ui| {
+                ui.state.read(cx).config.panel_label
+            })
+    };
+    let w = live.unwrap_or_else(set);
+    if w.is_finite() && w > 0.0 {
+        w
+    } else {
+        crate::scene::panel::LABEL
+    }
+}
+
+/// The mouse went down on the edge between the trees and the labels.
+pub fn begin_split(cx: &mut App) {
+    let from = label_width(cx);
+    cx.default_global::<PanelSlot>().split = Some((win::cursor_pos().0, from, from));
+}
+
+/// The edge between the trees and the labels is held.
+pub fn splitting(cx: &App) -> bool {
+    cx.try_global::<PanelSlot>()
+        .is_some_and(|s| s.split.is_some())
+}
+
+/// The mouse moved with that edge held: it follows, the labels growing
+/// as it goes left. True when their width changed.
+pub fn drag_split(cx: &mut App) -> bool {
+    let panel_w = width(cx);
+    let Some(slot) = cx.try_global::<PanelSlot>() else {
+        return false;
+    };
+    let (Some((mouse, from, now)), Some(anchor)) = (slot.split, slot.anchor) else {
+        return false;
+    };
+    let (ax, ay) = anchor_rect(anchor).centre();
+    let scale = view::sane_scale(win::monitor_at(ax, ay).scale);
+    let d = (win::cursor_pos().0 - mouse) as f32 / scale;
+    let most = (panel_w - crate::scene::panel::TREES_MIN).max(crate::scene::panel::LABEL_MIN);
+    let w = (from - d)
+        .clamp(crate::scene::panel::LABEL_MIN, most)
+        .round();
+    if (w - now).abs() < 0.01 {
+        return false;
+    }
+    if let Some(split) = &mut cx.default_global::<PanelSlot>().split {
+        split.2 = w;
+    }
+    true
+}
+
+/// The edge was let go: the labels' width is kept.
+pub fn end_split(cx: &mut App) {
+    let Some((_, from, width)) = cx.default_global::<PanelSlot>().split.take() else {
+        return;
+    };
+    if (width - from).abs() >= 0.5
+        && let Some(ui) = cx.try_global::<Ui>()
+    {
+        let _ = ui.input.unbounded_send(crate::state::Input::Action(
+            crate::tray::TrayAction::SetPanelLabel(width),
         ));
     }
 }
@@ -602,6 +678,7 @@ fn track_mouse(handle: WindowHandle<StatusView>, cx: &mut App) {
                 // Its edge, held, keeps the mouse wherever it goes.
                 let on_panel = flipping
                     || slot.resize.is_some()
+                    || slot.split.is_some()
                     || slot.shown
                         && !slot.leaving
                         && (rect.left..rect.right).contains(&x)

@@ -330,6 +330,9 @@ pub struct Config {
     /// The panel's width, logical px: dragged wider at its inner edge, for
     /// longer strips and rows opened into their chronology.
     pub panel_width: f32,
+    /// The panel's label column's width, logical px: dragged at its edge
+    /// beside the trees.
+    pub panel_label: f32,
     /// How long the flip between the panel and the window takes, in ms.
     pub flip_ms: u32,
     /// For checking the flip and the panel's slide: each saves every frame
@@ -631,6 +634,7 @@ impl Default for Config {
             flip_animation: true,
             panel_slide_ms: 150,
             panel_width: crate::scene::panel::WIDTH,
+            panel_label: crate::scene::panel::LABEL,
             flip_ms: 560,
             record_frames: false,
             flip_frames: String::new(),

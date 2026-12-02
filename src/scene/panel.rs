@@ -44,8 +44,12 @@ pub const TINY: f32 = 12.0;
 const PAD_X: f32 = 16.0;
 const PAD_Y: f32 = 12.0;
 const GAP: f32 = 8.0;
-/// The most a row's status takes of its label's second line.
-const STATUS_MAX: f32 = LABEL * 0.6;
+/// The most a row's status takes of its label's second line, of the
+/// label column's width.
+const STATUS_SHARE: f32 = 0.6;
+/// The narrowest the label column and the trees beside it may be dragged.
+pub const LABEL_MIN: f32 = 96.0;
+pub const TREES_MIN: f32 = 120.0;
 
 /// A line's height for words `size` px high, as GPUI sets it: the golden
 /// ratio, on whole px.
@@ -74,6 +78,8 @@ pub struct Spec {
     pub footer: Option<i32>,
     /// How far the list is scrolled.
     pub scroll: i32,
+    /// The label column's width, logical px: `LABEL` when 0.
+    pub label: f32,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -299,7 +305,8 @@ pub fn layout(spec: &Spec) -> Layout {
 
     // Where the list's parts are now, scrolled.
     let at = |v: f32| e(header_h + v) - scroll;
-    let label_w = e(LABEL);
+    let label_l = if spec.label > 0.0 { spec.label } else { LABEL };
+    let label_w = e(label_l).min((w - e(TREES_MIN)).max(e(LABEL_MIN)));
     let label_left = (w - label_w).max(0);
     let mut headings = Vec::new();
     let mut rows = Vec::new();
@@ -345,7 +352,7 @@ pub fn layout(spec: &Spec) -> Layout {
                 // The status keeps its width, up to its share; the
                 // checkout takes what is left.
                 let room = words_right - words_left;
-                let status_w = row.status.min(e(STATUS_MAX)).min(room).max(0);
+                let status_w = row.status.min(e(label_l * STATUS_SHARE)).min(room).max(0);
                 let checkout_w = row.checkout.min(room - e(4.0) - status_w).max(0);
                 let status_left = words_left + checkout_w + e(4.0);
                 (
@@ -466,6 +473,7 @@ mod tests {
             tail: vec![e(36.0) + 3 * e(38.0)],
             footer: Some(e(36.0)),
             scroll: 0,
+            label: LABEL,
         }
     }
 
@@ -566,7 +574,7 @@ mod tests {
     fn long_words_are_cut_to_the_label() {
         let l = layout(&spec(1.25));
         let r = &l.rows[1];
-        assert_eq!(r.status.width(), px(STATUS_MAX, 1.25));
+        assert_eq!(r.status.width(), px(LABEL * STATUS_SHARE, 1.25));
         assert!(r.checkout.width() > 0);
         assert!(r.status.right <= r.name.right);
     }

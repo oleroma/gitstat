@@ -646,6 +646,7 @@ fn on_action(action: TrayAction, cx: &mut App) -> bool {
             cx,
         ),
         TrayAction::SetPanelWidth(width) => change_setting(|c| c.panel_width = width, cx),
+        TrayAction::SetPanelLabel(width) => change_setting(|c| c.panel_label = width, cx),
         TrayAction::Fold(section) => change_setting(|c| c.toggle_fold(section), cx),
         TrayAction::SetCategories(categories) => {
             // A category pinned to the floating view again brings back

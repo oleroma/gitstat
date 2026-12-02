@@ -90,6 +90,8 @@ pub(super) struct PanelScene {
     /// Its inner edge, which a drag resizes it by, and whether that is
     /// its left one.
     edge: Option<(AnyElement, bool)>,
+    /// The edge between its trees and its labels, which a drag moves.
+    split: Option<AnyElement>,
 }
 
 /// How wide the panel's inner edge is held, logical px.
@@ -277,6 +279,7 @@ impl PanelScene {
             tail: tail_heights,
             footer: footer.as_ref().map(|(_, h)| *h),
             scroll: wanted,
+            label: panel::label_width(cx),
         });
         // Scrolled past its end (rows went, a section folded): back to it.
         if layout.scroll != wanted {
@@ -535,6 +538,19 @@ impl PanelScene {
             } else {
                 Rect::new(w - grip, 0, w, h)
             };
+            top.push(put(slot, r, at, s, alpha, window, cx));
+        }
+        if let Some(slot) = self.split.take()
+            && let Some(row) = layout.rows.first()
+        {
+            let grip = place::px(EDGE_GRIP, s);
+            let x = row.label.left;
+            let r = Rect::new(
+                x - grip / 2,
+                layout.list.top,
+                x + grip / 2,
+                layout.list.bottom,
+            );
             top.push(put(slot, r, at, s, alpha, window, cx));
         }
 
@@ -996,6 +1012,17 @@ impl StatusView {
                     .into_any_element();
                 (grip, panel::resizes_left(cx))
             }),
+            split: (!staged).then(|| {
+                div()
+                    .id("panel-split")
+                    .size_full()
+                    .cursor(gpui::CursorStyle::ResizeLeftRight)
+                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                        panel::begin_split(cx);
+                    })
+                    .into_any_element()
+            }),
         };
         div()
             .id("root")
@@ -1012,11 +1039,16 @@ impl StatusView {
             .track_focus(&self.focus)
             // The panel's edge, held, follows the mouse anywhere.
             .on_mouse_move(|_, window, cx| {
-                if panel::resizing(cx) && panel::drag_resize(cx) {
+                if panel::resizing(cx) && panel::drag_resize(cx)
+                    || panel::splitting(cx) && panel::drag_split(cx)
+                {
                     window.refresh();
                 }
             })
-            .on_mouse_up(gpui::MouseButton::Left, |_, _, cx| panel::end_resize(cx))
+            .on_mouse_up(gpui::MouseButton::Left, |_, _, cx| {
+                panel::end_resize(cx);
+                panel::end_split(cx);
+            })
             .key_context("StatusView")
             .on_key_down(move |event, window, cx| {
                 if filter_key(&filter_state, event, super::Mode::Panel, window, cx) {
