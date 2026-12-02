@@ -80,6 +80,9 @@ pub struct Spec {
     pub scroll: i32,
     /// The label column's width, logical px: `LABEL` when 0.
     pub label: f32,
+    /// How tall the time ruler under the top bar is, logical px: 0 while
+    /// no row is open into its chronology.
+    pub ruler: f32,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -176,6 +179,8 @@ pub struct Layout {
     pub max_scroll: i32,
     pub headings: Vec<Heading>,
     pub rows: Vec<Row>,
+    /// The time ruler over the trees, when it shows.
+    pub ruler: Option<Rect>,
     pub tail: Vec<Rect>,
     pub footer: Option<Rect>,
 }
@@ -288,12 +293,16 @@ pub fn layout(spec: &Spec) -> Layout {
             top
         })
         .collect();
-    let content = e(header_h + y) - e(header_h);
+    // The time ruler, while rows are open into their chronology: under the
+    // top bar, over the list.
+    let ruler_h = spec.ruler.max(0.0);
+    let top_h = header_h + ruler_h;
+    let content = e(top_h + y) - e(top_h);
 
     // The bottom bar, and the list between the bars: as tall as what it
     // holds, until the panel is as tall as it may be.
     let footer_h = spec.footer.unwrap_or(0).max(0);
-    let list_top = e(header_h);
+    let list_top = e(top_h);
     let room = (spec.max_height - list_top - footer_h).max(0);
     let list_h = content.min(room);
     let list = Rect::new(0, list_top, w, list_top + list_h);
@@ -304,10 +313,11 @@ pub fn layout(spec: &Spec) -> Layout {
     let scroll = spec.scroll.clamp(0, max_scroll);
 
     // Where the list's parts are now, scrolled.
-    let at = |v: f32| e(header_h + v) - scroll;
+    let at = |v: f32| e(top_h + v) - scroll;
     let label_l = if spec.label > 0.0 { spec.label } else { LABEL };
     let label_w = e(label_l).min((w - e(TREES_MIN)).max(e(LABEL_MIN)));
     let label_left = (w - label_w).max(0);
+    let ruler = (ruler_h > 0.0).then(|| Rect::new(0, e(header_h), label_left, list_top));
     let mut headings = Vec::new();
     let mut rows = Vec::new();
     for p in &placed {
@@ -417,6 +427,7 @@ pub fn layout(spec: &Spec) -> Layout {
         max_scroll,
         headings,
         rows,
+        ruler,
         tail,
         footer,
     }
@@ -474,6 +485,7 @@ mod tests {
             footer: Some(e(36.0)),
             scroll: 0,
             label: LABEL,
+            ruler: 0.0,
         }
     }
 

@@ -92,6 +92,11 @@ pub(super) struct PanelScene {
     edge: Option<(AnyElement, bool)>,
     /// The edge between its trees and its labels, which a drag moves.
     split: Option<AnyElement>,
+    /// The time ruler under its top bar while rows are open into their
+    /// chronology: how tall, logical px, and what draws it.
+    ruler: (f32, Option<AnyElement>),
+    /// An open stack, over the whole list.
+    stack: Option<AnyElement>,
 }
 
 /// How wide the panel's inner edge is held, logical px.
@@ -280,6 +285,7 @@ impl PanelScene {
             footer: footer.as_ref().map(|(_, h)| *h),
             scroll: wanted,
             label: panel::label_width(cx),
+            ruler: self.ruler.0,
         });
         // Scrolled past its end (rows went, a section folded): back to it.
         if layout.scroll != wanted {
@@ -539,6 +545,12 @@ impl PanelScene {
                 Rect::new(w - grip, 0, w, h)
             };
             top.push(put(slot, r, at, s, alpha, window, cx));
+        }
+        if let (Some(slot), Some(r)) = (self.ruler.1.take(), layout.ruler) {
+            top.push(put(slot, r, at, s, alpha, window, cx));
+        }
+        if let Some(slot) = self.stack.take() {
+            top.push(put(slot, layout.list, at, s, alpha, window, cx));
         }
         if let Some(slot) = self.split.take()
             && let Some(row) = layout.rows.first()
@@ -1012,6 +1024,14 @@ impl StatusView {
                     .into_any_element();
                 (grip, panel::resizes_left(cx))
             }),
+            ruler: match &timelines {
+                Some(t) if !staged => Timelines::ruler_bar(t, &p, dark, cx),
+                _ => (0.0, None),
+            },
+            stack: match &timelines {
+                Some(t) if !staged => Timelines::stack_view(t, &p, dark, cx),
+                _ => None,
+            },
             split: (!staged).then(|| {
                 div()
                     .id("panel-split")

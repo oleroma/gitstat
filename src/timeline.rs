@@ -326,8 +326,10 @@ pub struct Timelines {
     /// Each card's Ctrl+wheel scroll and its message's whole height, by
     /// commit id.
     chrono_cards: HashMap<String, (f32, f32)>,
-    /// The open row whose ruler the mouse is on.
-    ruler_lit: Option<PathBuf>,
+    /// The mouse is on the time ruler; where that is across its window,
+    /// and how wide, logical px.
+    ruler_lit: bool,
+    ruler_at: (f32, f32),
     /// Rows the flip closed, to open again with the panel.
     chrono_parked: Vec<PathBuf>,
     /// Which commit each stack's card shows, by its newest commit's id;
@@ -335,6 +337,9 @@ pub struct Timelines {
     chrono_pick: HashMap<String, usize>,
     chrono_big: Option<chrono::Big>,
     chrono_flip: f32,
+    /// The open stack's list: how far it is scrolled, and its height.
+    chrono_stack_scroll: f32,
+    chrono_stack_h: f32,
 }
 
 /// A repo's strip in the panel ([`Timelines::strip`]).
@@ -406,11 +411,14 @@ impl Timelines {
             chrono_press: None,
             chrono_width: 0.0,
             chrono_cards: HashMap::new(),
-            ruler_lit: None,
+            ruler_lit: false,
+            ruler_at: (0.0, 0.0),
             chrono_parked: Vec::new(),
             chrono_pick: HashMap::new(),
             chrono_big: None,
             chrono_flip: 0.0,
+            chrono_stack_scroll: 0.0,
+            chrono_stack_h: 0.0,
         }
     }
 
@@ -1104,7 +1112,8 @@ impl Timelines {
         };
         let (scale, zooming) = t.scale(now);
         let time = (open_t > 0.0).then_some((scale, open_t));
-        let ruler = open_t * chrono::RULER;
+        // The ruler is the panel's own, at its top.
+        let ruler = 0.0;
         let below = open_t * chrono::BELOW;
         // Its commits' cards, laid out where their dots will be.
         let width = t.chrono_width;
@@ -1130,7 +1139,8 @@ impl Timelines {
             Some(g) if open_t > 0.0 => {
                 let scale = crate::view::sane_scale(crate::win::primary_monitor().scale);
                 let room = crate::panel::room(cx).map_or(900.0, |(_, h)| h as f32 / scale);
-                t.big_extra(g, &path, &groups, (room - 220.0).max(chrono::CARD_H))
+                let _ = g;
+                t.big_extra(&path, (room - 220.0).max(chrono::CARD_H))
             }
             _ => 0.0,
         };
@@ -1171,8 +1181,6 @@ impl Timelines {
             None => Vec::new(),
         };
         let is_open = !float && t.chrono_open(&path);
-        // The mouse is on its ruler, which the wheel zooms.
-        let lit = is_open && t.ruler_lit.as_deref() == Some(path.as_path());
         let moving = gliding || grow.going() || opening || (time.is_some() && zooming);
         let strip_bounds = std::rc::Rc::new(std::cell::Cell::new(None::<Bounds<Pixels>>));
         let painted_bounds = strip_bounds.clone();
@@ -1217,7 +1225,7 @@ impl Timelines {
                 // so the hover card, which occludes it, keeps its clicks.
                 window.insert_hitbox(bounds, HitboxBehavior::Normal)
             },
-            move |bounds, hitbox, window, cx| {
+            move |bounds, hitbox, window, _cx| {
                 painted_bounds.set(Some(bounds));
                 let Some(g) = graph else { return };
                 if moving {
@@ -1237,9 +1245,6 @@ impl Timelines {
                     ),
                 );
                 let dots = window.with_content_mask(Some(ContentMask { bounds: mask }), |window| {
-                    if let Some((scale, t)) = time {
-                        chrono_ruler(bounds, ruler, scale, t, lit, &colors, window, cx);
-                    }
                     paint_strip(
                         band,
                         &g,
@@ -1323,20 +1328,6 @@ impl Timelines {
                     if phase != DispatchPhase::Bubble {
                         return;
                     }
-                    // The ruler lights up under the mouse.
-                    let on_ruler = is_open
-                        && hitbox.is_hovered(window)
-                        && f32::from(e.position.y - bounds.top()) < ruler;
-                    e3.update(cx, |t, cx| {
-                        let lit = t.ruler_lit.as_deref() == Some(path3.as_path());
-                        if on_ruler && !lit {
-                            t.ruler_lit = Some(path3.clone());
-                            cx.notify();
-                        } else if !on_ruler && lit {
-                            t.ruler_lit = None;
-                            cx.notify();
-                        }
-                    });
                     // A press on an open row drags its ruler.
                     let pressed = e.pressed_button == Some(MouseButton::Left);
                     let dragging = e3.update(cx, |t, cx| {
@@ -1463,23 +1454,17 @@ impl Timelines {
         // On a row open into its chronology the plain wheel zooms its
         // ruler, and a sideways one (or Shift) pans it.
         let on_graph = move |e: &ScrollWheelEvent, cx: &mut App| {
-            let Some(b) = strip_bounds.get().filter(|_| is_open) else {
+            if !is_open {
                 on_strip(e, cx);
                 return;
-            };
+            }
             let d = e.delta.pixel_delta(px(STEP * 3.0));
             let (x, y) = (f32::from(d.x), f32::from(d.y));
             cx.stop_propagation();
-            // Over the ruler the wheel zooms it; over the commits it
-            // scrolls them through time.
-            let on_ruler = f32::from(e.position.y - b.top()) < ruler;
+            // On the commits the wheel scrolls them through time; the
+            // ruler at the top zooms.
             zoom_entity.update(cx, |t, cx| {
-                if on_ruler && x.abs() <= y.abs() && !e.modifiers.shift {
-                    let at = f32::from(e.position.x - b.left());
-                    t.zoom(y / (STEP * 3.0), at, f32::from(b.size.width), cx);
-                } else {
-                    t.pan_by(if x.abs() > y.abs() { x } else { y }, cx);
-                }
+                t.pan_by(if x.abs() > y.abs() { x } else { y }, cx);
             });
         };
         let graph_slot = div()
@@ -1545,6 +1530,79 @@ impl Timelines {
             ruler,
             below,
         }
+    }
+
+    /// The panel's time ruler, over the trees under its top bar, while any
+    /// row is open into its chronology: how tall it is now, logical px,
+    /// and the element that draws it. The wheel on it zooms the time
+    /// under the mouse in or out.
+    pub fn ruler_bar(
+        this: &Entity<Timelines>,
+        p: &Palette,
+        dark: bool,
+        cx: &App,
+    ) -> (f32, Option<AnyElement>) {
+        let t = this.read(cx);
+        let now = Instant::now();
+        let open = t
+            .chrono
+            .values()
+            .map(|c| c.shown(now).0)
+            .fold(0.0f32, f32::max);
+        if open <= 0.0 {
+            return (0.0, None);
+        }
+        let height = open * chrono::RULER;
+        let (scale, moving) = t.scale(now);
+        let lit = t.ruler_lit;
+        let colors = Colors::new(dark, p);
+        let (hover, wheel, placed) = (this.clone(), this.clone(), this.clone());
+        let painter = canvas(
+            move |bounds, window, cx| {
+                // Where it is, for the wheel to zoom about the mouse.
+                placed.update(cx, |t, _| {
+                    t.ruler_at = (f32::from(bounds.left()), f32::from(bounds.size.width));
+                });
+                window.insert_hitbox(bounds, HitboxBehavior::Normal)
+            },
+            move |bounds, hitbox, window, cx| {
+                if moving {
+                    window.request_animation_frame();
+                }
+                chrono_ruler(bounds, height, scale, open, lit, &colors, window, cx);
+                window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
+                    if phase != DispatchPhase::Bubble {
+                        return;
+                    }
+                    let on = hitbox.is_hovered(window);
+                    hover.update(cx, |t, cx| {
+                        if t.ruler_lit != on {
+                            t.ruler_lit = on;
+                            cx.notify();
+                        }
+                    });
+                });
+            },
+        )
+        .size_full();
+        let bar = div()
+            .id("chrono-ruler")
+            .size_full()
+            .on_scroll_wheel(move |e: &ScrollWheelEvent, _, cx| {
+                let d = e.delta.pixel_delta(px(STEP * 3.0));
+                let (x, y) = (f32::from(d.x), f32::from(d.y));
+                cx.stop_propagation();
+                wheel.update(cx, |t, cx| {
+                    if x.abs() > y.abs() || e.modifiers.shift {
+                        t.pan_by(if x != 0.0 { x } else { y }, cx);
+                    } else {
+                        t.zoom_at(y / (STEP * 3.0), e.position.x, cx);
+                    }
+                });
+            })
+            .child(painter)
+            .into_any_element();
+        (height, Some(bar))
     }
 
     /// The card for the dot under the mouse, drawn above everything once
