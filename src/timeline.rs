@@ -10,7 +10,9 @@
 //! mouse against the dots it painted.
 
 mod column;
+mod health;
 pub(crate) mod ink;
+mod open;
 mod turn;
 
 pub use column::{COLUMN_WIDTH, row_lines};
@@ -70,6 +72,8 @@ const CARD_GAP: f32 = 8.0;
 const GLIDE: Duration = Duration::from_millis(140);
 /// A dot grows into its hover size, and back, over this long.
 const GROW: Duration = Duration::from_millis(110);
+/// A column's health fades in over its commits, and out, over this long.
+const HEALTH_FADE: Duration = Duration::from_millis(220);
 /// A card fades in over this long.
 const CARD_FADE: Duration = Duration::from_millis(120);
 /// How long a card stays once the mouse is off its dot, for the mouse to
@@ -241,6 +245,8 @@ pub struct Hover {
     pub dirty: bool,
     /// The window it is in: only that one shows its card.
     pub window: Option<isize>,
+    /// Its card shows: not in big mode, whose rows open to show it all.
+    pub card: bool,
 }
 
 /// What a queued load reads.
@@ -292,15 +298,22 @@ pub struct Timelines {
     focus: Option<PathBuf>,
     /// Each repo's GitHub PRs by branch, given to its graph as it lands.
     prs: HashMap<PathBuf, Arc<PrColors>>,
-    /// Big mode columns whose header shows its details, not just the
-    /// one-line summary. Kept while gitstat runs.
-    expanded: HashSet<PathBuf>,
+    /// Big mode columns whose header was clicked open: the column shows
+    /// the repo's health in place of its commits. Whether it is open, and
+    /// the fade there: from how far, since when, over how long.
+    expanded: HashMap<PathBuf, (bool, f32, Instant, Duration)>,
     /// Rows past home that big mode's columns were last scrolled to
     /// together; a column with fewer rows stops at its last.
     table_top: f32,
     /// Full commit messages by id, read on first hover.
     messages: HashMap<String, Arc<str>>,
     messages_pending: HashSet<String>,
+    /// Big mode's open rows ([`open`]), oldest first.
+    open: Vec<open::Open>,
+    /// The last open row's id.
+    open_next: u64,
+    /// A press on a big mode column, until the button goes up.
+    press: Option<column::Press>,
 }
 
 /// A repo's strip in the panel ([`Timelines::strip`]).
@@ -356,10 +369,13 @@ impl Timelines {
             stats_pending: HashSet::new(),
             focus: None,
             prs: HashMap::new(),
-            expanded: HashSet::new(),
+            expanded: HashMap::new(),
             table_top: 0.0,
             messages: HashMap::new(),
             messages_pending: HashSet::new(),
+            open: Vec::new(),
+            open_next: 0,
+            press: None,
         }
     }
 
@@ -368,15 +384,37 @@ impl Timelines {
         self.slots.get(path)?.graph.clone()
     }
 
-    /// Whether `path`'s column header shows its details.
+    /// Whether `path`'s column shows its health rather than its commits.
     pub fn header_open(&self, path: &Path) -> bool {
-        self.expanded.contains(path)
+        self.expanded.get(path).is_some_and(|e| e.0)
+    }
+
+    /// How far `path`'s health shows over its commits at `now`, 0 to 1,
+    /// and whether it is fading.
+    fn health_shown(&self, path: &Path, now: Instant) -> (f32, bool) {
+        match self.expanded.get(path) {
+            Some(&(open, from, since, over)) => {
+                let to = if open { 1.0 } else { 0.0 };
+                let k = progress(since, now, over);
+                (from + (to - from) * k, k < 1.0)
+            }
+            None => (0.0, false),
+        }
+    }
+
+    /// Shows `path`'s health in its column, or its commits again, fading
+    /// over `over`.
+    fn set_header(&mut self, path: &Path, open: bool, over: Duration) {
+        let now = Instant::now();
+        let (from, _) = self.health_shown(path, now);
+        self.expanded
+            .insert(path.to_path_buf(), (open, from, now, over));
     }
 
     pub fn toggle_header(&mut self, path: &Path, cx: &mut Context<Self>) {
-        if !self.expanded.remove(path) {
-            self.expanded.insert(path.to_path_buf());
-        }
+        let open = !self.header_open(path);
+        self.set_header(path, open, HEALTH_FADE);
+        self.unhover();
         cx.notify();
     }
 
@@ -676,6 +714,8 @@ impl Timelines {
             slot.top_glide = None;
         }
         self.table_top = 0.0;
+        self.open.clear();
+        self.expanded.clear();
         self.unhover();
         cx.notify();
     }
@@ -683,9 +723,12 @@ impl Timelines {
     /// Whether any strip or column is gliding now.
     pub fn gliding(&self) -> bool {
         let now = Instant::now();
-        self.slots
-            .values()
-            .any(|s| s.shown_scroll(now).1 || s.shown_top(now).1)
+        self.open_moving(now)
+            || self.expanded.keys().any(|p| self.health_shown(p, now).1)
+            || self
+                .slots
+                .values()
+                .any(|s| s.shown_scroll(now).1 || s.shown_top(now).1)
     }
 
     /// Every strip and column scrolls back to its newest commits over
@@ -711,6 +754,20 @@ impl Timelines {
             }
         }
         self.table_top = 0.0;
+        // Open rows close with the glide, so the flip starts from rows at
+        // rest.
+        moving |= self.close_all(over, cx);
+        // So do the columns showing their health.
+        let shown: Vec<PathBuf> = self
+            .expanded
+            .iter()
+            .filter(|(_, e)| e.0)
+            .map(|(p, _)| p.clone())
+            .collect();
+        for p in shown {
+            self.set_header(&p, false, over);
+            moving = true;
+        }
         if moving {
             self.unhover();
             cx.notify();
@@ -756,15 +813,21 @@ impl Timelines {
         }
     }
 
-    /// The mouse moved to `pos` over `path`'s strip, onto a dot or off them.
+    /// The mouse moved to `pos` over `path`'s strip, onto a dot or off them;
+    /// `card`, the dot's card shows once the mouse settles.
     fn hover_at(
         &mut self,
         path: &Path,
         pos: Point<Pixels>,
         hit: Option<(Dot, Point<Pixels>, bool, bool)>,
         window: Option<isize>,
+        card: bool,
         cx: &mut Context<Self>,
     ) {
+        // Dragging the table, no dot is hovered.
+        if self.dragging() {
+            return;
+        }
         // On the card that shows, the dots it covers are out of reach.
         if self.card && self.hover.is_some() && card_holds_mouse(cx) {
             return;
@@ -777,6 +840,7 @@ impl Timelines {
                 above,
                 dirty,
                 window,
+                card,
             }),
             // Another strip's hover is not ours to clear.
             None if self.hover.as_ref().is_some_and(|h| h.repo != path) => return,
@@ -855,7 +919,9 @@ impl Timelines {
             cx.spawn(async move |this, cx| {
                 timer.await;
                 this.update(cx, |this, cx| {
-                    if this.hover_generation == generation {
+                    if this.hover_generation == generation
+                        && this.hover.as_ref().is_some_and(|h| h.card)
+                    {
                         this.card = true;
                         this.card_shown += 1;
                         let hover = this.hover.clone();
@@ -1090,7 +1156,7 @@ impl Timelines {
                         return;
                     }
                     let win = crate::win::hwnd(window);
-                    e1.update(cx, |t, cx| t.hover_at(&path1, e.position, found, win, cx));
+                    e1.update(cx, |t, cx| t.hover_at(&path1, e.position, found, win, true, cx));
                 });
                 window.on_mouse_event(move |e: &MouseDownEvent, phase, window, cx| {
                     if phase != DispatchPhase::Bubble
@@ -1282,7 +1348,7 @@ impl Timelines {
         let g = self.slots.get(&h.repo)?.graph.as_ref()?;
         let colors = Colors::new(dark, p);
         let card = match h.dot {
-            Dot::Commit(row) => self.commit_card(g, row, &h.repo, &colors, p)?,
+            Dot::Commit(row) => self.commit_card(g, row, &h.repo, &colors, p, false)?,
             Dot::Wip => wip_card(g, &colors, p),
         };
         let card = div()
@@ -1337,7 +1403,8 @@ impl Timelines {
         Some((card.into_any_element(), h.clone()))
     }
 
-    /// A commit card's lines.
+    /// A commit card's lines. `cell`, for an open row's cell, which shows
+    /// the id on its first line: the subject alone, and the whole body.
     fn commit_card(
         &self,
         g: &RepoGraph,
@@ -1345,6 +1412,7 @@ impl Timelines {
         repo: &Path,
         colors: &Colors,
         p: &Palette,
+        cell: bool,
     ) -> Option<Vec<AnyElement>> {
         let c = g.commits.get(row)?;
         let node = g.layout.nodes.get(row)?;
@@ -1396,12 +1464,17 @@ impl Timelines {
             .map(|m| m.to_string())
             .or_else(|| (!c.message.is_empty()).then(|| c.message.clone()))
             .unwrap_or_else(|| c.subject.clone());
-        let (subject, body) = message_parts(&message);
+        let (subject, body) = message_parts(&message, !cell);
         // The id, then the subject wrapping under itself: a column's width
         // is known when its text is laid out, a flexible row's isn't, which
         // let a wrapped subject run over the line under it.
         let id_width = c.short().chars().count() as f32 * CARD_MONO_ADVANCE + 8.0;
-        let mut lines = vec![
+        let mut lines = vec![if cell {
+            div()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .child(subject)
+                .into_any_element()
+        } else {
             div()
                 .relative()
                 .pl(px(id_width))
@@ -1415,9 +1488,10 @@ impl Timelines {
                         .child(c.short().to_string()),
                 )
                 .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(subject))
-                .into_any_element(),
-        ];
-        if copied {
+                .into_any_element()
+        }];
+        // An open cell keeps its height: its dot's ring says it.
+        if copied && !cell {
             lines.push(div().text_color(p.muted).child("Copied").into_any_element());
         }
         if !body.is_empty() {
@@ -1493,8 +1567,9 @@ const CARD_MONO_ADVANCE: f32 = 6.6;
 const BODY_LINE_CHARS: usize = 400;
 
 /// A message's subject, its first paragraph joined into one line as git
-/// does, and its body's lines after the blank line, at most `BODY_LINES`.
-fn message_parts(message: &str) -> (String, Vec<String>) {
+/// does, and its body's lines after the blank line; `capped`, at most
+/// `BODY_LINES` of them.
+fn message_parts(message: &str, capped: bool) -> (String, Vec<String>) {
     let message = message.trim();
     let (subject, body) = message.split_once("\n\n").unwrap_or((message, ""));
     let subject = subject.lines().map(str::trim).collect::<Vec<_>>().join(" ");
@@ -1511,7 +1586,7 @@ fn message_parts(message: &str) -> (String, Vec<String>) {
         .collect();
     // Runs of blank lines show as one.
     lines.dedup_by(|a, b| a.is_empty() && b.is_empty());
-    if lines.len() > BODY_LINES {
+    if capped && lines.len() > BODY_LINES {
         lines.truncate(BODY_LINES);
         lines.push("…".to_string());
     }
@@ -2052,24 +2127,24 @@ mod tests {
 
     #[test]
     fn message_parts_split_subject_and_body() {
-        let (s, b) = message_parts("Add the thing\n\nWhy it was needed.\n\n\n\nMore.\n");
+        let (s, b) = message_parts("Add the thing\n\nWhy it was needed.\n\n\n\nMore.\n", true);
         assert_eq!(s, "Add the thing");
         assert_eq!(b, ["Why it was needed.", "", "More."]);
-        let (s, b) = message_parts("One line");
+        let (s, b) = message_parts("One line", true);
         assert_eq!(s, "One line");
         assert!(b.is_empty());
-        let (s, _) = message_parts("Wrapped\nsubject\n\nbody");
+        let (s, _) = message_parts("Wrapped\nsubject\n\nbody", true);
         assert_eq!(s, "Wrapped subject");
     }
 
     #[test]
     fn message_parts_cap_long_bodies() {
         let long = format!("s\n\n{}", vec!["x"; BODY_LINES + 5].join("\n"));
-        let (_, b) = message_parts(&long);
+        let (_, b) = message_parts(&long, true);
         assert_eq!(b.len(), BODY_LINES + 1);
         assert_eq!(b.last().unwrap(), "…");
         let wide = format!("s\n\n{}", "é".repeat(BODY_LINE_CHARS + 3));
-        let (_, b) = message_parts(&wide);
+        let (_, b) = message_parts(&wide, true);
         assert_eq!(b[0].chars().count(), BODY_LINE_CHARS + 1);
     }
 }
