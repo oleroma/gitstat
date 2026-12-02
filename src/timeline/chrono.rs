@@ -930,6 +930,34 @@ pub fn groups(dots: &[(usize, f32)], width: f32) -> Vec<Group> {
     out
 }
 
+/// The cards along a strip laid out in slots: one for each slot, holding
+/// exactly the commits in it (a commit, or a day's, week's, month's or
+/// year's), never merged with a neighbour's however near.
+pub fn slot_groups(dots: &[(usize, f32)], width: f32) -> Vec<Group> {
+    let mut dots: Vec<(usize, f32)> = dots
+        .iter()
+        .copied()
+        .filter(|&(_, x)| x > -CARD_W && x < width + CARD_W)
+        .collect();
+    dots.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    let mut out: Vec<Group> = Vec::new();
+    for (row, x) in dots {
+        if let Some(g) = out.last_mut()
+            && (g.attach - x).abs() < 1.0
+        {
+            g.rows.push(row);
+            continue;
+        }
+        out.push(Group {
+            rows: vec![row],
+            left: x - CARD_W / 2.0,
+            attach: x,
+            shown: 0,
+        });
+    }
+    out
+}
+
 impl Timelines {
     /// Which of a stack's commits its card shows: the newest until Ctrl+
     /// wheel flips it.

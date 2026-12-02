@@ -1137,7 +1137,13 @@ impl Timelines {
                     .enumerate()
                     .map(|(row, _)| (row, scale.x(width, chrono::moment(g, row))))
                     .collect();
-                let mut groups = chrono::groups(&dots, width);
+                // Laid out in slots, a card for each slot; in time, the
+                // cards that would meet stack.
+                let mut groups = if scale.slotted() >= 1.0 {
+                    chrono::slot_groups(&dots, width)
+                } else {
+                    chrono::groups(&dots, width)
+                };
                 for gr in &mut groups {
                     gr.shown = t.picked(g, gr);
                 }
