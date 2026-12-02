@@ -2905,6 +2905,29 @@ fn chrono_stems(
             let c = graph::noodle(from, to, (0.0, 1.0));
             ink::cubic(window, c, 1.0, color, None);
         }
+        // The dot whose card shows: larger, ringed apart from the tree.
+        let Some(&row) = gr.rows.get(gr.shown) else {
+            continue;
+        };
+        let Some(&(at, _)) = dots.iter().find(|(_, d)| *d == Dot::Commit(row)) else {
+            continue;
+        };
+        let node = colors.node(g, row);
+        let c = (f32::from(at.x), f32::from(at.y));
+        ink::circle(
+            window,
+            c,
+            DOT + 4.0,
+            Some(ink::over(node.opacity(0.18 * t), colors.bg)),
+            Some((1.0, ink::over(node.opacity(0.7 * t), colors.bg), false)),
+        );
+        ink::circle(
+            window,
+            c,
+            DOT + 1.5,
+            Some(ink::over(node.opacity(t), colors.bg)),
+            None,
+        );
     }
 }
 
