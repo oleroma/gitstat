@@ -967,6 +967,7 @@ impl Timelines {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs() as i64);
         let web = g.info.web.clone();
+        let deck = t.chrono_deck;
         // The stack's biggest change, which each one's size is set beside.
         let biggest = rows
             .iter()
@@ -1054,6 +1055,7 @@ impl Timelines {
                         .border_1()
                         .border_color(color.opacity(0.7))
                         .bg(p.bg)
+                        .shadow_md()
                         .child(graphic)
                         .children(lines)
                         .into_any_element(),
@@ -1061,17 +1063,29 @@ impl Timelines {
             } else {
                 let picker = this.clone();
                 let lead = b.lead.clone();
+                // Set back behind the front card: further and fainter the
+                // farther it is from it, its header still readable.
+                // As a list, every line alike.
+                let far = (k as i64 - pick as i64).unsigned_abs() as f32;
+                let (inset, fade) = if deck {
+                    ((far * 4.0).min(16.0), (1.0 - 0.14 * far).max(0.4))
+                } else {
+                    (0.0, 1.0)
+                };
                 items.push(
                     div()
                         .id(ElementId::Name(format!("stack-line-{}", c.id).into()))
                         .h(px(STACK_LINE))
+                        .mx(px(inset))
                         .flex()
                         .items_center()
                         .gap_2()
                         .px(px(CARD_PAD))
-                        .rounded_sm()
+                        .rounded_md()
+                        .when(deck, |d| d.border_1().border_color(p.border).bg(p.bg))
+                        .opacity(fade)
                         .cursor_pointer()
-                        .hover(|d| d.bg(p.hover))
+                        .hover(|d| d.bg(p.hover).opacity(1.0))
                         .child(div().size(px(7.0)).rounded_full().bg(color).flex_none())
                         .child(
                             div()
@@ -1103,8 +1117,13 @@ impl Timelines {
             }
         }
         let scroll = t.chrono_stack_scroll;
-        let (measure, scroller, closer, outside) =
-            (this.clone(), this.clone(), this.clone(), this.clone());
+        let (measure, scroller, closer, outside, moder) = (
+            this.clone(),
+            this.clone(),
+            this.clone(),
+            this.clone(),
+            this.clone(),
+        );
         let (want_path, want_rows) = (b.path.clone(), rows.clone());
         // Where in time each of its commits is, between its oldest and its
         // newest: the one picked lit.
@@ -1184,6 +1203,28 @@ impl Timelines {
                 "{name} · {n} commit{}",
                 if n == 1 { "" } else { "s" }
             )))
+            .child(
+                div()
+                    .id("stack-mode")
+                    .px_1()
+                    .h(px(18.0))
+                    .flex()
+                    .items_center()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .hover(|d| d.bg(p.hover).text_color(p.text))
+                    .child(if deck { "Deck" } else { "List" })
+                    .tooltip(crate::view::tip(
+                        vec![("Show the stack as a list, or as a deck".to_string(), p.text)],
+                        p,
+                    ))
+                    .on_click(move |_, _, cx| {
+                        moder.update(cx, |t, cx| {
+                            t.chrono_deck = !t.chrono_deck;
+                            cx.notify();
+                        });
+                    }),
+            )
             .child(
                 div()
                     .id("stack-close")

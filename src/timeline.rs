@@ -340,6 +340,9 @@ pub struct Timelines {
     /// The open stack's list: how far it is scrolled, and its height.
     chrono_stack_scroll: f32,
     chrono_stack_h: f32,
+    /// An open stack shows as a deck around the commit picked, else as a
+    /// plain list.
+    chrono_deck: bool,
 }
 
 /// A repo's strip in the panel ([`Timelines::strip`]).
@@ -419,6 +422,7 @@ impl Timelines {
             chrono_flip: 0.0,
             chrono_stack_scroll: 0.0,
             chrono_stack_h: 0.0,
+            chrono_deck: true,
         }
     }
 
