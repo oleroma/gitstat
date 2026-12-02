@@ -10,6 +10,7 @@
 //! mouse against the dots it painted.
 
 mod column;
+mod health;
 pub(crate) mod ink;
 mod open;
 mod turn;
@@ -71,6 +72,8 @@ const CARD_GAP: f32 = 8.0;
 const GLIDE: Duration = Duration::from_millis(140);
 /// A dot grows into its hover size, and back, over this long.
 const GROW: Duration = Duration::from_millis(110);
+/// A column's health fades in over its commits, and out, over this long.
+const HEALTH_FADE: Duration = Duration::from_millis(220);
 /// A card fades in over this long.
 const CARD_FADE: Duration = Duration::from_millis(120);
 /// How long a card stays once the mouse is off its dot, for the mouse to
@@ -295,9 +298,10 @@ pub struct Timelines {
     focus: Option<PathBuf>,
     /// Each repo's GitHub PRs by branch, given to its graph as it lands.
     prs: HashMap<PathBuf, Arc<PrColors>>,
-    /// Big mode columns whose header shows its details, not just the
-    /// one-line summary. Kept while gitstat runs.
-    expanded: HashSet<PathBuf>,
+    /// Big mode columns whose header was clicked open: the column shows
+    /// the repo's health in place of its commits. Whether it is open, and
+    /// the fade there: from how far, since when, over how long.
+    expanded: HashMap<PathBuf, (bool, f32, Instant, Duration)>,
     /// Rows past home that big mode's columns were last scrolled to
     /// together; a column with fewer rows stops at its last.
     table_top: f32,
@@ -365,7 +369,7 @@ impl Timelines {
             stats_pending: HashSet::new(),
             focus: None,
             prs: HashMap::new(),
-            expanded: HashSet::new(),
+            expanded: HashMap::new(),
             table_top: 0.0,
             messages: HashMap::new(),
             messages_pending: HashSet::new(),
@@ -380,15 +384,37 @@ impl Timelines {
         self.slots.get(path)?.graph.clone()
     }
 
-    /// Whether `path`'s column header shows its details.
+    /// Whether `path`'s column shows its health rather than its commits.
     pub fn header_open(&self, path: &Path) -> bool {
-        self.expanded.contains(path)
+        self.expanded.get(path).is_some_and(|e| e.0)
+    }
+
+    /// How far `path`'s health shows over its commits at `now`, 0 to 1,
+    /// and whether it is fading.
+    fn health_shown(&self, path: &Path, now: Instant) -> (f32, bool) {
+        match self.expanded.get(path) {
+            Some(&(open, from, since, over)) => {
+                let to = if open { 1.0 } else { 0.0 };
+                let k = progress(since, now, over);
+                (from + (to - from) * k, k < 1.0)
+            }
+            None => (0.0, false),
+        }
+    }
+
+    /// Shows `path`'s health in its column, or its commits again, fading
+    /// over `over`.
+    fn set_header(&mut self, path: &Path, open: bool, over: Duration) {
+        let now = Instant::now();
+        let (from, _) = self.health_shown(path, now);
+        self.expanded
+            .insert(path.to_path_buf(), (open, from, now, over));
     }
 
     pub fn toggle_header(&mut self, path: &Path, cx: &mut Context<Self>) {
-        if !self.expanded.remove(path) {
-            self.expanded.insert(path.to_path_buf());
-        }
+        let open = !self.header_open(path);
+        self.set_header(path, open, HEALTH_FADE);
+        self.unhover();
         cx.notify();
     }
 
@@ -689,6 +715,7 @@ impl Timelines {
         }
         self.table_top = 0.0;
         self.open.clear();
+        self.expanded.clear();
         self.unhover();
         cx.notify();
     }
@@ -697,6 +724,7 @@ impl Timelines {
     pub fn gliding(&self) -> bool {
         let now = Instant::now();
         self.open_moving(now)
+            || self.expanded.keys().any(|p| self.health_shown(p, now).1)
             || self
                 .slots
                 .values()
@@ -729,6 +757,17 @@ impl Timelines {
         // Open rows close with the glide, so the flip starts from rows at
         // rest.
         moving |= self.close_all(over, cx);
+        // So do the columns showing their health.
+        let shown: Vec<PathBuf> = self
+            .expanded
+            .iter()
+            .filter(|(_, e)| e.0)
+            .map(|(p, _)| p.clone())
+            .collect();
+        for p in shown {
+            self.set_header(&p, false, over);
+            moving = true;
+        }
         if moving {
             self.unhover();
             cx.notify();

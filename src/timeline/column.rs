@@ -336,7 +336,10 @@ impl Timelines {
         let (top, gliding) = t.column_top(&path, now);
         let dirty = status.dirty;
         let grow = t.grow(&path, dirty, now);
-        let moving = gliding || grow.going() || t.open_moving(now);
+        let (health, health_moving) = t.health_shown(&path, now);
+        // Wholly the health: no commits under it.
+        let only_health = health >= 1.0 && !health_moving;
+        let moving = gliding || grow.going() || t.open_moving(now) || health_moving;
         let copied = t
             .copied
             .as_ref()
@@ -372,6 +375,11 @@ impl Timelines {
             (t.header_open(&path), this.clone()),
         );
 
+        let health_view = (health > 0.0).then(|| {
+            let state = t.state.read(cx);
+            let prs = state.prs.get(&path).cloned().unwrap_or_default();
+            super::health::view(index, status, graph.as_deref(), &prs, p, &colors).opacity(health)
+        });
         // The rows' text, for the rows that fit the window; the body clips
         // the rest. An open row's cell shows its card under its first line.
         let tall_px = f32::from(window.viewport_size().height);
@@ -550,8 +558,22 @@ impl Timelines {
             .id(("column-body", index))
             .relative()
             .size_full()
-            .overflow_hidden()
-            .on_scroll_wheel(move |e: &ScrollWheelEvent, _, cx| {
+            .overflow_hidden();
+        let body = if only_health {
+            // Still read again when its repo changes, for the health's
+            // branches and activity.
+            let (shown, shown_path) = (this.clone(), path.clone());
+            body.child(
+                canvas(
+                    move |_, _, cx| shown.update(cx, |t, cx| t.shown(&shown_path, cx)),
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            )
+            .children(health_view)
+        } else {
+            body.on_scroll_wheel(move |e: &ScrollWheelEvent, _, cx| {
                 let d = e.delta.pixel_delta(px(ROW));
                 let (x, y) = (f32::from(d.x), f32::from(d.y));
                 // Sideways and Shift+wheel move the table; up and down the column.
@@ -578,7 +600,9 @@ impl Timelines {
                             "Reading history…"
                         }),
                 )
-            });
+            })
+            .children(health_view)
+        };
 
         Column {
             checkout: header.checkout.into(),
@@ -588,7 +612,7 @@ impl Timelines {
             body: body.into_any_element(),
             // Rows scrolled together line up across the table, so they
             // get lines like the columns'.
-            lines: together.then_some(bottoms),
+            lines: (together && health <= 0.0).then_some(bottoms),
         }
     }
 
@@ -971,13 +995,8 @@ fn header(
             .on_click(move |_, _, cx| {
                 timelines.update(cx, |t, cx| t.toggle_header(&toggle_path, cx));
             });
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(6.))
-            .child(summary)
-            .when(open, |d| d.child(glance.details(p, colors)))
-            .into_any_element()
+        // Open, the column shows the repo's health in place of its commits.
+        summary.into_any_element()
     });
     Head {
         checkout,
@@ -988,7 +1007,7 @@ fn header(
 }
 
 /// What a column header shows about a repo beyond its status.
-struct Glance {
+pub(super) struct Glance {
     branches: crate::repo_info::BranchSummary,
     /// The default branch's short name, for the words: `main`.
     trunk: String,
@@ -1003,7 +1022,7 @@ struct Glance {
 }
 
 impl Glance {
-    fn new(g: &RepoGraph) -> Self {
+    pub(super) fn new(g: &RepoGraph) -> Self {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs() as i64);
@@ -1109,9 +1128,9 @@ impl Glance {
         }
         tip_lines.push((
             if open {
-                "Click to fold"
+                "Click for the commits"
             } else {
-                "Click for details"
+                "Click for the repo's health"
             }
             .to_string(),
             p.muted,
@@ -1170,7 +1189,7 @@ impl Glance {
 
     /// The open view: a full-width bar, a legend line per fate with the
     /// branch names behind it, then worktrees and the last merge.
-    fn details(&self, p: &Palette, colors: &Colors) -> gpui::Div {
+    pub(super) fn details(&self, p: &Palette, colors: &Colors) -> gpui::Div {
         /// Names listed under a fate before "and N more".
         const NAMES: usize = 5;
         let now = std::time::SystemTime::now()
