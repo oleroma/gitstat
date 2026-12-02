@@ -341,8 +341,7 @@ pub struct Timelines {
     chrono_big: Option<chrono::Big>,
     chrono_flip: f32,
     /// The open stack's list: how far it is scrolled, and its height.
-    chrono_stack_scroll: f32,
-    chrono_stack_h: f32,
+    chrono_stacks: HashMap<String, (f32, f32)>,
     /// An open stack shows as a deck around the commit picked, else as a
     /// plain list.
     chrono_deck: bool,
@@ -427,8 +426,7 @@ impl Timelines {
             chrono_pick: HashMap::new(),
             chrono_big: None,
             chrono_flip: 0.0,
-            chrono_stack_scroll: 0.0,
-            chrono_stack_h: 0.0,
+            chrono_stacks: HashMap::new(),
             chrono_deck: true,
             chrono_layouts: Default::default(),
         }

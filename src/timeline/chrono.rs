@@ -993,7 +993,8 @@ impl Timelines {
             return 0.0;
         };
         let (e, _) = b.morph.shown(Instant::now());
-        let whole = (self.chrono_stack_h + STACK_HEAD + 2.0 * CARD_PAD).min(cap.max(CARD_H));
+        let h = self.chrono_stacks.get(&b.lead).map_or(0.0, |s| s.1);
+        let whole = (h + STACK_HEAD + 2.0 * CARD_PAD).min(cap.max(CARD_H));
         e * (whole - CARD_H).max(0.0)
     }
 
@@ -1003,6 +1004,7 @@ impl Timelines {
         path: &Path,
         lead: &str,
         (ids, left): (Vec<String>, f32),
+        others: Vec<(String, Vec<String>, f32)>,
         cx: &mut Context<Self>,
     ) {
         let now = Instant::now();
@@ -1032,8 +1034,9 @@ impl Timelines {
                     },
                     ids,
                     left,
+                    others,
                 });
-                self.chrono_stack_scroll = 0.0;
+                self.chrono_stacks.clear();
             }
         }
         cx.notify();
@@ -1113,6 +1116,25 @@ impl Timelines {
         let others = 1.0 - self.row_big(path, now);
         let mut out = Vec::new();
         let mut big = None;
+        // Grouped by day, week, month or year, a stack opens with its
+        // neighbours in view.
+        let neighbours: std::rc::Rc<Vec<(String, Vec<String>, f32)>> =
+            std::rc::Rc::new(if self.ruler.level.is_some_and(|l| l != Level::Each) {
+                groups
+                    .iter()
+                    .filter(|gr| gr.rows.len() > 1 && gr.left < width && gr.left + CARD_W > 0.0)
+                    .filter_map(|gr| {
+                        let ids: Vec<String> = gr
+                            .rows
+                            .iter()
+                            .filter_map(|&r| g.commits.get(r).map(|c| c.id.clone()))
+                            .collect();
+                        Some((ids.first()?.clone(), ids, gr.left))
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            });
         for gr in groups {
             if gr.left >= width || gr.left + CARD_W <= 0.0 {
                 continue;
@@ -1151,6 +1173,7 @@ impl Timelines {
                         .into_any_element(),
                 );
             }
+            let neighbours = neighbours.clone();
             // Expanded, it grows from its place over the whole row and
             // down to its whole message.
             let left = gr.left * (1.0 - e);
@@ -1267,6 +1290,11 @@ impl Timelines {
                                         &big_path,
                                         &big_lead,
                                         (stack_ids.clone(), stack_left),
+                                        neighbours
+                                            .iter()
+                                            .filter(|(l, _, _)| *l != big_lead)
+                                            .cloned()
+                                            .collect(),
                                         cx,
                                     )
                                 });
@@ -1376,6 +1404,9 @@ pub(super) struct Big {
     /// from the strip's left end: where the stack opens.
     ids: Vec<String>,
     left: f32,
+    /// Its neighbours' stacks, open beside it: each one's newest commit's
+    /// id, its commits and its card's left edge.
+    others: Vec<(String, Vec<String>, f32)>,
 }
 
 /// A commit's lines added and removed as `n` blocks `size` px square, as
@@ -1421,37 +1452,32 @@ impl Timelines {
     /// the rest a line each; Ctrl+wheel moves along, a click on a line
     /// picks it, the wheel scrolls a stack too tall for the screen, and
     /// ✕ or a click beside it shuts it.
-    pub fn stack_view(
+    /// One stack's column in the stack view: `lead`'s stack, its
+    /// commits `ids` (newest first), at `left` px along the strip; the
+    /// one the view was opened on has its mode and its close.
+    #[allow(clippy::too_many_arguments)]
+    fn stack_column(
         this: &Entity<Timelines>,
+        t: &Timelines,
+        g: &RepoGraph,
+        path: &Path,
+        (lead, ids, left): (&str, &[String], f32),
+        (e, main): (f32, bool),
+        title: String,
+        colors: &Colors,
         p: &Palette,
-        dark: bool,
-        cx: &App,
-    ) -> Option<AnyElement> {
-        let t = this.read(cx);
-        let b = t.chrono_big.as_ref()?;
-        let (e, moving) = b.morph.shown(Instant::now());
-        if e <= 0.0 {
-            return None;
-        }
-        let g = t.slots.get(&b.path)?.graph.clone()?;
-        let colors = Colors::new(dark, p);
-        let rows: Vec<usize> = b
-            .ids
+    ) -> AnyElement {
+        let rows: Vec<usize> = ids
             .iter()
             .filter_map(|id| g.commits.iter().position(|c| &c.id == id))
             .collect();
         let n = rows.len();
         let pick = t
             .chrono_pick
-            .get(&b.lead)
+            .get(lead)
             .copied()
             .unwrap_or(0)
             .min(n.saturating_sub(1));
-        let name = b
-            .path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
         let unix_now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs() as i64);
@@ -1467,11 +1493,11 @@ impl Timelines {
         let mut items: Vec<AnyElement> = Vec::new();
         for (k, &row) in rows.iter().enumerate() {
             let c = &g.commits[row];
-            let color = colors.node(&g, row);
+            let color = colors.node(g, row);
             // As a deck only the picked commit is open; as a list, all.
             if k == pick || !deck {
                 let mut lines = t
-                    .commit_card(&g, row, &b.path, &colors, p, true)
+                    .commit_card(g, row, path, colors, p, true)
                     .unwrap_or_default();
                 if let Some(web) = &web {
                     let url = format!("{web}/commit/{}", c.id);
@@ -1512,7 +1538,7 @@ impl Timelines {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(diff_blocks(stat, 10, 8.0, &colors, p))
+                            .child(diff_blocks(stat, 10, 8.0, colors, p))
                             .child(div().text_xs().text_color(p.muted).child(stat.map_or_else(
                                 String::new,
                                 |s| {
@@ -1556,7 +1582,7 @@ impl Timelines {
                 );
             } else {
                 let picker = this.clone();
-                let lead = b.lead.clone();
+                let lead = lead.to_string();
                 // Set back behind the front card: further and fainter the
                 // farther it is from it, its header still readable.
                 let far = (k as i64 - pick as i64).unsigned_abs() as f32;
@@ -1589,7 +1615,7 @@ impl Timelines {
                                 .text_color(p.text)
                                 .child(c.subject.clone()),
                         )
-                        .child(diff_blocks(t.stats.get(&c.id).copied(), 5, 5.0, &colors, p))
+                        .child(diff_blocks(t.stats.get(&c.id).copied(), 5, 5.0, colors, p))
                         .child(
                             div()
                                 .flex_none()
@@ -1607,20 +1633,15 @@ impl Timelines {
                 );
             }
         }
-        let scroll = t.chrono_stack_scroll;
-        let (measure, scroller, closer, outside, moder) = (
-            this.clone(),
-            this.clone(),
-            this.clone(),
-            this.clone(),
-            this.clone(),
-        );
-        let (want_path, want_rows) = (b.path.clone(), rows.clone());
+        let scroll = t.chrono_stacks.get(lead).map_or(0.0, |s| s.0);
+        let (measure, scroller, closer, moder) =
+            (this.clone(), this.clone(), this.clone(), this.clone());
+        let (want_path, want_rows, measured) = (path.to_path_buf(), rows.clone(), lead.to_string());
         // Where in time each of its commits is, between its oldest and its
         // newest: the one picked lit.
         let times: Vec<(i64, Hsla)> = rows
             .iter()
-            .map(|&r| (g.commits[r].time, colors.node(&g, r)))
+            .map(|&r| (g.commits[r].time, colors.node(g, r)))
             .collect();
         let muted = p.muted;
         let span = canvas(
@@ -1654,8 +1675,8 @@ impl Timelines {
         )
         .h(px(12.0))
         .w_full();
-        let (lead, len) = (b.lead.clone(), n);
-        let left = b.left.max(0.0);
+        let (lead, len) = (lead.to_string(), n);
+        let left = left.max(0.0);
         let list = div()
             .absolute()
             .left_0()
@@ -1671,8 +1692,9 @@ impl Timelines {
                         let h = f32::from(bounds.size.height);
                         measure.update(cx, |t, cx| {
                             t.want_cards(&want_path, &want_rows, cx);
-                            if (t.chrono_stack_h - h).abs() > 0.5 {
-                                t.chrono_stack_h = h;
+                            let s = t.chrono_stacks.entry(measured.clone()).or_default();
+                            if (s.1 - h).abs() > 0.5 {
+                                s.1 = h;
                                 cx.notify();
                             }
                         });
@@ -1691,10 +1713,10 @@ impl Timelines {
             .text_xs()
             .text_color(p.muted)
             .child(div().flex_1().child(format!(
-                "{name} · {n} commit{}",
+                "{title} · {n} commit{}",
                 if n == 1 { "" } else { "s" }
             )))
-            .child(
+            .when(main, |d| d.child(
                 div()
                     .id("stack-mode")
                     .px_1()
@@ -1715,8 +1737,8 @@ impl Timelines {
                             cx.notify();
                         });
                     }),
-            )
-            .child(
+            ))
+            .when(main, |d| d.child(
                 div()
                     .id("stack-close")
                     .size(px(18.0))
@@ -1730,9 +1752,9 @@ impl Timelines {
                     .on_click(move |_, _, cx| {
                         closer.update(cx, |t, cx| t.shut_any_big(cx));
                     }),
-            );
-        let column = div()
-            .id("stack-column")
+            ));
+        div()
+            .id(ElementId::Name(format!("stack-column-{lead}").into()))
             .absolute()
             .left(px(left))
             .top(px(CARD_PAD + (1.0 - e) * 12.0))
@@ -1745,19 +1767,27 @@ impl Timelines {
                 cx.stop_propagation();
                 let d = f32::from(ev.delta.pixel_delta(px(FLIP_NOTCH)).y);
                 scroller.update(cx, |t, cx| {
-                    // As a list, every commit open, the wheel only scrolls.
-                    if ev.modifiers.control && t.chrono_deck {
+                    // The wheel flips the stack under it, the picked commit
+                    // kept in sight; with Ctrl it scrolls the column.
+                    if !ev.modifiers.control {
                         t.flip(&lead, len, d, cx);
-                        // The one picked stays in sight.
                         let k = t.chrono_pick.get(&lead).copied().unwrap_or(0) as f32;
-                        let top = k * (STACK_LINE + 4.0);
+                        let top = if t.chrono_deck {
+                            k * (STACK_LINE + 4.0)
+                        } else {
+                            // As a list, about where it is down the list.
+                            let h = t.chrono_stacks.get(&lead).map_or(0.0, |s| s.1);
+                            h * k / len.max(1) as f32
+                        };
                         let view = f32::from(window.viewport_size().height) * 0.5;
-                        if top < t.chrono_stack_scroll || top > t.chrono_stack_scroll + view {
-                            t.chrono_stack_scroll = (top - STACK_LINE).max(0.0);
+                        let s = t.chrono_stacks.entry(lead.clone()).or_default();
+                        if top < s.0 || top > s.0 + view {
+                            s.0 = (top - STACK_LINE).max(0.0);
                         }
                     } else {
-                        let most = (t.chrono_stack_h - STACK_LINE * 2.0).max(0.0);
-                        t.chrono_stack_scroll = (t.chrono_stack_scroll - d).clamp(0.0, most);
+                        let s = t.chrono_stacks.entry(lead.clone()).or_default();
+                        let most = (s.1 - STACK_LINE * 2.0).max(0.0);
+                        s.0 = (s.0 - d).clamp(0.0, most);
                     }
                     cx.notify();
                 });
@@ -1766,7 +1796,68 @@ impl Timelines {
             .when(n > 1, |d| {
                 d.child(div().px(px(CARD_PAD)).pb_1().child(span))
             })
-            .child(div().relative().flex_1().overflow_hidden().child(list));
+            .child(div().relative().flex_1().overflow_hidden().child(list))
+            .into_any_element()
+    }
+
+    pub fn stack_view(
+        this: &Entity<Timelines>,
+        p: &Palette,
+        dark: bool,
+        cx: &App,
+    ) -> Option<AnyElement> {
+        let t = this.read(cx);
+        let b = t.chrono_big.as_ref()?;
+        let (e, moving) = b.morph.shown(Instant::now());
+        if e <= 0.0 {
+            return None;
+        }
+        let g = t.slots.get(&b.path)?.graph.clone()?;
+        let colors = Colors::new(dark, p);
+        let name = b
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        // Grouped by day, week, month or year, its neighbours open with it,
+        // each over its own slot, named by it.
+        let level = t.ruler.level.filter(|&l| l != Level::Each);
+        let offset = local_offset();
+        let title = |ids: &[String]| match level {
+            Some(level) => {
+                let time = ids
+                    .first()
+                    .and_then(|id| g.commits.iter().position(|c| &c.id == id))
+                    .map_or(0.0, |r| moment(&g, r));
+                slot_words(level, level.start(time, offset), offset).0
+            }
+            None => name.clone(),
+        };
+        let mut columns = vec![Self::stack_column(
+            this,
+            t,
+            &g,
+            &b.path,
+            (&b.lead, &b.ids, b.left),
+            (e, true),
+            title(&b.ids),
+            &colors,
+            p,
+        )];
+        for (lead, ids, left) in &b.others {
+            columns.push(Self::stack_column(
+                this,
+                t,
+                &g,
+                &b.path,
+                (lead, ids, *left),
+                (e, false),
+                title(ids),
+                &colors,
+                p,
+            ));
+        }
+        let outside = this.clone();
         Some(
             div()
                 .id("stack-view")
@@ -1778,7 +1869,7 @@ impl Timelines {
                 .on_mouse_down(gpui::MouseButton::Left, move |_, _, cx| {
                     outside.update(cx, |t, cx| t.shut_any_big(cx));
                 })
-                .child(column)
+                .children(columns)
                 // Drawn again each frame while it fades in or out.
                 .child(
                     canvas(
