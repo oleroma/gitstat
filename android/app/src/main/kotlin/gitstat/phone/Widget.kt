@@ -60,7 +60,11 @@ class GitstatWidget : GlanceAppWidget() {
         val store = Store(context)
         val snap = store.snapshot()
         val signedIn = store.token != null
-        provideContent { WidgetBody(snap, signedIn) }
+        // Read here, outside composition: Glance has no LocalConfiguration, and the widget is
+        // drawn again when the theme changes anyway.
+        val dark = (context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+            Configuration.UI_MODE_NIGHT_YES
+        provideContent { WidgetBody(snap, signedIn, dark) }
     }
 }
 
@@ -79,11 +83,9 @@ private const val NAME_DP = 96
 private const val STRIP_DP = 22
 
 @Composable
-private fun WidgetBody(snap: Snapshot?, signedIn: Boolean) {
+private fun WidgetBody(snap: Snapshot?, signedIn: Boolean, dark: Boolean) {
     val context = LocalContext.current
     val size = LocalSize.current
-    val dark = (context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
-        Configuration.UI_MODE_NIGHT_YES
     val density = context.resources.displayMetrics.density
     val inks = TreeInks(dark)
     val bgArgb = if (dark) 0xFF2B2D31.toInt() else 0xFFFFFFFF.toInt()
