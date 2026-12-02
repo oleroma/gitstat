@@ -1154,6 +1154,11 @@ impl Timelines {
                 if window.content_mask().bounds.intersects(&bounds) {
                     shown.update(cx, |t, cx| {
                         t.shown(&shown_path, cx);
+                        // The cards follow the strip as the panel's width
+                        // changes.
+                        if open_t > 0.0 {
+                            t.chrono_width = f32::from(bounds.size.width);
+                        }
                         if !wanted.is_empty() {
                             t.want_cards(&shown_path, &wanted, cx);
                         }

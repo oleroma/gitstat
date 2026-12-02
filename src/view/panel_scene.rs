@@ -87,7 +87,13 @@ pub(super) struct PanelScene {
     tail: Vec<AnyElement>,
     footer: Option<AnyElement>,
     scroll: ScrollHandle,
+    /// Its inner edge, which a drag resizes it by, and whether that is
+    /// its left one.
+    edge: Option<(AnyElement, bool)>,
 }
+
+/// How wide the panel's inner edge is held, logical px.
+const EDGE_GRIP: f32 = 6.0;
 
 /// The panel laid out for this frame.
 pub(super) struct Laid {
@@ -520,6 +526,16 @@ impl PanelScene {
             if let Some(slot) = button.slot.take() {
                 top.push(put(slot, *r, at, s, alpha, window, cx));
             }
+        }
+        if let Some((slot, left)) = self.edge.take() {
+            let (w, h) = layout.size;
+            let grip = place::px(EDGE_GRIP, s);
+            let r = if left {
+                Rect::new(0, 0, grip, h)
+            } else {
+                Rect::new(w - grip, 0, w, h)
+            };
+            top.push(put(slot, r, at, s, alpha, window, cx));
         }
 
         // The list's, cut to the list: its own hitbox first, so theirs
@@ -968,6 +984,18 @@ impl StatusView {
             tail,
             footer: Some(footer(state, &p)),
             scroll: self.list.clone(),
+            edge: (!staged).then(|| {
+                let grip = div()
+                    .id("panel-edge")
+                    .size_full()
+                    .cursor(gpui::CursorStyle::ResizeLeftRight)
+                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                        panel::begin_resize(cx);
+                    })
+                    .into_any_element();
+                (grip, panel::resizes_left(cx))
+            }),
         };
         div()
             .id("root")
@@ -982,6 +1010,13 @@ impl StatusView {
                 d
             })
             .track_focus(&self.focus)
+            // The panel's edge, held, follows the mouse anywhere.
+            .on_mouse_move(|_, window, cx| {
+                if panel::resizing(cx) && panel::drag_resize(cx) {
+                    window.refresh();
+                }
+            })
+            .on_mouse_up(gpui::MouseButton::Left, |_, _, cx| panel::end_resize(cx))
             .key_context("StatusView")
             .on_key_down(move |event, window, cx| {
                 if filter_key(&filter_state, event, super::Mode::Panel, window, cx) {

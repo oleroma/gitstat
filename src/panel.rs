@@ -71,6 +71,121 @@ pub struct PanelSlot {
     /// When it was last opened or refitted: the flip back waits for it to
     /// have drawn since.
     fitted: Option<Instant>,
+    /// Its inner edge being dragged to resize it.
+    resize: Option<Resize>,
+}
+
+/// A drag of the panel's inner edge: where the mouse went down (physical
+/// px), the width then and now (logical px), and whether the edge is its
+/// left one.
+#[derive(Clone, Copy)]
+struct Resize {
+    mouse: i32,
+    from: f32,
+    width: f32,
+    left: bool,
+}
+
+/// The panel's width, logical px: as it is being dragged, else as set.
+fn width(cx: &App) -> f32 {
+    let live = cx
+        .try_global::<PanelSlot>()
+        .and_then(|s| s.resize.map(|r| r.width));
+    let set = || {
+        cx.try_global::<Ui>()
+            .map_or(WIDTH, |ui| ui.state.read(cx).config.panel_width)
+    };
+    let w = live.unwrap_or_else(set);
+    if w.is_finite() { w.max(WIDTH) } else { WIDTH }
+}
+
+/// Whether the panel's inner edge, the one it is resized by, is its left
+/// one: it hangs at the right of its screen.
+pub fn resizes_left(cx: &App) -> bool {
+    let Some(slot) = cx.try_global::<PanelSlot>() else {
+        return true;
+    };
+    match (slot.rect, slot.area) {
+        (Some(r), Some(a)) => r.centre().0 >= a.centre().0,
+        _ => true,
+    }
+}
+
+/// The mouse went down on the panel's inner edge.
+pub fn begin_resize(cx: &mut App) {
+    let from = width(cx);
+    let left = resizes_left(cx);
+    let slot = cx.default_global::<PanelSlot>();
+    slot.resize = Some(Resize {
+        mouse: win::cursor_pos().0,
+        from,
+        width: from,
+        left,
+    });
+}
+
+/// The panel is being resized.
+pub fn resizing(cx: &App) -> bool {
+    cx.try_global::<PanelSlot>()
+        .is_some_and(|s| s.resize.is_some())
+}
+
+/// The mouse moved while the panel's edge is held: its edge follows it.
+/// True when its width changed.
+pub fn drag_resize(cx: &mut App) -> bool {
+    let Some(slot) = cx.try_global::<PanelSlot>() else {
+        return false;
+    };
+    let (Some(r), Some(anchor)) = (slot.resize, slot.anchor) else {
+        return false;
+    };
+    let (x, _) = win::cursor_pos();
+    let (ax, ay) = anchor_rect(anchor).centre();
+    let scale = view::sane_scale(win::monitor_at(ax, ay).scale);
+    let d = (x - r.mouse) as f32 / scale;
+    let d = if r.left { -d } else { d };
+    let height = Height::Px(slot.height.max(1));
+    let was = place(anchor, Height::Px(slot.height.max(1)), r.from);
+    // Held against the screen's edge, the panel grows on one side, as
+    // much as the mouse moved; hung from the middle of the tray icon, on
+    // both, twice that.
+    let mut w = (r.from + d).max(WIDTH);
+    let one = place(anchor, height, w);
+    let moved = if r.left {
+        was.left - one.left
+    } else {
+        one.right - was.right
+    };
+    if ((moved as f32 / scale) - d).abs() > 1.0 {
+        w = (r.from + 2.0 * d).max(WIDTH);
+    }
+    // No wider than its screen lets it be.
+    let most = place(anchor, Height::Px(slot.height.max(1)), 100_000.0).width() as f32 / scale;
+    let w = w.min(most);
+    let slot = cx.default_global::<PanelSlot>();
+    let Some(r) = &mut slot.resize else {
+        return false;
+    };
+    if (r.width - w).abs() < 0.01 {
+        return false;
+    }
+    r.width = w;
+    true
+}
+
+/// The edge was let go: the width is kept.
+pub fn end_resize(cx: &mut App) {
+    let Some(r) = cx.default_global::<PanelSlot>().resize.take() else {
+        return;
+    };
+    if (r.width - r.from).abs() >= 0.5
+        && let Some(ui) = cx.try_global::<Ui>()
+    {
+        let width = r.width.round();
+        let _ = ui.input.unbounded_send(crate::state::Input::Action(
+            crate::tray::TrayAction::SetPanelWidth(width),
+        ));
+    }
 }
 
 /// Where the open panel is in its slide.
@@ -237,7 +352,7 @@ pub fn guess_place(cx: &mut App) -> Option<Rect> {
         crate::overlay::anchor(cx).or_else(|| win::tray_area().map(|r| Anchor::Tray(Some(r))))?;
     let state = cx.try_global::<Ui>()?.state.clone();
     let rows = view::panel_rows(state.read(cx));
-    let rect = place(anchor, Height::Rows(rows));
+    let rect = place(anchor, Height::Rows(rows), width(cx));
     let slot = cx.default_global::<PanelSlot>();
     slot.anchor = Some(anchor);
     slot.rect = Some(rect);
@@ -381,7 +496,7 @@ fn open(anchor: Anchor, slide: bool, cloaked: bool, cx: &mut App) {
         }
     }
     let rows = view::panel_rows(state.read(cx));
-    let rect = place(anchor, Height::Rows(rows));
+    let rect = place(anchor, Height::Rows(rows), width(cx));
     // Slides in from the taskbar's side, or the badge's top or bottom.
     let ms = state.read(cx).config.panel_slide_ms;
     let slide = (slide && ms > 0).then(|| {
@@ -484,7 +599,9 @@ fn track_mouse(handle: WindowHandle<StatusView>, cx: &mut App) {
                     return true;
                 };
                 let (x, y) = win::cursor_pos();
+                // Its edge, held, keeps the mouse wherever it goes.
                 let on_panel = flipping
+                    || slot.resize.is_some()
                     || slot.shown
                         && !slot.leaving
                         && (rect.left..rect.right).contains(&x)
@@ -526,7 +643,7 @@ pub struct Sheet {
 /// its rows need, and as tall as its monitor's work area less the gaps.
 pub fn room(cx: &App) -> Option<(i32, i32)> {
     let anchor = cx.try_global::<PanelSlot>()?.anchor?;
-    let r = place(anchor, Height::Px(i32::MAX / 4));
+    let r = place(anchor, Height::Px(i32::MAX / 4), width(cx));
     Some((r.width(), r.height()))
 }
 
@@ -535,6 +652,7 @@ pub fn room(cx: &App) -> Option<(i32, i32)> {
 /// Called as `window`, the panel's, lays itself out. None for any other.
 pub fn sheet(height: i32, window: &Window, cx: &mut App) -> Option<Sheet> {
     let me = window.window_handle();
+    let w = width(cx);
     let slot = cx.default_global::<PanelSlot>();
     if slot.handle.map(gpui::AnyWindowHandle::from) != Some(me) {
         return None;
@@ -544,7 +662,7 @@ pub fn sheet(height: i32, window: &Window, cx: &mut App) -> Option<Sheet> {
         slot.height = height;
         slot.fitted = Some(Instant::now());
     }
-    let rect = place(anchor, Height::Px(height));
+    let rect = place(anchor, Height::Px(height), w);
     let slot = cx.default_global::<PanelSlot>();
     slot.rect = Some(rect);
     let client = win::client_rect(h).or(slot.area)?;
@@ -759,8 +877,7 @@ enum Height {
 }
 
 /// The panel's rect in physical px, `height` high, next to `anchor`.
-fn place(anchor: Anchor, height: Height) -> Rect {
-    let width = WIDTH;
+fn place(anchor: Anchor, height: Height, width: f32) -> Rect {
     let anchor_rect = anchor_rect(anchor);
     let (ax, ay) = anchor_rect.centre();
     let mon = win::monitor_at(ax, ay);

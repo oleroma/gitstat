@@ -327,6 +327,9 @@ pub struct Config {
     /// How long the panel takes to slide in from the taskbar, in ms; 0
     /// shows it at once.
     pub panel_slide_ms: u32,
+    /// The panel's width, logical px: dragged wider at its inner edge, for
+    /// longer strips and rows opened into their chronology.
+    pub panel_width: f32,
     /// How long the flip between the panel and the window takes, in ms.
     pub flip_ms: u32,
     /// For checking the flip and the panel's slide: each saves every frame
@@ -627,6 +630,7 @@ impl Default for Config {
             scroll_together: true,
             flip_animation: true,
             panel_slide_ms: 150,
+            panel_width: crate::scene::panel::WIDTH,
             flip_ms: 560,
             record_frames: false,
             flip_frames: String::new(),
