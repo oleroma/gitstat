@@ -326,6 +326,10 @@ pub struct Timelines {
     /// Each card's Ctrl+wheel scroll and its message's whole height, by
     /// commit id.
     chrono_cards: HashMap<String, (f32, f32)>,
+    /// The open row whose ruler the mouse is on.
+    ruler_lit: Option<PathBuf>,
+    /// Rows the flip closed, to open again with the panel.
+    chrono_parked: Vec<PathBuf>,
 }
 
 /// A repo's strip in the panel ([`Timelines::strip`]).
@@ -397,6 +401,8 @@ impl Timelines {
             chrono_press: None,
             chrono_width: 0.0,
             chrono_cards: HashMap::new(),
+            ruler_lit: None,
+            chrono_parked: Vec::new(),
         }
     }
 
@@ -737,7 +743,8 @@ impl Timelines {
         self.table_top = 0.0;
         self.open.clear();
         self.expanded.clear();
-        self.chrono.clear();
+        // Rows open into their chronology stay open, as they were left.
+        self.chrono_resume();
         self.chrono_press = None;
         self.unhover();
         cx.notify();
@@ -1124,6 +1131,8 @@ impl Timelines {
             .collect();
         let painted_groups = groups.clone();
         let is_open = !float && t.chrono_open(&path);
+        // The mouse is on its ruler, which the wheel zooms.
+        let lit = is_open && t.ruler_lit.as_deref() == Some(path.as_path());
         let moving = gliding || grow.going() || opening || (time.is_some() && zooming);
         let strip_bounds = std::rc::Rc::new(std::cell::Cell::new(None::<Bounds<Pixels>>));
         let painted_bounds = strip_bounds.clone();
@@ -1189,7 +1198,7 @@ impl Timelines {
                 );
                 let dots = window.with_content_mask(Some(ContentMask { bounds: mask }), |window| {
                     if let Some((scale, t)) = time {
-                        chrono_ruler(bounds, ruler, scale, t, &colors, window, cx);
+                        chrono_ruler(bounds, ruler, scale, t, lit, &colors, window, cx);
                     }
                     paint_strip(
                         band,
@@ -1264,6 +1273,20 @@ impl Timelines {
                     if phase != DispatchPhase::Bubble {
                         return;
                     }
+                    // The ruler lights up under the mouse.
+                    let on_ruler = is_open
+                        && hitbox.is_hovered(window)
+                        && f32::from(e.position.y - bounds.top()) < ruler;
+                    e3.update(cx, |t, cx| {
+                        let lit = t.ruler_lit.as_deref() == Some(path3.as_path());
+                        if on_ruler && !lit {
+                            t.ruler_lit = Some(path3.clone());
+                            cx.notify();
+                        } else if !on_ruler && lit {
+                            t.ruler_lit = None;
+                            cx.notify();
+                        }
+                    });
                     // A press on an open row drags its ruler.
                     let pressed = e.pressed_button == Some(MouseButton::Left);
                     let dragging = e3.update(cx, |t, cx| {
@@ -1394,12 +1417,15 @@ impl Timelines {
             let d = e.delta.pixel_delta(px(STEP * 3.0));
             let (x, y) = (f32::from(d.x), f32::from(d.y));
             cx.stop_propagation();
+            // Over the ruler the wheel zooms it; over the commits it
+            // scrolls them through time.
+            let on_ruler = f32::from(e.position.y - b.top()) < ruler;
             zoom_entity.update(cx, |t, cx| {
-                if e.modifiers.shift || x.abs() > y.abs() {
-                    t.pan_by(if x != 0.0 { x } else { y }, cx);
-                } else {
+                if on_ruler && x.abs() <= y.abs() && !e.modifiers.shift {
                     let at = f32::from(e.position.x - b.left());
                     t.zoom(y / (STEP * 3.0), at, f32::from(b.size.width), cx);
+                } else {
+                    t.pan_by(if x.abs() > y.abs() { x } else { y }, cx);
                 }
             });
         };
@@ -2245,17 +2271,27 @@ fn wip_at(
 
 /// The time ruler over a row opened into its chronology, `t` of the way
 /// open: ticks and their labels along its top `ruler` px.
+#[allow(clippy::too_many_arguments)]
 fn chrono_ruler(
     bounds: Bounds<Pixels>,
     ruler: f32,
     scale: chrono::Scale,
     t: f32,
+    lit: bool,
     colors: &Colors,
     window: &mut Window,
     _cx: &mut App,
 ) {
     let (left, right) = (f32::from(bounds.left()), f32::from(bounds.right()));
     let s = window.scale_factor();
+    if lit {
+        // Lit while the mouse is on it: the wheel zooms it.
+        window.paint_quad(fill(
+            Bounds::new(bounds.origin, size(bounds.size.width, px(ruler))),
+            colors.ruler.opacity(0.12 * t),
+        ));
+    }
+    let t = if lit { t } else { t * 0.75 };
     let unit = chrono::unit(scale.spp, 72.0);
     let from = scale.time(right, left - 80.0);
     let to = scale.time(right, right);

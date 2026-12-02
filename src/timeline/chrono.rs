@@ -246,12 +246,32 @@ impl Timelines {
         cx.notify();
     }
 
+    /// The rows left open, and the ones the flip closed, open as the panel
+    /// opens: at once, as they were.
+    pub(super) fn chrono_resume(&mut self) {
+        let now = Instant::now();
+        for p in std::mem::take(&mut self.chrono_parked) {
+            if let Some(c) = self.chrono.get_mut(&p) {
+                c.open = true;
+            }
+        }
+        self.chrono.retain(|_, c| c.open);
+        for c in self.chrono.values_mut() {
+            c.from = 1.0;
+            c.start = now;
+        }
+        self.ruler.glide = None;
+        self.ruler_lit = None;
+    }
+
     /// Every open row closes, the way a double click closes it, all the
-    /// way in `over` at most: true when any was open.
+    /// way in `over` at most: true when any was open. They open again
+    /// when the panel next opens.
     pub(super) fn close_chrono(&mut self, over: Duration) -> bool {
         let now = Instant::now();
         let mut any = false;
-        for c in self.chrono.values_mut().filter(|c| c.open) {
+        for (p, c) in self.chrono.iter_mut().filter(|(_, c)| c.open) {
+            self.chrono_parked.push(p.clone());
             c.from = c.linear(now);
             c.open = false;
             c.start = now;
@@ -268,6 +288,7 @@ impl Timelines {
         let now = Instant::now();
         self.chrono_width = right;
         let to = (self.ruler.spp / ZOOM_STEP.powf(notches)).clamp(MIN_SPP, MAX_SPP);
+        let to = snap(self.ruler.spp, to, (right - 2.0 * PAD).max(STEP));
         if (to - self.ruler.spp).abs() < f32::EPSILON {
             return;
         }
@@ -378,6 +399,27 @@ impl Timelines {
     pub(super) fn chrono_dragging(&self) -> bool {
         self.chrono_press.as_ref().is_some_and(|p| p.moved)
     }
+}
+
+/// Spans the zoom settles on, seconds: the strip showing a day, a week or
+/// a year.
+const SNAPS: [f32; 3] = [86_400.0, 7.0 * 86_400.0, 365.25 * 86_400.0];
+/// How near a snap a zoom has to land to settle on it, as a ratio.
+const SNAP_NEAR: f32 = 1.15;
+
+/// Where a zoom from `from` to `to` seconds per px settles, on a strip
+/// whose ruler shows `room` px: on a day, a week or a year across it when
+/// it passes one or lands near one, unless it starts there (the next
+/// step goes on past it).
+fn snap(from: f32, to: f32, room: f32) -> f32 {
+    let (lo, hi) = (from.min(to), from.max(to));
+    SNAPS
+        .iter()
+        .map(|span| span / room)
+        .filter(|&at| (from / at).ln().abs() > 1e-3)
+        .filter(|&at| (lo..=hi).contains(&at) || (to / at).ln().abs() < SNAP_NEAR.ln())
+        .min_by(|a, b| (to / a).ln().abs().total_cmp(&(to / b).ln().abs()))
+        .unwrap_or(to)
 }
 
 /// A card under an open row's tree: the commits it holds, newest first
@@ -788,6 +830,20 @@ mod tests {
         // Spread apart, each has its own.
         let g = groups(&[(0, 900.0), (1, 600.0), (2, 300.0)], 1000.0);
         assert_eq!(g.len(), 3);
+    }
+
+    #[test]
+    fn zoom_settles_on_a_day_then_goes_on_past_it() {
+        let room = 300.0;
+        let day = 86_400.0 / room;
+        // Zooming out across a day stops on it.
+        assert_eq!(snap(day / 1.5, day * 1.2, room), day);
+        // Landing near one settles on it.
+        assert_eq!(snap(day * 1.4, day * 1.1, room), day);
+        // From it, the next step leaves it.
+        assert_eq!(snap(day, day * 1.3, room), day * 1.3);
+        // Far from any, nothing changes.
+        assert_eq!(snap(day * 2.0, day * 2.6, room), day * 2.6);
     }
 
     #[test]
