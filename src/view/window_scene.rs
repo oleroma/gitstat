@@ -15,7 +15,8 @@
 use super::panel_scene::{centred, count_words, hit, measure, put, width};
 use super::{
     Cell, Mode, Palette, StatusView, cell_of, filter_key, prs_block, refresh, repo_row, rim,
-    rim_width, section_color, section_text, section_tint, spine, status_color, table_cells, title_bar, titles, tone_counts,
+    rim_width, section_color, section_text, section_tint, spine, status_color, table_cells,
+    title_bar, titles, tone_counts,
 };
 use crate::config::Section;
 use crate::git::RepoStatus;
@@ -88,7 +89,7 @@ struct ColumnPart {
     checkout: SharedString,
     status: SharedString,
     /// Where its rows' lines go, when it draws them.
-    lines: Option<f32>,
+    lines: Option<Vec<f32>>,
     title: Option<AnyElement>,
     glance: Option<AnyElement>,
     body: Option<AnyElement>,
@@ -386,9 +387,9 @@ impl WindowScene {
                 }
                 (CellPart::Column(Some(part)), Some(c)) => {
                     let path = &part.repo.path;
-                    if let Some(top) = part.lines {
+                    if let Some(ys) = &part.lines {
                         let tall = c.body.height() as f32 / s;
-                        for y in crate::timeline::row_lines(top, tall, s) {
+                        for y in crate::timeline::row_lines(ys, tall, s) {
                             let r = Rect::new(
                                 c.body.left,
                                 c.body.top + y,
@@ -908,8 +909,8 @@ impl StatusView {
                     // A flip builds them all: the repos out of sight turn
                     // and travel to their own places with the rest, and
                     // the table cuts them off there.
-                    let seen = staged.is_some()
-                        || (edges[i + 1] > scroll && edges[i] < scroll + view);
+                    let seen =
+                        staged.is_some() || (edges[i + 1] > scroll && edges[i] < scroll + view);
                     cells.push(match *cell {
                         Cell::Spine(section, n, chips) => {
                             let color = section_color(section, &categories, &p);

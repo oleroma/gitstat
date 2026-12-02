@@ -11,6 +11,7 @@
 
 mod column;
 pub(crate) mod ink;
+mod open;
 mod turn;
 
 pub use column::{COLUMN_WIDTH, row_lines};
@@ -301,6 +302,10 @@ pub struct Timelines {
     /// Full commit messages by id, read on first hover.
     messages: HashMap<String, Arc<str>>,
     messages_pending: HashSet<String>,
+    /// Big mode's open rows ([`open`]), oldest first.
+    open: Vec<open::Open>,
+    /// The last open row's id.
+    open_next: u64,
 }
 
 /// A repo's strip in the panel ([`Timelines::strip`]).
@@ -360,6 +365,8 @@ impl Timelines {
             table_top: 0.0,
             messages: HashMap::new(),
             messages_pending: HashSet::new(),
+            open: Vec::new(),
+            open_next: 0,
         }
     }
 
@@ -676,6 +683,7 @@ impl Timelines {
             slot.top_glide = None;
         }
         self.table_top = 0.0;
+        self.open.clear();
         self.unhover();
         cx.notify();
     }
@@ -683,9 +691,11 @@ impl Timelines {
     /// Whether any strip or column is gliding now.
     pub fn gliding(&self) -> bool {
         let now = Instant::now();
-        self.slots
-            .values()
-            .any(|s| s.shown_scroll(now).1 || s.shown_top(now).1)
+        self.open_moving(now)
+            || self
+                .slots
+                .values()
+                .any(|s| s.shown_scroll(now).1 || s.shown_top(now).1)
     }
 
     /// Every strip and column scrolls back to its newest commits over
@@ -711,6 +721,9 @@ impl Timelines {
             }
         }
         self.table_top = 0.0;
+        // Open rows close with the glide, so the flip starts from rows at
+        // rest.
+        moving |= self.close_all(over, cx);
         if moving {
             self.unhover();
             cx.notify();
@@ -1282,7 +1295,7 @@ impl Timelines {
         let g = self.slots.get(&h.repo)?.graph.as_ref()?;
         let colors = Colors::new(dark, p);
         let card = match h.dot {
-            Dot::Commit(row) => self.commit_card(g, row, &h.repo, &colors, p)?,
+            Dot::Commit(row) => self.commit_card(g, row, &h.repo, &colors, p, false)?,
             Dot::Wip => wip_card(g, &colors, p),
         };
         let card = div()
@@ -1337,7 +1350,8 @@ impl Timelines {
         Some((card.into_any_element(), h.clone()))
     }
 
-    /// A commit card's lines.
+    /// A commit card's lines. `cell`, for an open row's cell, which shows
+    /// the id on its first line: the subject alone, and the whole body.
     fn commit_card(
         &self,
         g: &RepoGraph,
@@ -1345,6 +1359,7 @@ impl Timelines {
         repo: &Path,
         colors: &Colors,
         p: &Palette,
+        cell: bool,
     ) -> Option<Vec<AnyElement>> {
         let c = g.commits.get(row)?;
         let node = g.layout.nodes.get(row)?;
@@ -1396,12 +1411,17 @@ impl Timelines {
             .map(|m| m.to_string())
             .or_else(|| (!c.message.is_empty()).then(|| c.message.clone()))
             .unwrap_or_else(|| c.subject.clone());
-        let (subject, body) = message_parts(&message);
+        let (subject, body) = message_parts(&message, !cell);
         // The id, then the subject wrapping under itself: a column's width
         // is known when its text is laid out, a flexible row's isn't, which
         // let a wrapped subject run over the line under it.
         let id_width = c.short().chars().count() as f32 * CARD_MONO_ADVANCE + 8.0;
-        let mut lines = vec![
+        let mut lines = vec![if cell {
+            div()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .child(subject)
+                .into_any_element()
+        } else {
             div()
                 .relative()
                 .pl(px(id_width))
@@ -1415,9 +1435,10 @@ impl Timelines {
                         .child(c.short().to_string()),
                 )
                 .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(subject))
-                .into_any_element(),
-        ];
-        if copied {
+                .into_any_element()
+        }];
+        // An open cell keeps its height: its dot's ring says it.
+        if copied && !cell {
             lines.push(div().text_color(p.muted).child("Copied").into_any_element());
         }
         if !body.is_empty() {
@@ -1493,8 +1514,9 @@ const CARD_MONO_ADVANCE: f32 = 6.6;
 const BODY_LINE_CHARS: usize = 400;
 
 /// A message's subject, its first paragraph joined into one line as git
-/// does, and its body's lines after the blank line, at most `BODY_LINES`.
-fn message_parts(message: &str) -> (String, Vec<String>) {
+/// does, and its body's lines after the blank line; `capped`, at most
+/// `BODY_LINES` of them.
+fn message_parts(message: &str, capped: bool) -> (String, Vec<String>) {
     let message = message.trim();
     let (subject, body) = message.split_once("\n\n").unwrap_or((message, ""));
     let subject = subject.lines().map(str::trim).collect::<Vec<_>>().join(" ");
@@ -1511,7 +1533,7 @@ fn message_parts(message: &str) -> (String, Vec<String>) {
         .collect();
     // Runs of blank lines show as one.
     lines.dedup_by(|a, b| a.is_empty() && b.is_empty());
-    if lines.len() > BODY_LINES {
+    if capped && lines.len() > BODY_LINES {
         lines.truncate(BODY_LINES);
         lines.push("…".to_string());
     }
@@ -2052,24 +2074,24 @@ mod tests {
 
     #[test]
     fn message_parts_split_subject_and_body() {
-        let (s, b) = message_parts("Add the thing\n\nWhy it was needed.\n\n\n\nMore.\n");
+        let (s, b) = message_parts("Add the thing\n\nWhy it was needed.\n\n\n\nMore.\n", true);
         assert_eq!(s, "Add the thing");
         assert_eq!(b, ["Why it was needed.", "", "More."]);
-        let (s, b) = message_parts("One line");
+        let (s, b) = message_parts("One line", true);
         assert_eq!(s, "One line");
         assert!(b.is_empty());
-        let (s, _) = message_parts("Wrapped\nsubject\n\nbody");
+        let (s, _) = message_parts("Wrapped\nsubject\n\nbody", true);
         assert_eq!(s, "Wrapped subject");
     }
 
     #[test]
     fn message_parts_cap_long_bodies() {
         let long = format!("s\n\n{}", vec!["x"; BODY_LINES + 5].join("\n"));
-        let (_, b) = message_parts(&long);
+        let (_, b) = message_parts(&long, true);
         assert_eq!(b.len(), BODY_LINES + 1);
         assert_eq!(b.last().unwrap(), "…");
         let wide = format!("s\n\n{}", "é".repeat(BODY_LINE_CHARS + 3));
-        let (_, b) = message_parts(&wide);
+        let (_, b) = message_parts(&wide, true);
         assert_eq!(b[0].chars().count(), BODY_LINE_CHARS + 1);
     }
 }
