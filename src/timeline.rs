@@ -1174,6 +1174,25 @@ impl Timelines {
         // tree zooms about the nearest.
         // Where each stack's card meets its stem, and when the commit it
         // shows was made.
+        // Each commit in a stack: its stack's newest commit's id, and its
+        // place in that stack, for a click on its dot to put it on top.
+        let picks: Arc<HashMap<usize, (String, usize)>> = Arc::new(match &graph {
+            Some(g) => groups
+                .iter()
+                .filter_map(|gr| {
+                    let lead = g.commits.get(*gr.rows.first()?)?.id.clone();
+                    Some(
+                        gr.rows
+                            .iter()
+                            .enumerate()
+                            .map(move |(k, &r)| (r, (lead.clone(), k))),
+                    )
+                })
+                .flatten()
+                .collect(),
+            None => HashMap::new(),
+        });
+        let wheel_picks = picks.clone();
         type Lead = (f32, f64, Vec<(String, i64)>);
         let leads: Vec<Lead> = match &graph {
             Some(g) => groups
@@ -1213,6 +1232,10 @@ impl Timelines {
         let moving = gliding || grow.going() || opening || (time.is_some() && zooming);
         let strip_bounds = std::rc::Rc::new(std::cell::Cell::new(None::<Bounds<Pixels>>));
         let painted_bounds = strip_bounds.clone();
+        // The dots as last painted, for Ctrl+wheel on one.
+        let strip_dots =
+            std::rc::Rc::new(std::cell::RefCell::new(Vec::<(Point<Pixels>, Dot)>::new()));
+        let painted_dots = strip_dots.clone();
         let copied = t
             .copied
             .as_ref()
@@ -1325,6 +1348,7 @@ impl Timelines {
                     .collect();
                 let (e1, e2) = (entity.clone(), entity);
                 let (path1, path2) = (paint_path.clone(), paint_path);
+                *painted_dots.borrow_mut() = dots.clone();
                 let dots = Arc::new(dots);
                 let dots2 = dots.clone();
                 // The nearest dot within reach.
@@ -1446,6 +1470,14 @@ impl Timelines {
                     if clicked == Some(true)
                         && let Some((Dot::Commit(row), _)) = nearest(&dots3, e.position)
                     {
+                        // A click on an open row's dot puts its commit on
+                        // top of its stack; Ctrl+click opens it on GitHub.
+                        if !e.modifiers.control
+                            && let Some((lead, k)) = picks.get(&row)
+                        {
+                            e4.update(cx, |t, cx| t.pick(lead, *k, cx));
+                            return;
+                        }
                         click2(row, e.modifiers.control, cx);
                     }
                 });
@@ -1508,6 +1540,31 @@ impl Timelines {
                     && let Some(at) = at
                 {
                     let width = t.chrono_width;
+                    // On a dot: its commit goes on top of its stack, and
+                    // the zoom is about it exactly.
+                    let on_dot = strip_dots
+                        .borrow()
+                        .iter()
+                        .map(|&(p, d)| {
+                            (
+                                d,
+                                f32::from(p.x - e.position.x).hypot(f32::from(p.y - e.position.y)),
+                            )
+                        })
+                        .filter(|&(_, d)| d <= HIT)
+                        .min_by(|a, b| a.1.total_cmp(&b.1))
+                        .map(|(d, _)| d);
+                    if let Some(Dot::Commit(row)) = on_dot
+                        && let Some((lead, k)) = wheel_picks.get(&row)
+                        && let Some(stack) = leads
+                            .iter()
+                            .find(|l| l.2.first().is_some_and(|(id, _)| id == lead))
+                        && let Some((_, time)) = stack.2.get(*k)
+                    {
+                        t.pick(lead, *k, cx);
+                        t.zoom_on(y / (STEP * 3.0), *time as f64, (&lead_path, &stack.2), cx);
+                        return;
+                    }
                     // The stack whose card is nearest the mouse.
                     let near = leads
                         .iter()

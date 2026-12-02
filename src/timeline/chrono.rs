@@ -537,6 +537,30 @@ impl Timelines {
         self.zoom(notches, x, width, cx);
     }
 
+    /// Ctrl+wheel on a dot: zooms about its commit, made at `time`, which
+    /// stays exactly where it is; held while the wheel turns. Past the
+    /// deepest zoom, its stack spreads.
+    pub(super) fn zoom_on(
+        &mut self,
+        notches: f32,
+        time: f64,
+        stack: (&Path, &[(String, i64)]),
+        cx: &mut Context<Self>,
+    ) {
+        let width = self.chrono_width;
+        if width <= 0.0 {
+            return;
+        }
+        if notches > 0.0 && self.ruler.spp <= MIN_SPP * 1.001 {
+            self.open_burst(stack.0, stack.1, cx);
+            return;
+        }
+        let now = Instant::now();
+        self.ruler_pivot = Some((time, now));
+        let (at, _) = self.ruler.shown(now);
+        self.zoom(notches, at.x(width, time), width, cx);
+    }
+
     /// Zooms the ruler by `notches` of the wheel (up zooms in), keeping the
     /// time at `x` (px from the left end of a strip `right` px wide) put.
     pub(super) fn zoom(&mut self, notches: f32, x: f32, right: f32, cx: &mut Context<Self>) {
@@ -961,6 +985,14 @@ impl Timelines {
         self.chrono_big
             .as_ref()
             .is_some_and(|b| b.morph.shown(now).1)
+    }
+
+    /// Puts the `k`th commit of the stack led by `lead` on top.
+    pub(super) fn pick(&mut self, lead: &str, k: usize, cx: &mut Context<Self>) {
+        if self.chrono_pick.get(lead).copied().unwrap_or(0) != k {
+            self.chrono_pick.insert(lead.to_string(), k);
+            cx.notify();
+        }
     }
 
     /// Ctrl+wheel on a card: flips its stack by `dy` px of wheel, a
