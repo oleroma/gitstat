@@ -72,6 +72,9 @@ pub enum TrayAction {
     /// Repos worked on in this many days are in the floating view; 0 for
     /// the pinned ones alone.
     SetFloatRecent(f64),
+    /// The floating view's own order, and whether it is turned round.
+    SetFloatSort(Option<RepoSort>, bool),
+
     /// Folds or opens a section of the repo list, in the panel and big
     /// mode both.
     Fold(crate::config::Section),

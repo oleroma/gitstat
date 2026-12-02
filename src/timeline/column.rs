@@ -7,6 +7,7 @@
 //! it was. The column's top rests on the newest row rather than on HEAD, so
 //! commits not yet pulled stay in sight above it.
 
+use super::open::{At, Tall};
 use super::{Colors, Dot, Grow, STEP, Timelines, ink};
 use crate::git::RepoStatus;
 use crate::graph::{self, Class, Seg};
@@ -15,7 +16,7 @@ use crate::repo_graph::RepoGraph;
 use crate::repo_info::Checkout;
 use crate::view::Palette;
 use gpui::{
-    AnyElement, App, Bounds, ClipboardItem, ContentMask, Context, DispatchPhase, Entity,
+    AnyElement, App, Bounds, ClipboardItem, ContentMask, Context, DispatchPhase, ElementId, Entity,
     HitboxBehavior, Hsla, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement,
     Pixels, Point, ScrollWheelEvent, Styled, Window, canvas, div, point, prelude::*, px,
 };
@@ -55,9 +56,9 @@ pub struct Column {
     /// The tree with its rows' words.
     pub body: AnyElement,
     /// With lines between its rows (the columns scroll together, so they
-    /// run across the table): the row at its body's top, for
-    /// [`row_lines`].
-    pub lines: Option<f32>,
+    /// run across the table): where each row in view ends, logical px
+    /// down from its body's top, for [`row_lines`].
+    pub lines: Option<Vec<f32>>,
 }
 
 impl Timelines {
@@ -82,7 +83,16 @@ impl Timelines {
     /// Scrolls a column `rows` rows down (negative: up), loading more
     /// history near the end. With `together`, every column moves to the
     /// same row, as far as it has rows.
-    fn scroll_column(&mut self, path: &Path, rows: f32, together: bool, cx: &mut Context<Self>) {
+    /// `glide`, it glides there; else it is there at once, as under a
+    /// dragging mouse.
+    fn scroll_column(
+        &mut self,
+        path: &Path,
+        rows: f32,
+        together: bool,
+        glide: bool,
+        cx: &mut Context<Self>,
+    ) {
         let Some(own) = self.slots.get(path).and_then(|s| {
             let g = s.graph.as_ref()?;
             Some((s.top, last_top(g)))
@@ -121,7 +131,12 @@ impl Timelines {
             if !g.end && (g.commits.len() as f32 - top) * STEP < super::PRELOAD {
                 more.push(p.clone());
             }
-            slot.glide_top_to(top, now);
+            if glide {
+                slot.glide_top_to(top, now);
+            } else {
+                slot.top = top;
+                slot.top_glide = None;
+            }
         }
         for p in more {
             self.load_more(&p, cx);
@@ -130,18 +145,113 @@ impl Timelines {
         cx.notify();
     }
 
-    /// A double click on a column: back to its top, or every column's when
-    /// they scroll together.
-    fn column_home(&mut self, path: &Path, together: bool, cx: &mut Context<Self>) {
-        if together {
-            self.table_top = 0.0;
-        }
-        let now = Instant::now();
-        for (p, slot) in self.slots.iter_mut() {
-            if together || p == path {
-                slot.glide_top_to(0.0, now);
+    /// Scrolls a column `dy` px down (negative: up), through its open rows
+    /// as they are tall.
+    fn scroll_column_px(
+        &mut self,
+        path: &Path,
+        dy: f32,
+        together: bool,
+        glide: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((g, top)) = self
+            .slots
+            .get(path)
+            .and_then(|s| Some((s.graph.clone()?, s.top)))
+        else {
+            return;
+        };
+        let dirty = self.dirty_of(path, cx);
+        let geo = self.geometry(path, &g, dirty, top, Instant::now());
+        let rows = geo.pos_at(geo.start(top) + dy) - top;
+        self.scroll_column(path, rows, together, glide, cx);
+    }
+
+    /// A press on `path`'s column, on commit `row` if any: it opens the
+    /// row when let go where it was, or grabs the table when it moves.
+    fn press(&mut self, path: &Path, row: Option<usize>, ctrl: bool, at: Point<Pixels>) {
+        self.press = Some(Press {
+            path: path.to_path_buf(),
+            row,
+            ctrl,
+            start: at,
+            last: at,
+            dragging: false,
+        });
+    }
+
+    /// The mouse moved to `at` with its button down: once it has gone
+    /// further than a click would, the table follows it, the columns
+    /// up and down here, and the px it moved sideways for the window to
+    /// move the table by.
+    pub fn drag(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) -> Option<f32> {
+        let p = self.press.as_mut()?;
+        if !p.dragging {
+            let (dx, dy) = (f32::from(at.x - p.start.x), f32::from(at.y - p.start.y));
+            if dx.hypot(dy) < DRAG_SLOP {
+                return None;
             }
+            p.dragging = true;
         }
+        let (dx, dy) = (f32::from(at.x - p.last.x), f32::from(at.y - p.last.y));
+        p.last = at;
+        let path = p.path.clone();
+        self.unhover();
+        if dy != 0.0 {
+            let together = self.state.read(cx).config.scroll_together;
+            self.scroll_column_px(&path, -dy, together, false, cx);
+        }
+        Some(dx)
+    }
+
+    /// The button went up: a press that didn't move was a click.
+    pub fn release(&mut self, cx: &mut Context<Self>) {
+        let Some(p) = self.press.take() else { return };
+        if let (false, Some(row)) = (p.dragging, p.row) {
+            let together = self.state.read(cx).config.scroll_together;
+            self.toggle_open(&p.path, row, p.ctrl, together, cx);
+        }
+    }
+
+    /// The button went up where the window doesn't see it: the press is
+    /// over, a click or not.
+    pub fn forget_press(&mut self) {
+        self.press = None;
+    }
+
+    /// Whether the table is being dragged.
+    pub fn dragging(&self) -> bool {
+        self.press.as_ref().is_some_and(|p| p.dragging)
+    }
+
+    /// Where `path`'s rows sit with its top row at `top`, its open rows
+    /// as tall as they are at `now`.
+    fn geometry(
+        &self,
+        path: &Path,
+        g: &RepoGraph,
+        dirty: bool,
+        top: f32,
+        now: Instant,
+    ) -> Geometry {
+        let tall = self
+            .tall_cells(path, g, dirty, now)
+            .into_iter()
+            .map(|t| (t.pos, t.height))
+            .collect();
+        Geometry::new(g, dirty, top).with_tall(tall)
+    }
+
+    /// Every column back to its newest commits, gliding: a double click
+    /// on the health bar.
+    pub fn columns_home(&mut self, cx: &mut Context<Self>) {
+        self.table_top = 0.0;
+        let now = Instant::now();
+        for slot in self.slots.values_mut() {
+            slot.glide_top_to(0.0, now);
+        }
+        self.unhover();
         cx.notify();
     }
 
@@ -226,17 +336,33 @@ impl Timelines {
         let (top, gliding) = t.column_top(&path, now);
         let dirty = status.dirty;
         let grow = t.grow(&path, dirty, now);
-        let moving = gliding || grow.going();
+        let (health, health_moving) = t.health_shown(&path, now);
+        // Wholly the health: no commits under it.
+        let only_health = health >= 1.0 && !health_moving;
+        let moving = gliding || grow.going() || t.open_moving(now) || health_moving;
         let copied = t
             .copied
             .as_ref()
             .filter(|(p, _)| *p == path)
             .map(|&(_, row)| row);
         let colors = Colors::new(dark, p);
+        let tall: Vec<Tall> = graph
+            .as_ref()
+            .map(|g| t.tall_cells(&path, g, dirty, now))
+            .unwrap_or_default();
         let geo = graph
             .as_ref()
-            .map(|g| Geometry::new(g, dirty, top))
+            .map(|g| {
+                Geometry::new(g, dirty, top)
+                    .with_tall(tall.iter().map(|t| (t.pos, t.height)).collect())
+            })
             .unwrap_or_default();
+        // Rows whose card shows: the mouse brings up no card over them.
+        let quiet: Vec<usize> = tall
+            .iter()
+            .filter(|t| t.card.is_some())
+            .map(|t| t.pos)
+            .collect();
 
         let header = header(
             index,
@@ -249,12 +375,18 @@ impl Timelines {
             (t.header_open(&path), this.clone()),
         );
 
+        let health_view = (health > 0.0).then(|| {
+            let state = t.state.read(cx);
+            let prs = state.prs.get(&path).cloned().unwrap_or_default();
+            super::health::view(index, status, graph.as_deref(), &prs, p, &colors).opacity(health)
+        });
         // The rows' text, for the rows that fit the window; the body clips
-        // the rest.
-        let visible = (f32::from(window.viewport_size().height) / ROW).ceil() as usize + 2;
+        // the rest. An open row's cell shows its card under its first line.
+        let tall_px = f32::from(window.viewport_size().height);
+        let in_view = geo.rows_in(px(tall_px));
+        let web = graph.as_ref().and_then(|g| g.info.web.clone());
         let mut texts: Vec<AnyElement> = Vec::new();
         if let Some(g) = &graph {
-            let first = top.floor() as usize;
             let left = geo.text_left();
             if dirty {
                 texts.push(
@@ -264,8 +396,43 @@ impl Timelines {
                         .into_any_element(),
                 );
             }
-            for row in first..(first + visible).min(g.commits.len()) {
-                texts.push(t.row_text(g, row, geo.y(geo.pos(row)), left, &colors, p));
+            let first = in_view.start.saturating_sub(1);
+            for row in first..in_view.end.min(g.commits.len()) {
+                let pos = geo.pos(row);
+                let card = tall
+                    .iter()
+                    .find(|c| c.pos == pos as usize)
+                    .and_then(|c| c.card.map(|k| (k, c.height)));
+                texts.push(match card {
+                    Some(((id, cell), h)) => t.open_cell(
+                        this,
+                        g,
+                        row,
+                        &path,
+                        (id, cell),
+                        (geo.row_top(pos), h, left),
+                        web.as_deref(),
+                        &colors,
+                        p,
+                        now,
+                    ),
+                    None => row_box(geo.y(pos), left)
+                        .children(t.row_parts(g, row, &colors, p, 1.0, None))
+                        .into_any_element(),
+                });
+            }
+        }
+        // Where each row in view ends, for the lines between them.
+        let mut bottoms = Vec::new();
+        if together && graph.is_some() {
+            let mut pos = top.floor().max(0.0) as usize;
+            loop {
+                let y = geo.row_top(pos as f32) + geo.height(pos);
+                if y > tall_px {
+                    break;
+                }
+                bottoms.push(y);
+                pos += 1;
             }
         }
 
@@ -273,17 +440,18 @@ impl Timelines {
         // How far down the column's last row ends, and whether it is the
         // oldest commit: for the fades at its ends.
         let span = graph.as_ref().map(|g| {
-            let last = g.commits.len().saturating_sub(1);
-            (geo.y(geo.pos(last)) + ROW / 2.0, g.end)
+            let last = geo.pos(g.commits.len().saturating_sub(1));
+            (geo.row_top(last) + geo.height(last as usize), g.end)
         });
+        let above_px = geo.start(top);
         let entity = this.clone();
         let (shown, shown_path) = (this.clone(), path.clone());
         let paint_path = path.clone();
-        let web = graph.as_ref().and_then(|g| g.info.web.clone());
+        let paint_geo = geo.clone();
         let painter = canvas(
             move |bounds, window, cx| {
                 if window.content_mask().bounds.intersects(&bounds) {
-                    let rows = geo.rows_in(bounds.size.height);
+                    let rows = paint_geo.rows_in(bounds.size.height);
                     shown.update(cx, |t, cx| {
                         t.shown(&shown_path, cx);
                         t.want_stats(&shown_path, rows, cx);
@@ -304,12 +472,15 @@ impl Timelines {
                 });
                 let dots = Arc::new(dots);
                 let dots2 = dots.clone();
-                // A column's rows are hit across their whole width, text too.
-                let at_row = move |dots: &[(Point<Pixels>, Dot)], pos: Point<Pixels>| {
+                // A column's rows are hit across their whole width and
+                // height, text too.
+                let at_row = move |dots: &[RowHit], pos: Point<Pixels>| {
+                    let y = f32::from(pos.y);
                     dots.iter()
-                        .find(|(at, _)| f32::from((at.y - pos.y).abs()) <= ROW / 2.0)
-                        .copied()
+                        .find(|&&(_, _, top, bottom)| y >= top && y < bottom)
+                        .map(|&(at, dot, _, _)| (at, dot))
                 };
+                let quiet_geo = geo.clone();
                 let (e1, e2) = (entity.clone(), entity);
                 let (path1, path2) = (paint_path.clone(), paint_path);
                 let hitbox2 = hitbox.clone();
@@ -321,12 +492,20 @@ impl Timelines {
                         .is_hovered(window)
                         .then(|| at_row(&dots, e.position))
                         .flatten()
+                        // An open cell shows all its card would.
+                        .filter(|&(_, dot)| match dot {
+                            Dot::Commit(row) => !quiet.contains(&(quiet_geo.pos(row) as usize)),
+                            Dot::Wip => true,
+                        })
                         .map(|(at, dot)| {
                             let above = at.y > window.viewport_size().height / 2.0;
                             (dot, at, above, dirty)
                         });
                     let win = crate::win::hwnd(window);
-                    e1.update(cx, |t, cx| t.hover_at(&path1, e.position, found, win, cx));
+                    // Rows open to show all a card would: no card here.
+                    e1.update(cx, |t, cx| {
+                        t.hover_at(&path1, e.position, found, win, false, cx)
+                    });
                 });
                 window.on_mouse_event(move |e: &MouseDownEvent, phase, window, cx| {
                     if phase != DispatchPhase::Bubble
@@ -335,23 +514,16 @@ impl Timelines {
                     {
                         return;
                     }
-                    if e.click_count >= 2 {
-                        e2.update(cx, |t, cx| t.column_home(&path2, together, cx));
-                        return;
-                    }
-                    let Some((_, Dot::Commit(row))) = at_row(&dots2, e.position) else {
-                        return;
+                    // A click opens or closes the row (with Ctrl, the one
+                    // commit, whole) as the button goes up where it went
+                    // down; a press that moves grabs the table. Each click
+                    // of a double click is a click of its own.
+                    let row = match at_row(&dots2, e.position) {
+                        Some((_, Dot::Commit(row))) => Some(row),
+                        _ => None,
                     };
-                    let Some(id) = e2.read(cx).commit_id(&path2, row) else {
-                        return;
-                    };
-                    match (&web, e.modifiers.control) {
-                        (Some(web), true) => cx.open_url(&format!("{web}/commit/{id}")),
-                        _ => {
-                            cx.write_to_clipboard(ClipboardItem::new_string(id));
-                            e2.update(cx, |t, cx| t.flash_copied(&path2, row, cx));
-                        }
-                    }
+                    let ctrl = e.modifiers.control;
+                    e2.update(cx, |t, _| t.press(&path2, row, ctrl, e.position));
                 });
             },
         )
@@ -360,7 +532,7 @@ impl Timelines {
 
         // Over the rows and their words, a fade at each end the column
         // runs on past: none at an end it shows whole.
-        let (surface, shown_top) = (p.surface, top);
+        let surface = p.surface;
         let ends = canvas(
             |_, _, _| (),
             move |bounds, _, window, _| {
@@ -368,7 +540,7 @@ impl Timelines {
                     return;
                 };
                 let h = f32::from(bounds.size.height);
-                let above = (shown_top * ROW / super::FADE).clamp(0.0, 1.0);
+                let above = (above_px / super::FADE).clamp(0.0, 1.0);
                 let below = if end {
                     ((bottom - h) / super::FADE).clamp(0.0, 1.0)
                 } else {
@@ -386,8 +558,22 @@ impl Timelines {
             .id(("column-body", index))
             .relative()
             .size_full()
-            .overflow_hidden()
-            .on_scroll_wheel(move |e: &ScrollWheelEvent, _, cx| {
+            .overflow_hidden();
+        let body = if only_health {
+            // Still read again when its repo changes, for the health's
+            // branches and activity.
+            let (shown, shown_path) = (this.clone(), path.clone());
+            body.child(
+                canvas(
+                    move |_, _, cx| shown.update(cx, |t, cx| t.shown(&shown_path, cx)),
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            )
+            .children(health_view)
+        } else {
+            body.on_scroll_wheel(move |e: &ScrollWheelEvent, _, cx| {
                 let d = e.delta.pixel_delta(px(ROW));
                 let (x, y) = (f32::from(d.x), f32::from(d.y));
                 // Sideways and Shift+wheel move the table; up and down the column.
@@ -396,7 +582,7 @@ impl Timelines {
                 }
                 cx.stop_propagation();
                 entity.update(cx, |t, cx| {
-                    t.scroll_column(&wheel_path, -y / ROW, together, cx)
+                    t.scroll_column_px(&wheel_path, -y, together, true, cx)
                 });
             })
             .child(painter)
@@ -414,7 +600,9 @@ impl Timelines {
                             "Reading history…"
                         }),
                 )
-            });
+            })
+            .children(health_view)
+        };
 
         Column {
             checkout: header.checkout.into(),
@@ -424,20 +612,22 @@ impl Timelines {
             body: body.into_any_element(),
             // Rows scrolled together line up across the table, so they
             // get lines like the columns'.
-            lines: together.then_some(top),
+            lines: (together && health <= 0.0).then_some(bottoms),
         }
     }
 
-    /// A row's text beside its dot: hash, refs, subject, stats, age.
-    fn row_text(
+    /// A row's text beside its dot: hash, refs, subject, stats, age. The
+    /// subject shows at `subject` alpha, as an open cell's card takes its
+    /// place; `copy`, a click on the hash copies it.
+    fn row_parts(
         &self,
         g: &RepoGraph,
         row: usize,
-        y: f32,
-        left: f32,
         colors: &Colors,
         p: &Palette,
-    ) -> AnyElement {
+        subject: f32,
+        copy: Option<(Entity<Timelines>, PathBuf)>,
+    ) -> Vec<AnyElement> {
         let c = &g.commits[row];
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -458,55 +648,254 @@ impl Timelines {
                 g.bands_at(row)
                     .map(|b| (format!("⌂ {}", b.name), colors.node(g, row))),
             )
-            .map(|(text, color)| pill(text, color))
-            .collect::<Vec<_>>();
+            .map(|(text, color)| pill(text, color));
         let stat = self.stats.get(&c.id);
-        row_box(y, left)
-            .child(
+        let hash = div()
+            .flex_none()
+            .font_family("Consolas")
+            .text_color(colors.node(g, row))
+            .when(head, |d| d.font_weight(gpui::FontWeight::BOLD))
+            .child(c.short().to_string());
+        let hash = match copy {
+            Some((this, path)) => {
+                let id = c.id.clone();
+                hash.id(ElementId::Name(format!("hash-{id}").into()))
+                    .cursor_pointer()
+                    .hover(|d| d.underline())
+                    // The row under it doesn't close on a click here.
+                    .occlude()
+                    .on_click(move |_, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(id.clone()));
+                        this.update(cx, |t, cx| t.flash_copied(&path, row, cx));
+                    })
+                    .into_any_element()
+            }
+            None => hash.into_any_element(),
+        };
+        let mut out = vec![hash];
+        out.extend(pills);
+        out.push(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_color(p.text)
+                .opacity(subject)
+                .child(c.subject.clone())
+                .into_any_element(),
+        );
+        if let Some(s) = stat.filter(|s| s.files > 0) {
+            out.push(
                 div()
                     .flex_none()
-                    .font_family("Consolas")
-                    .text_color(colors.node(g, row))
-                    .when(head, |d| d.font_weight(gpui::FontWeight::BOLD))
-                    .child(c.short().to_string()),
-            )
-            .children(pills)
-            .child(
+                    .flex()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_color(colors.added)
+                            .child(format!("+{}", s.added)),
+                    )
+                    .child(
+                        div()
+                            .text_color(colors.removed)
+                            .child(format!("−{}", s.removed)),
+                    )
+                    .into_any_element(),
+            );
+        }
+        out.push(
+            div()
+                .flex_none()
+                .w(px(30.))
+                .text_right()
+                .text_color(p.muted)
+                .child(history::ago(now, c.time))
+                .into_any_element(),
+        );
+        out
+    }
+
+    /// An open row's cell: the row's first line, its subject giving way to
+    /// the commit's card under it, all its card would say. Clipped to the
+    /// row's height `h`; Ctrl+wheel scrolls the card when it is taller.
+    #[allow(clippy::too_many_arguments)]
+    fn open_cell(
+        &self,
+        this: &Entity<Timelines>,
+        g: &RepoGraph,
+        row: usize,
+        path: &Path,
+        (id, cell): (u64, usize),
+        (top, h, left): (f32, f32, f32),
+        web: Option<&str>,
+        colors: &Colors,
+        p: &Palette,
+        now: Instant,
+    ) -> AnyElement {
+        let Some(o) = self.open_row(id) else {
+            return div().into_any_element();
+        };
+        let alpha = o.cells[cell].alpha(now);
+        let (max, scroll) = self.cell_scroll(id, cell, now);
+        let mut lines = self
+            .commit_card(g, row, path, colors, p, true)
+            .unwrap_or_default();
+        if let Some(web) = web {
+            let url = format!("{web}/commit/{}", g.commits[row].id);
+            let words = if web.contains("github.com") {
+                "Open on GitHub ↗"
+            } else {
+                "Open in the browser ↗"
+            };
+            lines.push(
                 div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_color(p.text)
-                    .child(c.subject.clone()),
-            )
-            .when_some(stat.filter(|s| s.files > 0), |d, s| {
-                d.child(
-                    div()
-                        .flex_none()
-                        .flex()
-                        .gap_1()
-                        .child(
-                            div()
-                                .text_color(colors.added)
-                                .child(format!("+{}", s.added)),
-                        )
-                        .child(
-                            div()
-                                .text_color(colors.removed)
-                                .child(format!("−{}", s.removed)),
-                        ),
+                    .flex()
+                    .child(
+                        div()
+                            .id(ElementId::Name(format!("open-web-{id}-{cell}").into()))
+                            .text_color(colors.trunk)
+                            .cursor_pointer()
+                            .hover(|d| d.underline())
+                            .occlude()
+                            .on_click(move |_, _, cx| cx.open_url(&url))
+                            .child(words),
+                    )
+                    .into_any_element(),
+            );
+        }
+        let (measure, scroller) = (this.clone(), this.clone());
+        let card = div()
+            .absolute()
+            .top(px(-scroll))
+            .left_0()
+            .right_0()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .pb(px(CELL_PAD))
+            .text_xs()
+            .text_color(p.text)
+            .children(lines)
+            // Its whole height, for the row to open to.
+            .child(
+                canvas(
+                    move |b, _, cx| {
+                        let whole = ROW + f32::from(b.size.height);
+                        measure.update(cx, |t, cx| t.measured(id, cell, whole, cx));
+                    },
+                    |_, _, _, _| {},
                 )
+                .absolute()
+                .inset_0(),
+            );
+        // Fades where the card runs on past the cell, above or below.
+        let surface = p.surface;
+        let ends = canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| {
+                if max < 0.5 {
+                    return;
+                }
+                let above = (scroll / super::FADE).clamp(0.0, 1.0);
+                let below = ((max - scroll) / super::FADE).clamp(0.0, 1.0);
+                super::fade_ends(bounds, surface, (above, below), true, window);
+            },
+        )
+        .absolute()
+        .inset_0();
+        div()
+            .id(ElementId::Name(format!("open-cell-{id}-{cell}").into()))
+            .absolute()
+            .top(px(top))
+            .left(px(left))
+            .right(px(8.))
+            .h(px(h))
+            .overflow_hidden()
+            .on_scroll_wheel(move |e: &ScrollWheelEvent, _, cx| {
+                if !e.modifiers.control {
+                    return;
+                }
+                let dy = -f32::from(e.delta.pixel_delta(px(ROW)).y);
+                if scroller.update(cx, |t, cx| t.scroll_cell(id, cell, dy, cx)) {
+                    cx.stop_propagation();
+                }
             })
             .child(
                 div()
-                    .flex_none()
-                    .w(px(30.))
-                    .text_right()
-                    .text_color(p.muted)
-                    .child(history::ago(now, c.time)),
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(ROW))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_xs()
+                    .children(self.row_parts(
+                        g,
+                        row,
+                        colors,
+                        p,
+                        1.0 - alpha,
+                        Some((this.clone(), path.to_path_buf())),
+                    )),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top(px(ROW))
+                    .left_0()
+                    .right_0()
+                    .bottom_0()
+                    .overflow_hidden()
+                    .opacity(alpha)
+                    .child(card)
+                    .child(ends),
             )
             .into_any_element()
     }
+}
+
+/// Px a press may move and still be a click.
+const DRAG_SLOP: f32 = 4.0;
+
+/// A press on a column, until the button goes up.
+pub(super) struct Press {
+    path: PathBuf,
+    row: Option<usize>,
+    ctrl: bool,
+    start: Point<Pixels>,
+    last: Point<Pixels>,
+    dragging: bool,
+}
+
+/// Px under an open cell's card.
+const CELL_PAD: f32 = 6.0;
+
+/// Where `at` sits in a column: its position.
+pub(super) fn pos_of(g: &RepoGraph, dirty: bool, at: &At) -> Option<usize> {
+    let geo = Geometry::new(g, dirty, 0.0);
+    match at {
+        At::Wip => dirty.then_some(geo.wip_pos as usize),
+        At::Commit(id) => {
+            let row = g.commits.iter().position(|c| &c.id == id)?;
+            Some(geo.pos(row) as usize)
+        }
+    }
+}
+
+/// What sits at position `pos` in a column, if anything.
+pub(super) fn at_pos(g: &RepoGraph, dirty: bool, pos: usize) -> Option<At> {
+    let geo = Geometry::new(g, dirty, 0.0);
+    if dirty && pos == geo.wip_pos as usize {
+        return Some(At::Wip);
+    }
+    let row = if dirty && geo.head.is_none_or(|h| pos > h) {
+        pos.checked_sub(1)?
+    } else {
+        pos
+    };
+    g.commits.get(row).map(|c| At::Commit(c.id.clone()))
 }
 
 /// A row's text box, centred on `y` in the body, right of the graph.
@@ -606,13 +995,8 @@ fn header(
             .on_click(move |_, _, cx| {
                 timelines.update(cx, |t, cx| t.toggle_header(&toggle_path, cx));
             });
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(6.))
-            .child(summary)
-            .when(open, |d| d.child(glance.details(p, colors)))
-            .into_any_element()
+        // Open, the column shows the repo's health in place of its commits.
+        summary.into_any_element()
     });
     Head {
         checkout,
@@ -623,7 +1007,7 @@ fn header(
 }
 
 /// What a column header shows about a repo beyond its status.
-struct Glance {
+pub(super) struct Glance {
     branches: crate::repo_info::BranchSummary,
     /// The default branch's short name, for the words: `main`.
     trunk: String,
@@ -638,7 +1022,7 @@ struct Glance {
 }
 
 impl Glance {
-    fn new(g: &RepoGraph) -> Self {
+    pub(super) fn new(g: &RepoGraph) -> Self {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs() as i64);
@@ -744,9 +1128,9 @@ impl Glance {
         }
         tip_lines.push((
             if open {
-                "Click to fold"
+                "Click for the commits"
             } else {
-                "Click for details"
+                "Click for the repo's health"
             }
             .to_string(),
             p.muted,
@@ -805,7 +1189,7 @@ impl Glance {
 
     /// The open view: a full-width bar, a legend line per fate with the
     /// branch names behind it, then worktrees and the last merge.
-    fn details(&self, p: &Palette, colors: &Colors) -> gpui::Div {
+    pub(super) fn details(&self, p: &Palette, colors: &Colors) -> gpui::Div {
         /// Names listed under a fate before "and N more".
         const NAMES: usize = 5;
         let now = std::time::SystemTime::now()
@@ -904,8 +1288,10 @@ fn fate_bar(
 
 /// Where a column's rows and lanes sit. Rows are counted in "positions":
 /// with uncommitted changes, HEAD and everything below it move down one, and
-/// the work-in-progress dot takes the position HEAD left.
-#[derive(Clone, Copy, Default)]
+/// the work-in-progress dot takes the position HEAD left. A position is
+/// `ROW` tall unless its row is open ([`Open`]): then as tall as `tall`
+/// says, its dot on its first line.
+#[derive(Clone, Default)]
 struct Geometry {
     top: f32,
     dirty: bool,
@@ -913,6 +1299,8 @@ struct Geometry {
     wip_pos: f32,
     wip_lane: usize,
     lanes: usize,
+    /// The positions taller than `ROW`, in order, and how tall.
+    tall: Arc<Vec<(usize, f32)>>,
 }
 
 impl Geometry {
@@ -926,7 +1314,13 @@ impl Geometry {
             wip_pos: head.map_or(0.0, |h| h as f32),
             wip_lane: head.map_or(0, |h| g.layout.free_lane_above(h)),
             lanes: g.layout.width.clamp(1, LANES),
+            tall: Arc::default(),
         }
+    }
+
+    fn with_tall(mut self, tall: Vec<(usize, f32)>) -> Self {
+        self.tall = Arc::new(tall);
+        self
     }
 
     fn pos(&self, row: usize) -> f32 {
@@ -934,9 +1328,56 @@ impl Geometry {
         row as f32 + if shifted { 1.0 } else { 0.0 }
     }
 
-    /// y of a position, from the body's top.
+    /// How tall position `pos` is.
+    fn height(&self, pos: usize) -> f32 {
+        self.tall
+            .iter()
+            .find(|&&(p, _)| p == pos)
+            .map_or(ROW, |&(_, h)| h)
+    }
+
+    /// How far down from position 0 position `pos` starts; part way into
+    /// it for a fractional one.
+    fn start(&self, pos: f32) -> f32 {
+        let pos = pos.max(0.0);
+        let whole = pos.floor() as usize;
+        let above: f32 = self
+            .tall
+            .iter()
+            .filter(|&&(p, _)| p < whole)
+            .map(|&(_, h)| h - ROW)
+            .sum();
+        whole as f32 * ROW + above + pos.fract() * self.height(whole)
+    }
+
+    /// The position `y` px down from position 0, fractional part way
+    /// into one: [`Geometry::start`]'s inverse.
+    fn pos_at(&self, y: f32) -> f32 {
+        let mut y = y.max(0.0);
+        let mut at = 0usize;
+        for &(p, h) in self.tall.iter() {
+            let plain = (p - at) as f32 * ROW;
+            if y < plain {
+                break;
+            }
+            y -= plain;
+            if y < h {
+                return p as f32 + y / h;
+            }
+            y -= h;
+            at = p + 1;
+        }
+        at as f32 + y / ROW
+    }
+
+    /// Where position `pos` starts, from the body's top.
+    fn row_top(&self, pos: f32) -> f32 {
+        self.start(pos) - self.start(self.top)
+    }
+
+    /// y of a position's dot, from the body's top: on its first line.
     fn y(&self, pos: f32) -> f32 {
-        (pos - self.top) * ROW + ROW / 2.0
+        self.row_top(pos) + ROW / 2.0
     }
 
     fn x(&self, lane: usize) -> f32 {
@@ -963,17 +1404,20 @@ impl Geometry {
         )
     }
 
-    /// The rows in view for a body this tall.
+    /// The positions in view for a body this tall, as rows: a row of
+    /// slack below for the shift a dirty tree makes.
     fn rows_in(&self, height: Pixels) -> std::ops::Range<usize> {
         let first = self.top.floor().max(0.0) as usize;
-        let n = (f32::from(height) / ROW).ceil() as usize + 1;
-        first..first + n
+        let last = self
+            .pos_at(self.start(self.top) + f32::from(height))
+            .floor() as usize;
+        first..last + 2
     }
 }
 
 /// Where a column body at its newest commits puts its tree, for the flip
 /// to turn the tree to.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) struct ColumnGeo {
     geo: Geometry,
     s: f32,
@@ -1041,17 +1485,13 @@ pub(super) fn paint_column_tree(
 }
 
 /// Where the rows' thin lines cross a column's body `height` logical px
-/// tall whose top row is `top`, one between each two rows: device px down
-/// from the body's top, each a crisp px there.
-pub fn row_lines(top: f32, height: f32, s: f32) -> Vec<i32> {
-    let mut out = Vec::new();
-    // The line under row k sits where row k + 1 starts.
-    let mut y = (1.0 - top.fract()) * ROW;
-    while y < height {
-        out.push((y * s).floor() as i32);
-        y += ROW;
-    }
-    out
+/// tall, given each row's bottom down from the body's top (`ys`, logical
+/// px): device px down from the body's top, each a crisp px there.
+pub fn row_lines(ys: &[f32], height: f32, s: f32) -> Vec<i32> {
+    ys.iter()
+        .filter(|&&y| y > 0.0 && y < height)
+        .map(|&y| (y * s).floor() as i32)
+        .collect()
 }
 
 /// A column's highest top: its last row.
@@ -1075,7 +1515,11 @@ pub(super) fn carry_top(g: &RepoGraph, old: &RepoGraph, top: f32) -> f32 {
     at.clamp(0.0, last_top(g))
 }
 
-/// Paints the visible part of a column; returns each painted dot's centre.
+/// A painted dot: its centre, and the top and bottom of its row, window px.
+type RowHit = (Point<Pixels>, Dot, f32, f32);
+
+/// Paints the visible part of a column; returns each painted dot's centre
+/// and its row's span.
 fn paint_column(
     bounds: Bounds<Pixels>,
     g: &RepoGraph,
@@ -1084,7 +1528,7 @@ fn paint_column(
     copied: Option<usize>,
     colors: &Colors,
     window: &mut Window,
-) -> Vec<(Point<Pixels>, Dot)> {
+) -> Vec<RowHit> {
     let rows = g.layout.nodes.len();
     let s = window.scale_factor();
     let (ox, oy) = (f32::from(bounds.left()), f32::from(bounds.top()));
@@ -1143,6 +1587,17 @@ fn paint_column(
                 (f32::from(pb.x), f32::from(pb.y)),
             );
             if curve {
+                // Across an open row, the bend keeps a plain row's height
+                // and comes last, next to the lower dot it leads into; a
+                // straight run on the upper lane leads to it.
+                let bend = (ROW * s).round() / s;
+                let pa = if pb.1 - pa.1 > bend + 0.5 {
+                    let turn = (pa.0, pb.1 - bend);
+                    ink::line(window, pa, turn, STROKE, color, None);
+                    turn
+                } else {
+                    pa
+                };
                 let c = graph::noodle(pa, pb, (0.0, 1.0));
                 ink::cubic(window, c, STROKE, color, None);
             } else {
@@ -1156,7 +1611,13 @@ fn paint_column(
             px(ink::pos(s, ox + geo.x(geo.wip_lane), STROKE)),
             px(ink::pos(s, oy + geo.y(geo.wip_pos), STROKE)),
         );
-        dots.push((center, Dot::Wip));
+        let top = oy + geo.row_top(geo.wip_pos);
+        dots.push((
+            center,
+            Dot::Wip,
+            top,
+            top + geo.height(geo.wip_pos as usize),
+        ));
         let r = grow.radius(Dot::Wip, DOT, DOT_HOVER);
         if let Some(h) = geo.head {
             let to = at(h as f32, g.layout.nodes[h].lane as f32);
@@ -1183,7 +1644,14 @@ fn paint_column(
     for row in lo..hi {
         let node = &g.layout.nodes[row];
         let center = at(row as f32, node.lane as f32);
-        dots.push((center, Dot::Commit(row)));
+        let pos = geo.pos(row);
+        let top = oy + geo.row_top(pos);
+        dots.push((
+            center,
+            Dot::Commit(row),
+            top,
+            top + geo.height(pos as usize),
+        ));
         let color = colors.node(g, row);
         let color = if node.lane >= LANES {
             color.opacity(0.5)
@@ -1208,4 +1676,51 @@ fn paint_column(
         }
     }
     dots
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn geo(top: f32, tall: Vec<(usize, f32)>) -> Geometry {
+        Geometry {
+            top,
+            ..Geometry::default()
+        }
+        .with_tall(tall)
+    }
+
+    #[test]
+    fn open_rows_push_the_rows_under_them_down() {
+        let g = geo(0.0, vec![(2, 100.0), (5, 50.0)]);
+        assert_eq!(g.start(2.0), 2.0 * ROW);
+        assert_eq!(g.start(3.0), 2.0 * ROW + 100.0);
+        assert_eq!(g.start(2.5), 2.0 * ROW + 50.0);
+        assert_eq!(g.start(6.0), 4.0 * ROW + 150.0);
+        assert_eq!(g.y(3.0), 2.0 * ROW + 100.0 + ROW / 2.0);
+    }
+
+    #[test]
+    fn pos_at_undoes_start() {
+        let g = geo(0.0, vec![(2, 100.0), (5, 50.0)]);
+        for pos in [0.0, 1.5, 2.0, 2.25, 3.0, 4.9, 5.0, 5.5, 6.0, 9.75] {
+            assert!((g.pos_at(g.start(pos)) - pos).abs() < 1e-4, "{pos}");
+        }
+    }
+
+    #[test]
+    fn rows_scrolled_past_an_open_row_stay_put() {
+        let g = geo(4.0, vec![(2, 100.0)]);
+        assert_eq!(g.row_top(4.0), 0.0);
+        assert_eq!(g.row_top(5.0), ROW);
+        assert_eq!(g.row_top(2.0), -(ROW + 100.0));
+    }
+
+    #[test]
+    fn row_lines_skip_the_edges() {
+        assert_eq!(
+            row_lines(&[0.0, 24.0, 124.0, 500.0], 300.0, 1.25),
+            vec![30, 155]
+        );
+    }
 }

@@ -161,6 +161,11 @@ pub struct FloatConfig {
     pub prs: bool,
     /// A commit's card when the mouse rests on its dot.
     pub cards: bool,
+    /// Its own order for its rows, before any put in by hand; `None`
+    /// keeps the order they come in (pinned, categories, latest).
+    pub sort: Option<RepoSort>,
+    /// That order turned round: the latest at the bottom.
+    pub reverse: bool,
 }
 
 /// When something new last happened in a repo, of the kinds git keeps no
@@ -241,6 +246,8 @@ impl Default for FloatConfig {
             health: true,
             prs: true,
             cards: true,
+            sort: None,
+            reverse: false,
         }
     }
 }
@@ -496,6 +503,10 @@ pub struct Category {
     pub window: bool,
     /// Its repos are in the floating view, after the pinned ones.
     pub float: bool,
+    /// Its own order for its repos; `None` keeps the panel's.
+    pub sort: Option<RepoSort>,
+    /// That order turned round: the latest at the bottom.
+    pub reverse: bool,
 }
 
 impl Default for Category {
@@ -510,6 +521,8 @@ impl Default for Category {
             panel: true,
             window: true,
             float: false,
+            sort: None,
+            reverse: false,
         }
     }
 }
@@ -572,10 +585,7 @@ impl Config {
     #[cfg_attr(not(windows), allow(dead_code))]
     pub fn folded(&self, section: Section) -> bool {
         match section {
-            Section::Category(i) => self
-                .categories()
-                .get(i as usize)
-                .is_some_and(|c| c.folded),
+            Section::Category(i) => self.categories().get(i as usize).is_some_and(|c| c.folded),
             Section::PullRequests => self.folds.pull_requests,
             Section::GithubOnly => self.folds.github_only,
         }
@@ -1288,7 +1298,6 @@ mod tests {
         assert!(cat.all && cat.float && cat.panel && cat.window);
         assert_eq!(c.badge_number, BadgeNumber::Category(0));
     }
-
 
     #[test]
     fn github_repos_default_on() {

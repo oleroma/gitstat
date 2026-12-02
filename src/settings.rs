@@ -13,9 +13,9 @@ use crate::view::{self, Palette, Ui};
 use crate::win;
 use gpui::{
     AnyElement, App, AppContext, Bounds, Context, Div, Entity, FocusHandle, FontWeight, Global,
-    IntoElement,
-    ParentElement, PathPromptOptions, Render, SharedString, Styled, Subscription, Window,
-    WindowBounds, WindowHandle, WindowKind, WindowOptions, div, point, prelude::*, px, size,
+    IntoElement, ParentElement, PathPromptOptions, Render, SharedString, Styled, Subscription,
+    Window, WindowBounds, WindowHandle, WindowKind, WindowOptions, div, point, prelude::*, px,
+    size,
 };
 
 /// The window's opening size in logical px.
@@ -898,6 +898,41 @@ fn badges(cfg: &Config, p: &Palette) -> Vec<AnyElement> {
                     segmented("float-recent", recent, on, p),
                     p,
                 ),
+                setting_row(
+                    "Order",
+                    "Its rows' order. Rows dragged to a place stay there; shake the view hard \
+                     while dragging it and they go back to this order.",
+                    sort_stepper(
+                        "float-sort",
+                        cfg.float.sort,
+                        |to| TrayAction::SetFloatSort(to, cfg.float.reverse),
+                        p,
+                    ),
+                    p,
+                ),
+                setting_row(
+                    "Turned round",
+                    "What sorts first comes last: with \"Last worked on\", the latest at the \
+                     bottom.",
+                    segmented(
+                        "float-reverse",
+                        vec![
+                            (
+                                "Off",
+                                !cfg.float.reverse,
+                                TrayAction::SetFloatSort(cfg.float.sort, false),
+                            ),
+                            (
+                                "On",
+                                cfg.float.reverse,
+                                TrayAction::SetFloatSort(cfg.float.sort, true),
+                            ),
+                        ],
+                        on,
+                        p,
+                    ),
+                    p,
+                ),
                 flag(
                     "float-on-commit",
                     "New commits",
@@ -1592,6 +1627,35 @@ fn folder_row(
 }
 
 /// The categories with `change` made to them, to send as one action.
+/// Steps through the orders a category or the floating view can have:
+/// the panel's (`None`), then each of `SORTS`. `set` makes the action
+/// that picks one.
+fn sort_stepper(
+    id: &'static str,
+    now: Option<RepoSort>,
+    set: impl Fn(Option<RepoSort>) -> TrayAction,
+    p: &Palette,
+) -> AnyElement {
+    let choices: Vec<Option<RepoSort>> = std::iter::once(None)
+        .chain(SORTS.iter().map(|&(s, _, _)| Some(s)))
+        .collect();
+    let at = choices.iter().position(|c| *c == now).unwrap_or(0);
+    let label = match now {
+        None => "As the panel".to_string(),
+        Some(s) => SORTS
+            .iter()
+            .find(|(x, _, _)| *x == s)
+            .map_or_else(String::new, |(_, l, _)| (*l).to_string()),
+    };
+    stepper(
+        id,
+        label,
+        (at > 0).then(|| set(choices[at - 1])),
+        (at + 1 < choices.len()).then(|| set(choices[at + 1])),
+        p,
+    )
+}
+
 fn edited(cfg: &Config, change: impl FnOnce(&mut Vec<Category>)) -> TrayAction {
     let mut categories = cfg.categories();
     change(&mut categories);
@@ -1626,12 +1690,10 @@ fn categories_page(
         div()
             .flex()
             .gap_2()
-            .child(
-                text_button("category-add", "Add category", p).on_click({
-                    let action = edited(cfg, |v| v.push(Category::default()));
-                    move |_, _, cx| send(action.clone(), cx)
-                }),
-            )
+            .child(text_button("category-add", "Add category", p).on_click({
+                let action = edited(cfg, |v| v.push(Category::default()));
+                move |_, _, cx| send(action.clone(), cx)
+            }))
             .child(
                 text_button("category-reset", "Back to the defaults", p).on_click({
                     let action = TrayAction::SetCategories(Category::defaults(&cfg.folds));
@@ -1695,26 +1757,31 @@ fn category_card(
             })
             .into_any_element(),
     };
-    let tones = div().flex().flex_none().gap_1().children(
-        crate::config::TONES
-            .iter()
-            .enumerate()
-            .map(|(j, &(tone, _))| {
-                let on = tone == c.tone;
-                div()
-                    .id(("category-tone", i * 16 + j))
-                    .size(px(16.))
-                    .rounded_full()
-                    .bg(crate::view::tone_color(tone, p))
-                    .border_2()
-                    .border_color(if on { p.text } else { p.surface })
-                    .when(!on, |d| {
-                        let action = edited(cfg, |v| v[i].tone = tone);
-                        d.cursor_pointer()
-                            .on_click(move |_, _, cx| send(action.clone(), cx))
-                    })
-            }),
-    );
+    let tones =
+        div()
+            .flex()
+            .flex_none()
+            .gap_1()
+            .children(
+                crate::config::TONES
+                    .iter()
+                    .enumerate()
+                    .map(|(j, &(tone, _))| {
+                        let on = tone == c.tone;
+                        div()
+                            .id(("category-tone", i * 16 + j))
+                            .size(px(16.))
+                            .rounded_full()
+                            .bg(crate::view::tone_color(tone, p))
+                            .border_2()
+                            .border_color(if on { p.text } else { p.surface })
+                            .when(!on, |d| {
+                                let action = edited(cfg, |v| v[i].tone = tone);
+                                d.cursor_pointer()
+                                    .on_click(move |_, _, cx| send(action.clone(), cx))
+                            })
+                    }),
+            );
     let place = div()
         .flex()
         .flex_none()
@@ -1752,42 +1819,47 @@ fn category_card(
         .child(place);
 
     // Its filters, any or all of them.
-    let chips = div().flex().flex_wrap().gap_2().children(
-        crate::config::FILTERS
-            .iter()
-            .enumerate()
-            .map(|(j, &(filter, words))| {
-                let on = c.filters.contains(&filter);
-                let action = edited(cfg, |v| {
-                    let f = &mut v[i].filters;
-                    if let Some(at) = f.iter().position(|x| *x == filter) {
-                        f.remove(at);
-                    } else {
-                        f.push(filter);
-                    }
-                });
-                div()
-                    .id(("category-filter", i * 32 + j))
-                    .px_3()
-                    .py_1()
-                    .rounded_full()
-                    .border_1()
-                    .text_xs()
-                    .cursor_pointer()
-                    .when(on, |d| {
-                        d.bg(p.button)
-                            .border_color(p.button)
-                            .text_color(p.button_text)
-                    })
-                    .when(!on, |d| {
-                        d.border_color(p.border)
-                            .text_color(p.muted)
-                            .hover(|s| s.bg(hover))
-                    })
-                    .child(words)
-                    .on_click(move |_, _, cx| send(action.clone(), cx))
-            }),
-    );
+    let chips =
+        div()
+            .flex()
+            .flex_wrap()
+            .gap_2()
+            .children(
+                crate::config::FILTERS
+                    .iter()
+                    .enumerate()
+                    .map(|(j, &(filter, words))| {
+                        let on = c.filters.contains(&filter);
+                        let action = edited(cfg, |v| {
+                            let f = &mut v[i].filters;
+                            if let Some(at) = f.iter().position(|x| *x == filter) {
+                                f.remove(at);
+                            } else {
+                                f.push(filter);
+                            }
+                        });
+                        div()
+                            .id(("category-filter", i * 32 + j))
+                            .px_3()
+                            .py_1()
+                            .rounded_full()
+                            .border_1()
+                            .text_xs()
+                            .cursor_pointer()
+                            .when(on, |d| {
+                                d.bg(p.button)
+                                    .border_color(p.button)
+                                    .text_color(p.button_text)
+                            })
+                            .when(!on, |d| {
+                                d.border_color(p.border)
+                                    .text_color(p.muted)
+                                    .hover(|s| s.bg(hover))
+                            })
+                            .child(words)
+                            .on_click(move |_, _, cx| send(action.clone(), cx))
+                    }),
+            );
     let filters = div()
         .flex()
         .flex_col()
@@ -1812,11 +1884,7 @@ fn category_card(
                 .child(segmented(
                     "category-match",
                     vec![
-                        (
-                            "Any of these",
-                            !c.all,
-                            edited(cfg, |v| v[i].all = false),
-                        ),
+                        ("Any of these", !c.all, edited(cfg, |v| v[i].all = false)),
                         ("All of these", c.all, edited(cfg, |v| v[i].all = true)),
                     ],
                     c.filters.len() > 1,
@@ -1848,7 +1916,37 @@ fn category_card(
             p,
         ));
     }
-    let shows = |id: usize, title: &'static str, desc: &'static str, on: bool, set: fn(&mut Category, bool)| {
+    // Its own order, or the panel's; and whether it is turned round.
+    rows.push(setting_row(
+        "Order",
+        "Its repos' order, or the panel's.",
+        sort_stepper(
+            "category-sort",
+            c.sort,
+            |to| edited(cfg, |v| v[i].sort = to),
+            p,
+        ),
+        p,
+    ));
+    rows.push(setting_row(
+        "Turned round",
+        "What sorts first comes last: with \"Last worked on\", the latest at the bottom.",
+        segmented(
+            "category-reverse",
+            vec![
+                ("Off", !c.reverse, edited(cfg, |v| v[i].reverse = false)),
+                ("On", c.reverse, edited(cfg, |v| v[i].reverse = true)),
+            ],
+            true,
+            p,
+        ),
+        p,
+    ));
+    let shows = |id: usize,
+                 title: &'static str,
+                 desc: &'static str,
+                 on: bool,
+                 set: fn(&mut Category, bool)| {
         let action = edited(cfg, |v| set(&mut v[i], !on));
         let hover = p.hover.opacity(0.5);
         row_base()
@@ -1861,7 +1959,9 @@ fn category_card(
             .into_any_element()
     };
     rows.push(shows(0, "In the panel", "", c.panel, |c, on| c.panel = on));
-    rows.push(shows(1, "In the big window", "", c.window, |c, on| c.window = on));
+    rows.push(shows(1, "In the big window", "", c.window, |c, on| {
+        c.window = on
+    }));
     rows.push(shows(
         2,
         "Pinned to the floating view",
@@ -1891,7 +1991,12 @@ fn category_card(
 /// Typing into a category's label: letters add to it, Backspace takes one
 /// off, Enter keeps it, Esc leaves it as it was. True when the key was the
 /// label's.
-fn label_key(view: &mut SettingsView, event: &gpui::KeyDownEvent, cfg: &Config, cx: &mut App) -> bool {
+fn label_key(
+    view: &mut SettingsView,
+    event: &gpui::KeyDownEvent,
+    cfg: &Config,
+    cx: &mut App,
+) -> bool {
     let Some((i, text)) = view.editing.as_mut() else {
         return false;
     };
@@ -1909,11 +2014,14 @@ fn label_key(view: &mut SettingsView, event: &gpui::KeyDownEvent, cfg: &Config, 
             let (i, label) = (*i, text.trim().to_string());
             view.editing = None;
             if !label.is_empty() {
-                send(edited(cfg, |v| {
-                    if let Some(c) = v.get_mut(i) {
-                        c.label = label;
-                    }
-                }), cx);
+                send(
+                    edited(cfg, |v| {
+                        if let Some(c) = v.get_mut(i) {
+                            c.label = label;
+                        }
+                    }),
+                    cx,
+                );
             }
         }
         _ => match k.key_char.as_deref() {

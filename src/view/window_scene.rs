@@ -15,7 +15,8 @@
 use super::panel_scene::{centred, count_words, hit, measure, put, width};
 use super::{
     Cell, Mode, Palette, StatusView, cell_of, filter_key, prs_block, refresh, repo_row, rim,
-    rim_width, section_color, section_text, section_tint, spine, status_color, table_cells, title_bar, titles, tone_counts,
+    rim_width, section_color, section_text, section_tint, spine, status_color, table_cells,
+    title_bar, titles, tone_counts,
 };
 use crate::config::Section;
 use crate::git::RepoStatus;
@@ -32,9 +33,9 @@ use crate::timeline::Timelines;
 use gpui::{
     AnyElement, App, Bounds, ContentMask, Context, DispatchPhase, Element, ElementId,
     GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId, IntoElement, LayoutId,
-    MouseExitEvent, MouseMoveEvent, ParentElement, Pixels, ScrollHandle, ScrollWheelEvent,
-    SharedString, Style, Styled, Window, WindowAppearance, WindowControlArea, div, point,
-    prelude::*, px, relative,
+    MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, ParentElement,
+    Pixels, ScrollHandle, ScrollWheelEvent, SharedString, Style, Styled, Window, WindowAppearance,
+    WindowControlArea, div, point, prelude::*, px, relative,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -88,7 +89,7 @@ struct ColumnPart {
     checkout: SharedString,
     status: SharedString,
     /// Where its rows' lines go, when it draws them.
-    lines: Option<f32>,
+    lines: Option<Vec<f32>>,
     title: Option<AnyElement>,
     glance: Option<AnyElement>,
     body: Option<AnyElement>,
@@ -386,9 +387,9 @@ impl WindowScene {
                 }
                 (CellPart::Column(Some(part)), Some(c)) => {
                     let path = &part.repo.path;
-                    if let Some(top) = part.lines {
+                    if let Some(ys) = &part.lines {
                         let tall = c.body.height() as f32 / s;
-                        for y in crate::timeline::row_lines(top, tall, s) {
+                        for y in crate::timeline::row_lines(ys, tall, s) {
                             let r = Rect::new(
                                 c.body.left,
                                 c.body.top + y,
@@ -749,6 +750,61 @@ impl Element for WindowScene {
                 cx.stop_propagation();
             }
         });
+        // A press on a column that moves drags the table: sideways here,
+        // the columns up and down in the timelines. Let go unmoved, it was
+        // a click on the row.
+        if let Some(t) = cx
+            .try_global::<crate::view::Ui>()
+            .map(|ui| ui.timelines.clone())
+        {
+            let (scroll, max) = (self.scroll.clone(), px(l.max_scroll as f32 / s));
+            let moved = t.clone();
+            window.on_mouse_event(move |e: &MouseMoveEvent, phase, window, cx| {
+                if phase != DispatchPhase::Bubble {
+                    return;
+                }
+                if e.pressed_button != Some(MouseButton::Left) {
+                    // The button went up off the window.
+                    moved.update(cx, |t, _| t.forget_press());
+                    return;
+                }
+                let Some(dx) = moved.update(cx, |t, cx| t.drag(e.position, cx)) else {
+                    return;
+                };
+                let was = scroll.offset();
+                let x = (was.x + px(dx)).clamp(-max, px(0.0));
+                if x != was.x {
+                    scroll.set_offset(point(x, px(0.0)));
+                    window.refresh();
+                }
+            });
+            window.on_mouse_event(move |e: &MouseUpEvent, phase, _, cx| {
+                if phase == DispatchPhase::Bubble && e.button == MouseButton::Left {
+                    t.update(cx, |t, cx| t.release(cx));
+                }
+            });
+        }
+        // A double click on the health bar takes every column back to its
+        // newest commits.
+        if let Some(bar) = laid.layout.header.bar.map(|r| paint::bounds(r, laid.at, s)) {
+            let whole = hits.whole.clone();
+            window.on_mouse_event(move |e: &MouseDownEvent, phase, window, cx| {
+                if phase != DispatchPhase::Bubble
+                    || e.button != MouseButton::Left
+                    || e.click_count != 2
+                    || !bar.contains(&e.position)
+                    || !whole.is_hovered(window)
+                {
+                    return;
+                }
+                if let Some(t) = cx
+                    .try_global::<crate::view::Ui>()
+                    .map(|ui| ui.timelines.clone())
+                {
+                    t.update(cx, |t, cx| t.columns_home(cx));
+                }
+            });
+        }
         Self::paint_slots(slots, window, cx);
         picture.paint_over(window, cx);
         crate::flip::painted();
@@ -908,8 +964,8 @@ impl StatusView {
                     // A flip builds them all: the repos out of sight turn
                     // and travel to their own places with the rest, and
                     // the table cuts them off there.
-                    let seen = staged.is_some()
-                        || (edges[i + 1] > scroll && edges[i] < scroll + view);
+                    let seen =
+                        staged.is_some() || (edges[i + 1] > scroll && edges[i] < scroll + view);
                     cells.push(match *cell {
                         Cell::Spine(section, n, chips) => {
                             let color = section_color(section, &categories, &p);

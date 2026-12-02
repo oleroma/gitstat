@@ -191,12 +191,22 @@ impl AppState {
 
     /// `repos` sorted into the categories, in their order: each in the
     /// first that picks it; one no category picks is in none.
-    pub fn categorized<'a>(&self, repos: Vec<&'a RepoStatus>, now: i64) -> Vec<Vec<&'a RepoStatus>> {
+    pub fn categorized<'a>(
+        &self,
+        repos: Vec<&'a RepoStatus>,
+        now: i64,
+    ) -> Vec<Vec<&'a RepoStatus>> {
         let categories = self.config.categories();
         let mut out = vec![Vec::new(); categories.len()];
         for s in repos {
             if let Some(i) = categories.iter().position(|c| self.picks(c, s, now)) {
                 out[i].push(s);
+            }
+        }
+        // A category with an order of its own.
+        for (c, list) in categories.iter().zip(&mut out) {
+            if c.sort.is_some() || c.reverse {
+                self.sort_by(list, c.sort.unwrap_or(self.config.sort), c.reverse);
             }
         }
         out
@@ -522,6 +532,16 @@ impl AppState {
             recent.sort_by_cached_key(|&(s, t)| (std::cmp::Reverse(t), s.name.to_lowercase()));
             listed.extend(recent.into_iter().map(|(s, _)| s));
         }
+        // Its own order, when it has one; then the rows put in an order
+        // by hand first, in that order.
+        let float = &self.config.float;
+        if float.sort.is_some() || float.reverse {
+            self.sort_by(
+                &mut listed,
+                float.sort.unwrap_or(self.config.sort),
+                float.reverse,
+            );
+        }
         // Stable: the ones not put in an order keep theirs, after the rest.
         listed.sort_by_cached_key(|s| {
             let name = Self::listed_name(s);
@@ -552,12 +572,18 @@ impl AppState {
 
     /// `list` in the configured order, by name among equals.
     pub fn sorted<'a>(&self, list: &'a [RepoStatus]) -> Vec<&'a RepoStatus> {
+        let mut sorted: Vec<&RepoStatus> = list.iter().filter(|s| self.matches(s)).collect();
+        self.sort_by(&mut sorted, self.config.sort, false);
+        sorted
+    }
+
+    /// Puts `list` in `sort`'s order, by name among equals; `reverse`,
+    /// turned round, so what sorts first comes last.
+    pub fn sort_by(&self, list: &mut [&RepoStatus], sort: crate::config::RepoSort, reverse: bool) {
         use crate::config::RepoSort;
         use std::cmp::Reverse;
-        let mut sorted: Vec<&RepoStatus> = list.iter().filter(|s| self.matches(s)).collect();
-        let sort = self.config.sort;
         // Larger is earlier, then the name.
-        sorted.sort_by_cached_key(|s| {
+        list.sort_by_cached_key(|s| {
             let score: (i64, i64) = match sort {
                 RepoSort::Name => (0, 0),
                 RepoSort::Status => (-i64::from(severity(s)), 0),
@@ -569,7 +595,9 @@ impl AppState {
             };
             (Reverse(score), s.name.to_lowercase())
         });
-        sorted
+        if reverse {
+            list.reverse();
+        }
     }
 
     /// Whether `s` passes the typed filter: its name or branch holds it,
