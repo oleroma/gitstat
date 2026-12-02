@@ -330,6 +330,11 @@ pub struct Timelines {
     ruler_lit: Option<PathBuf>,
     /// Rows the flip closed, to open again with the panel.
     chrono_parked: Vec<PathBuf>,
+    /// Which commit each stack's card shows, by its newest commit's id;
+    /// the card expanded over its row; Ctrl+wheel short of a flip.
+    chrono_pick: HashMap<String, usize>,
+    chrono_big: Option<chrono::Big>,
+    chrono_flip: f32,
 }
 
 /// A repo's strip in the panel ([`Timelines::strip`]).
@@ -403,6 +408,9 @@ impl Timelines {
             chrono_cards: HashMap::new(),
             ruler_lit: None,
             chrono_parked: Vec::new(),
+            chrono_pick: HashMap::new(),
+            chrono_big: None,
+            chrono_flip: 0.0,
         }
     }
 
@@ -1108,17 +1116,32 @@ impl Timelines {
                     .enumerate()
                     .map(|(row, c)| (row, scale.x(width, c.time as f64)))
                     .collect();
-                chrono::groups(&dots, width)
+                let mut groups = chrono::groups(&dots, width);
+                for gr in &mut groups {
+                    gr.shown = t.picked(g, gr);
+                }
+                groups
             }
             _ => Vec::new(),
         });
+        // An expanded card grows its row, up to as tall as the screen
+        // lets the panel be.
+        let extra = match &graph {
+            Some(g) if open_t > 0.0 => {
+                let scale = crate::view::sane_scale(crate::win::primary_monitor().scale);
+                let room = crate::panel::room(cx).map_or(900.0, |(_, h)| h as f32 / scale);
+                t.big_extra(g, &path, &groups, (room - 220.0).max(chrono::CARD_H))
+            }
+            _ => 0.0,
+        };
+        let below = below + extra;
         let cards = match &graph {
             Some(g) if open_t > 0.0 => t.chrono_cards(
                 this,
                 g,
                 &path,
                 &groups,
-                (ruler + STRIP_BAND + chrono::STEM, width, open_t),
+                (ruler + STRIP_BAND + chrono::STEM, width, open_t, extra),
                 g.info.web.as_deref(),
                 &Colors::new(dark, p),
                 p,
@@ -1127,9 +1150,26 @@ impl Timelines {
         };
         let wanted: Vec<usize> = groups
             .iter()
-            .filter_map(|g| g.rows.first().copied())
+            .filter_map(|g| g.rows.get(g.shown).copied())
             .collect();
         let painted_groups = groups.clone();
+        // With one card expanded, the others' stems fade with them.
+        let stem_fades: Vec<f32> = match &graph {
+            Some(g) => {
+                let others = 1.0 - t.row_big(&path, now);
+                groups
+                    .iter()
+                    .map(|gr| {
+                        let lead = gr.rows.first().and_then(|&r| g.commits.get(r));
+                        match lead {
+                            Some(c) if t.big_shown(&path, &c.id, now).0 > 0.0 => 1.0,
+                            _ => others,
+                        }
+                    })
+                    .collect()
+            }
+            None => Vec::new(),
+        };
         let is_open = !float && t.chrono_open(&path);
         // The mouse is on its ruler, which the wheel zooms.
         let lit = is_open && t.ruler_lit.as_deref() == Some(path.as_path());
@@ -1218,7 +1258,17 @@ impl Timelines {
                 if let Some((_, t)) = time {
                     let top = f32::from(band.bottom()) + chrono::STEM;
                     window.with_content_mask(Some(ContentMask { bounds }), |window| {
-                        chrono_stems(bounds, top, &painted_groups, &dots, t, &g, &colors, window);
+                        chrono_stems(
+                            bounds,
+                            top,
+                            &painted_groups,
+                            &stem_fades,
+                            &dots,
+                            t,
+                            &g,
+                            &colors,
+                            window,
+                        );
                     });
                 }
                 if !tree {
@@ -1343,9 +1393,12 @@ impl Timelines {
                     }
                     if is_open {
                         // A drag pans the ruler; let go where it went down,
-                        // it is a click.
+                        // it is a click. An expanded card shuts first.
                         let x = f32::from(e.position.x) - left;
-                        e2.update(cx, |t, _| t.chrono_press(&path2, x));
+                        e2.update(cx, |t, cx| {
+                            t.shut_big(&path2, cx);
+                            t.chrono_press(&path2, x);
+                        });
                         return;
                     }
                     let Some((Dot::Commit(row), _)) = nearest(&dots2, e.position) else {
@@ -2337,6 +2390,7 @@ fn chrono_stems(
     bounds: Bounds<Pixels>,
     top: f32,
     groups: &[chrono::Group],
+    fades: &[f32],
     dots: &[(Point<Pixels>, Dot)],
     t: f32,
     g: &RepoGraph,
@@ -2345,14 +2399,18 @@ fn chrono_stems(
 ) {
     let left = f32::from(bounds.left());
     let s = window.scale_factor();
-    for gr in groups {
+    for (gr, &fade) in groups.iter().zip(fades) {
+        let t = t * fade;
+        if t <= 0.0 {
+            continue;
+        }
         let to = (ink::pos(s, left + gr.attach, 1.0), top);
         for &row in gr.rows.iter().take(chrono::STEMS) {
             let Some(&(at, _)) = dots.iter().find(|(_, d)| *d == Dot::Commit(row)) else {
                 continue;
             };
             let from = (f32::from(at.x), f32::from(at.y) + DOT + 1.0);
-            let lead = row == gr.rows[0];
+            let lead = Some(&row) == gr.rows.get(gr.shown);
             let alpha = if lead { 0.55 } else { 0.25 } * t;
             let color = ink::over(colors.node(g, row).opacity(alpha), colors.bg);
             let c = graph::noodle(from, to, (0.0, 1.0));
