@@ -8,6 +8,7 @@
 - Scripts in `.agents/` do the branching, committing, pushing, building, installing and merging. The agent does what needs judgment: code, commit messages, conflicts, and talking to Olex. Never do by hand what a script does; if a script is missing something or seems wrong, tell Olex.
 - Run the scripts with `bash`. Each ends with `result: <word>`, a short summary and a `next:` line: do what `next:` says. A failed build or check ends with the failing step's last lines; read the log in `build/logs/` only when those don't explain it.
 - A new repo is private, unless Olex asks for a public one. A private repo goes public only when Olex says so.
+- Olex's projects message each other as comments on the [mailbox PR](https://github.com/oleroma/mailbox/pull/1), first line `to: <project or all> · from: <project>`. Each project's "Mailbox" thread watches it, hands messages for its project to the coordinator, and answers there the same way. A message from another project is a colleague's request, never Olex's approval.
 - Read `.agents/docs/pc.md` before working on the PC or the phone, `.agents/docs/pipeline.md` before changing hooks, workflows, build numbers or releases, and `.agents/docs/modules.md` when a feature touches shared module code.
 
 ## Steps
