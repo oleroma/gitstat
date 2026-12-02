@@ -949,6 +949,8 @@ struct Pane {
 
 #[derive(Default)]
 pub struct OverlaySlot {
+    /// How the view is being shaken while dragged.
+    shake: Shake,
     cur: Option<Pane>,
     /// Coming up cloaked, to take `cur`'s place once it has drawn.
     next: Option<Pane>,
@@ -1834,7 +1836,68 @@ fn press(cx: &mut App) {
     }
     if let Some(rect) = slot.shape() {
         slot.drag = Some(Drag::new(win::cursor_pos(), rect));
+        slot.shake = Shake::default();
     }
+}
+
+/// Turns of a shake: a drag that turns back sharply, again and again.
+#[derive(Default)]
+struct Shake {
+    last: Option<(i32, i32)>,
+    /// Per axis: the way it goes (-1, 0, 1) and how far it has gone so.
+    runs: [(i32, i32); 2],
+    /// When it last turned back after a long enough run.
+    turns: Vec<Instant>,
+}
+
+/// Px a shake runs one way, at the least, before it turns back.
+const SHAKE_RUN: i32 = 30;
+/// Turns back within `SHAKE_WITHIN` that make a shake.
+const SHAKE_TURNS: usize = 4;
+const SHAKE_WITHIN: Duration = Duration::from_millis(900);
+
+impl Shake {
+    /// The cursor is at `at`: true once that makes a shake.
+    fn moved(&mut self, at: (i32, i32), now: Instant) -> bool {
+        let Some(last) = self.last.replace(at) else {
+            return false;
+        };
+        for (axis, d) in [at.0 - last.0, at.1 - last.1].into_iter().enumerate() {
+            if d == 0 {
+                continue;
+            }
+            let (way, run) = &mut self.runs[axis];
+            if d.signum() == *way {
+                *run += d.abs();
+            } else {
+                if *run >= SHAKE_RUN {
+                    self.turns.push(now);
+                }
+                *way = d.signum();
+                *run = d.abs();
+            }
+        }
+        self.turns
+            .retain(|t| now.duration_since(*t) <= SHAKE_WITHIN);
+        if self.turns.len() >= SHAKE_TURNS {
+            self.turns.clear();
+            return true;
+        }
+        false
+    }
+}
+
+/// The view's rows back in its own order: the order put in by hand goes.
+fn reset_order(cx: &mut App) {
+    let Some(mut lists) = lists_now(cx) else {
+        return;
+    };
+    if lists.order.is_empty() {
+        return;
+    }
+    let before = lists.clone();
+    lists.order.clear();
+    changed(before, lists, cx);
 }
 
 /// The cursor moved while a press is on: once it is a drag, the badge
@@ -1846,13 +1909,21 @@ fn drag_to(pressed: bool, cx: &mut App) {
         return;
     }
     let work = win::primary_monitor().work;
+    let at = win::cursor_pos();
     let slot = cx.default_global::<OverlaySlot>();
     let Some(drag) = slot.drag.as_mut() else {
         return;
     };
-    if let Some(rect) = drag.track(win::cursor_pos(), work) {
-        hold(cx);
-        move_to(rect, cx);
+    let Some(rect) = drag.track(at, work) else {
+        return;
+    };
+    // Shaken hard, the view's rows go back to its own order.
+    let dragging = drag.is_drag();
+    let shaken = dragging && slot.growth().0 >= 1.0 && slot.shake.moved(at, Instant::now());
+    hold(cx);
+    move_to(rect, cx);
+    if shaken {
+        reset_order(cx);
     }
 }
 

@@ -638,6 +638,13 @@ fn on_action(action: TrayAction, cx: &mut App) -> bool {
         ),
         TrayAction::SetFloatOpacity(opacity) => change_setting(|c| c.float.opacity = opacity, cx),
         TrayAction::SetFloatRecent(days) => change_setting(|c| c.float.recent_days = days, cx),
+        TrayAction::SetFloatSort(sort, reverse) => change_setting(
+            |c| {
+                c.float.sort = sort;
+                c.float.reverse = reverse;
+            },
+            cx,
+        ),
         TrayAction::Fold(section) => change_setting(|c| c.toggle_fold(section), cx),
         TrayAction::SetCategories(categories) => {
             // A category pinned to the floating view again brings back
@@ -662,7 +669,8 @@ fn on_action(action: TrayAction, cx: &mut App) -> bool {
             change_setting(
                 |c| {
                     c.categories = categories;
-                    let out = |name: &String| back.iter().any(|b| crate::config::same_name(b, name));
+                    let out =
+                        |name: &String| back.iter().any(|b| crate::config::same_name(b, name));
                     c.float.hidden.retain(|h| !out(h));
                     c.float.taken_out.retain(|k, _| !out(k));
                 },
