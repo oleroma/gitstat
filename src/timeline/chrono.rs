@@ -295,6 +295,9 @@ impl Scale {
         match slots {
             None => (end - (self.anchor - time) / self.spp as f64) as f32,
             Some(s) => {
+                // The newest slot's card ends at the strip's end, so no
+                // card is pushed into its neighbour's place.
+                let end = (right - SLOT / 2.0) as f64 + pan;
                 let n = s.starts.len();
                 let i = s.index(time);
                 (end - SLOT as f64 * n.saturating_sub(1 + i) as f64) as f32
@@ -322,6 +325,7 @@ impl Scale {
         match &self.slots {
             None => self.anchor - back * self.spp as f64,
             Some(s) if !s.starts.is_empty() => {
+                let back = (right - SLOT / 2.0 - x) as f64 + self.pan;
                 let n = s.starts.len() as f64;
                 let i = ((n - 1.0) - (back / SLOT as f64).round()).clamp(0.0, n - 1.0);
                 s.starts[i as usize]
@@ -2126,8 +2130,8 @@ mod tests {
             level: Level::Each,
             starts: vec![10.0, 20.0, 30.0],
         }));
-        assert_eq!(s.x(500.0, 30.0), 500.0 - PAD);
-        assert_eq!(s.x(500.0, 20.0), 500.0 - PAD - SLOT);
+        assert_eq!(s.x(500.0, 30.0), 500.0 - SLOT / 2.0);
+        assert_eq!(s.x(500.0, 20.0), 500.0 - SLOT / 2.0 - SLOT);
         assert_eq!(s.x(500.0, 25.0), s.x(500.0, 20.0));
         assert_eq!(s.time(500.0, s.x(500.0, 20.0)), 20.0);
         s.was = Some(Was {

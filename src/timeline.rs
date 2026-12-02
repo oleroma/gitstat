@@ -1695,7 +1695,7 @@ impl Timelines {
         let chips = div()
             .absolute()
             .left(px(chips_left))
-            .top(px(31.0 * open))
+            .top(px(17.0 * open))
             .flex()
             .gap(px(5.0))
             .text_size(px(10.0))
@@ -2863,7 +2863,7 @@ fn chrono_ruler(
                 window,
                 &text.into(),
                 &look,
-                (dev(right + 10.0), dev(top + (6.0 + 16.0 * i as f32) * k)),
+                (dev(right + 10.0), dev(top + (3.0 + 28.0 * i as f32) * k)),
                 14.0,
                 Some(max),
                 Align::Left,
