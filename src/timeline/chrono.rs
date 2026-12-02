@@ -4,8 +4,12 @@
 //! opened together line up by time. The wheel zooms the ruler, a drag
 //! pans it, and a double click closes the row the same way back.
 
-use super::{PAD, PRELOAD, RepoGraph, STEP, Timelines, progress};
-use gpui::Context;
+use super::{Colors, PAD, PRELOAD, RepoGraph, STEP, Timelines, progress};
+use crate::view::Palette;
+use gpui::{
+    AnyElement, App, Context, ElementId, Entity, InteractiveElement, IntoElement, ParentElement,
+    ScrollWheelEvent, StatefulInteractiveElement, Styled, canvas, div, px,
+};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -22,6 +26,22 @@ const MIN_SPP: f32 = 2.0;
 const MAX_SPP: f32 = 86_400.0 * 30.0;
 /// Opened alone, a row's newest this many commits fill its strip.
 const FIT: usize = 20;
+/// A commit's card under an open row's tree: its size, with the plates
+/// a stack shows behind it.
+pub const CARD_W: f32 = 240.0;
+pub const CARD_H: f32 = 216.0;
+/// How far each plate behind a stack's card shows, and how many.
+const PLATE: f32 = 3.0;
+const PLATES: f32 = 2.0;
+/// Px from the tree's band down to the cards, which their stems cross.
+pub const STEM: f32 = 16.0;
+/// Px between two cards side by side.
+const CARD_GAP: f32 = 8.0;
+/// What an open row takes below its tree: the stems, the cards and a
+/// margin under them.
+pub const BELOW: f32 = STEM + CARD_H + 10.0;
+/// Stems drawn into one stack, at most.
+pub const STEMS: usize = 8;
 
 /// A row's opening or closing.
 #[derive(Clone, Copy)]
@@ -360,6 +380,239 @@ impl Timelines {
     }
 }
 
+/// A card under an open row's tree: the commits it holds, newest first
+/// (more than one, it is a stack), and where it is, px from the strip's
+/// left end: its left edge, and where its stems meet its top.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Group {
+    pub rows: Vec<usize>,
+    pub left: f32,
+    pub attach: f32,
+}
+
+/// Lays the cards out along a strip `width` px wide, from the commits'
+/// dots `(row, x)`: from the newest, each card centred under its dot
+/// (kept inside the strip while its dot is), and every older commit whose
+/// card would run into it stacked behind it. Zoomed in, the dots spread
+/// and stacks come apart.
+pub fn groups(dots: &[(usize, f32)], width: f32) -> Vec<Group> {
+    let mut dots: Vec<(usize, f32)> = dots
+        .iter()
+        .copied()
+        .filter(|&(_, x)| x > -CARD_W && x < width + CARD_W)
+        .collect();
+    // Newest first: right to left, and by row where they meet.
+    dots.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    let mut out: Vec<Group> = Vec::new();
+    for (row, x) in dots {
+        if let Some(g) = out.last_mut() {
+            // Its own card, centred under it, would reach this one's.
+            if x + CARD_W / 2.0 + CARD_GAP > g.left {
+                g.rows.push(row);
+                continue;
+            }
+        }
+        let mut left = x - CARD_W / 2.0;
+        if (0.0..=width).contains(&x) && width >= CARD_W {
+            left = left.clamp(0.0, width - CARD_W);
+        }
+        if let Some(g) = out.last() {
+            left = left.min(g.left - CARD_GAP - CARD_W);
+        }
+        let attach = x.clamp(left + 10.0, left + CARD_W - PLATE * PLATES - 10.0);
+        out.push(Group {
+            rows: vec![row],
+            left,
+            attach,
+        });
+    }
+    out
+}
+
+impl Timelines {
+    /// The cards under `path`'s open row: `top` px down the strip, at
+    /// `alpha`, each the commit's whole card with its message scrolled
+    /// by Ctrl+wheel. A stack's count zooms in on it when clicked.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn chrono_cards(
+        &self,
+        this: &Entity<Timelines>,
+        g: &RepoGraph,
+        path: &Path,
+        groups: &[Group],
+        (top, width, alpha): (f32, f32, f32),
+        web: Option<&str>,
+        colors: &Colors,
+        p: &Palette,
+    ) -> Vec<AnyElement> {
+        let w = CARD_W - PLATE * PLATES;
+        let h = CARD_H - PLATE * PLATES;
+        groups
+            .iter()
+            .filter(|gr| gr.left < width && gr.left + CARD_W > 0.0)
+            .filter_map(|gr| {
+                let row = *gr.rows.first()?;
+                let id = g.commits.get(row)?.id.clone();
+                let mut lines = self.commit_card(g, row, path, colors, p, true)?;
+                if let Some(web) = web {
+                    let url = format!("{web}/commit/{id}");
+                    let words = if web.contains("github.com") {
+                        "Open on GitHub ↗"
+                    } else {
+                        "Open in the browser ↗"
+                    };
+                    lines.push(
+                        div()
+                            .flex()
+                            .child(
+                                div()
+                                    .id(ElementId::Name(format!("chrono-web-{id}").into()))
+                                    .text_color(colors.trunk)
+                                    .cursor_pointer()
+                                    .hover(|d| d.underline())
+                                    .on_click(move |_, _, cx| cx.open_url(&url))
+                                    .child(words),
+                            )
+                            .into_any_element(),
+                    );
+                }
+                let (scroll, natural) = self.chrono_cards.get(&id).copied().unwrap_or_default();
+                let max = (natural - (h - 2.0 * CARD_PAD)).max(0.0);
+                let scroll = scroll.min(max);
+                let stacked = gr.rows.len() - 1;
+                let (measure, scroller, zoomer) = (this.clone(), this.clone(), this.clone());
+                let (measured_id, scrolled_id) = (id.clone(), id.clone());
+                let attach = gr.attach;
+                // The plates behind a stack, farthest first.
+                let plates = (1..=stacked.min(PLATES as usize)).rev().map(|k| {
+                    let off = PLATE * k as f32;
+                    div()
+                        .absolute()
+                        .left(px(off))
+                        .top(px(off))
+                        .w(px(w))
+                        .h(px(h))
+                        .rounded_md()
+                        .border_1()
+                        .border_color(p.border)
+                        .bg(p.surface)
+                        .into_any_element()
+                });
+                let content = div()
+                    .absolute()
+                    .left(px(CARD_PAD))
+                    .right(px(CARD_PAD))
+                    .top(px(CARD_PAD - scroll))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .text_xs()
+                    .text_color(p.text)
+                    .children(lines)
+                    .child(
+                        canvas(
+                            move |b, _, cx| {
+                                let natural = f32::from(b.size.height);
+                                measure.update(cx, |t, _| {
+                                    let e = t.chrono_cards.entry(measured_id.clone()).or_default();
+                                    e.1 = natural;
+                                });
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .inset_0(),
+                    );
+                // Fades where the message runs on past the card.
+                let surface = p.bg;
+                let ends = canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, _| {
+                        if max < 0.5 {
+                            return;
+                        }
+                        let above = (scroll / super::FADE).clamp(0.0, 1.0);
+                        let below = ((max - scroll) / super::FADE).clamp(0.0, 1.0);
+                        super::fade_ends(bounds, surface, (above, below), true, window);
+                    },
+                )
+                .absolute()
+                .inset_0();
+                let badge = (stacked > 0).then(|| {
+                    div()
+                        .id(ElementId::Name(format!("chrono-stack-{id}").into()))
+                        .absolute()
+                        .top(px(4.0))
+                        .right(px(4.0))
+                        .px_1()
+                        .rounded_sm()
+                        .bg(p.hover)
+                        .text_xs()
+                        .text_color(p.muted)
+                        .cursor_pointer()
+                        .child(format!("+{stacked}"))
+                        .on_click(move |_, _, cx| {
+                            zoomer.update(cx, |t, cx| t.zoom(3.0, attach, width, cx));
+                        })
+                });
+                let card = div()
+                    .id(ElementId::Name(format!("chrono-card-{id}").into()))
+                    .absolute()
+                    .left_0()
+                    .top_0()
+                    .w(px(w))
+                    .h(px(h))
+                    .rounded_md()
+                    .border_1()
+                    .border_color(p.border)
+                    .bg(p.bg)
+                    .overflow_hidden()
+                    .on_scroll_wheel(move |e: &ScrollWheelEvent, _, cx: &mut App| {
+                        if !e.modifiers.control {
+                            return;
+                        }
+                        cx.stop_propagation();
+                        let d = f32::from(e.delta.pixel_delta(px(20.0)).y);
+                        scroller.update(cx, |t, cx| {
+                            let entry = t.chrono_cards.entry(scrolled_id.clone()).or_default();
+                            let to = (entry.0 - d).clamp(0.0, max);
+                            if (to - entry.0).abs() > 0.01 {
+                                entry.0 = to;
+                                cx.notify();
+                            }
+                        });
+                    })
+                    .child(content)
+                    .child(ends)
+                    .children(badge);
+                Some(
+                    div()
+                        .absolute()
+                        .left(px(gr.left))
+                        .top(px(top))
+                        .w(px(CARD_W))
+                        .h(px(CARD_H))
+                        .opacity(alpha)
+                        .children(plates)
+                        .child(card)
+                        .into_any_element(),
+                )
+            })
+            .collect()
+    }
+
+    /// The cards' commits' messages and line stats, asked for once.
+    pub(super) fn want_cards(&mut self, path: &Path, rows: &[usize], cx: &mut Context<Self>) {
+        for &row in rows {
+            self.request_message(path, row, cx);
+            self.request_stat(path, row, cx);
+        }
+    }
+}
+
+/// Px inside a card's edge.
+const CARD_PAD: f32 = 8.0;
+
 /// A tick's step on the ruler, seconds, and how its labels read.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Unit {
@@ -521,6 +774,21 @@ pub(super) fn local_offset() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cards_stack_until_they_fit_side_by_side() {
+        // Three commits close together, one far older.
+        let g = groups(&[(0, 600.0), (1, 560.0), (2, 500.0), (3, 100.0)], 640.0);
+        assert_eq!(g.len(), 2);
+        assert_eq!(g[0].rows, vec![0, 1, 2]);
+        assert_eq!(g[1].rows, vec![3]);
+        // The newest card stays inside the strip, the older clear of it.
+        assert!(g[0].left + CARD_W <= 640.0);
+        assert!(g[1].left + CARD_W + CARD_GAP <= g[0].left + 0.01);
+        // Spread apart, each has its own.
+        let g = groups(&[(0, 900.0), (1, 600.0), (2, 300.0)], 1000.0);
+        assert_eq!(g.len(), 3);
+    }
 
     #[test]
     fn civil_round_trips() {

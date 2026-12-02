@@ -66,8 +66,10 @@ struct RowPart {
     /// Its tree, and where the mouse finds its label.
     graph: Option<AnyElement>,
     label: Option<AnyElement>,
-    /// Logical px its chronology's ruler takes above its tree.
+    /// Logical px its chronology's ruler takes above its tree, and its
+    /// cards below it.
     ruler: f32,
+    below: f32,
 }
 
 /// The panel as one element, as big as its window: it draws itself where
@@ -241,7 +243,7 @@ impl PanelScene {
                             status: width(&row.status, TINY, window),
                             edge: !row.repo.is_synced() && !row.repo.remote_only,
                             ruler: row.ruler,
-                            below: 0.0,
+                            below: row.below,
                         })
                         .collect()
                 }),
@@ -888,6 +890,7 @@ impl StatusView {
                                     graph: Some(strip.graph),
                                     label: Some(strip.label),
                                     ruler: strip.ruler,
+                                    below: strip.below,
                                 }
                             }
                             // Before the app is up: the words alone.
@@ -899,6 +902,7 @@ impl StatusView {
                                 graph: None,
                                 label: None,
                                 ruler: 0.0,
+                                below: 0.0,
                             },
                         }
                     })

@@ -39,6 +39,8 @@ use std::time::{Duration, Instant};
 
 /// Px between commits along a strip.
 const STEP: f32 = 14.0;
+/// A panel row's tree band: a plain strip's height.
+const STRIP_BAND: f32 = crate::scene::panel::STRIP;
 /// Px between lanes across a strip.
 const LANE: f32 = 5.0;
 /// Lanes a strip shows; the rest fold into a dimmed band at its edge. The
@@ -321,6 +323,9 @@ pub struct Timelines {
     ruler: chrono::Ruler,
     chrono_press: Option<chrono::Press>,
     chrono_width: f32,
+    /// Each card's Ctrl+wheel scroll and its message's whole height, by
+    /// commit id.
+    chrono_cards: HashMap<String, (f32, f32)>,
 }
 
 /// A repo's strip in the panel ([`Timelines::strip`]).
@@ -332,8 +337,10 @@ pub struct Strip {
     /// Its label's second line: what is checked out, and how it stands.
     pub checkout: String,
     pub status: String,
-    /// Logical px its chronology's ruler takes above its tree now.
+    /// Logical px its chronology's ruler takes above its tree now, and
+    /// its cards below it.
     pub ruler: f32,
+    pub below: f32,
 }
 
 /// How many commits' line stats and messages are kept: past that, the
@@ -389,6 +396,7 @@ impl Timelines {
             ruler: chrono::Ruler::default(),
             chrono_press: None,
             chrono_width: 0.0,
+            chrono_cards: HashMap::new(),
         }
     }
 
@@ -1082,6 +1090,39 @@ impl Timelines {
         let (scale, zooming) = t.scale(now);
         let time = (open_t > 0.0).then_some((scale, open_t));
         let ruler = open_t * chrono::RULER;
+        let below = open_t * chrono::BELOW;
+        // Its commits' cards, laid out where their dots will be.
+        let width = t.chrono_width;
+        let groups: Arc<Vec<chrono::Group>> = Arc::new(match (&graph, open_t > 0.0) {
+            (Some(g), true) => {
+                let dots: Vec<(usize, f32)> = g
+                    .commits
+                    .iter()
+                    .enumerate()
+                    .map(|(row, c)| (row, scale.x(width, c.time as f64)))
+                    .collect();
+                chrono::groups(&dots, width)
+            }
+            _ => Vec::new(),
+        });
+        let cards = match &graph {
+            Some(g) if open_t > 0.0 => t.chrono_cards(
+                this,
+                g,
+                &path,
+                &groups,
+                (ruler + STRIP_BAND + chrono::STEM, width, open_t),
+                g.info.web.as_deref(),
+                &Colors::new(dark, p),
+                p,
+            ),
+            _ => Vec::new(),
+        };
+        let wanted: Vec<usize> = groups
+            .iter()
+            .filter_map(|g| g.rows.first().copied())
+            .collect();
+        let painted_groups = groups.clone();
         let is_open = !float && t.chrono_open(&path);
         let moving = gliding || grow.going() || opening || (time.is_some() && zooming);
         let strip_bounds = std::rc::Rc::new(std::cell::Cell::new(None::<Bounds<Pixels>>));
@@ -1111,7 +1152,12 @@ impl Timelines {
             // Only strips inside the list's scrolled viewport load.
             move |bounds, window, cx| {
                 if window.content_mask().bounds.intersects(&bounds) {
-                    shown.update(cx, |t, cx| t.shown(&shown_path, cx));
+                    shown.update(cx, |t, cx| {
+                        t.shown(&shown_path, cx);
+                        if !wanted.is_empty() {
+                            t.want_cards(&shown_path, &wanted, cx);
+                        }
+                    });
                 }
                 // The mouse handlers act only while this hitbox is hovered,
                 // so the hover card, which occludes it, keeps its clicks.
@@ -1127,11 +1173,14 @@ impl Timelines {
                     point(bounds.left(), bounds.top() - px(BLEED)),
                     size(bounds.size.width, bounds.size.height + px(2.0 * BLEED)),
                 );
-                // The tree's band: under the ruler, the rest of the row.
-                // Shut, exactly the strip, as the flip draws it.
+                // The tree's band: under the ruler, over the cards. Shut,
+                // exactly the strip, as the flip draws it.
                 let band = Bounds::new(
                     point(bounds.left(), bounds.top() + px(ruler)),
-                    size(bounds.size.width, bounds.size.height - px(ruler)),
+                    size(
+                        bounds.size.width,
+                        bounds.size.height - px(ruler) - px(below),
+                    ),
                 );
                 let dots = window.with_content_mask(Some(ContentMask { bounds: mask }), |window| {
                     if let Some((scale, t)) = time {
@@ -1152,6 +1201,12 @@ impl Timelines {
                 });
                 let (older, newer) = strip_hidden(band, &g, scroll, dirty, time, window);
                 fade(bounds, surface, (older, newer), window);
+                if let Some((_, t)) = time {
+                    let top = f32::from(band.bottom()) + chrono::STEM;
+                    window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                        chrono_stems(bounds, top, &painted_groups, &dots, t, &g, &colors, window);
+                    });
+                }
                 if !tree {
                     return;
                 }
@@ -1236,7 +1291,7 @@ impl Timelines {
                     }
                     let win = crate::win::hwnd(window);
                     e1.update(cx, |t, cx| {
-                        t.hover_at(&path1, e.position, found, win, true, cx)
+                        t.hover_at(&path1, e.position, found, win, !is_open, cx)
                     });
                 });
                 window.on_mouse_event(move |e: &MouseDownEvent, phase, window, cx| {
@@ -1345,9 +1400,14 @@ impl Timelines {
         };
         let graph_slot = div()
             .id(("strip-graph", index))
+            .relative()
             .size_full()
             .on_scroll_wheel(move |e: &ScrollWheelEvent, _, cx| on_graph(e, cx))
             .child(painter)
+            .when(!cards.is_empty(), |d| {
+                // Cut to the row as it grows.
+                d.child(div().absolute().inset_0().overflow_hidden().children(cards))
+            })
             .into_any_element();
 
         let this_for_label = this.clone();
@@ -1399,6 +1459,7 @@ impl Timelines {
             checkout,
             status: status_text,
             ruler,
+            below,
         }
     }
 
@@ -2225,6 +2286,37 @@ fn chrono_ruler(
             None,
             crate::scene::text::Align::Left,
         );
+    }
+}
+
+/// The stems from an open row's dots down to their cards, whose tops are
+/// at `top`: a stack's dots all lead to its one card.
+#[allow(clippy::too_many_arguments)]
+fn chrono_stems(
+    bounds: Bounds<Pixels>,
+    top: f32,
+    groups: &[chrono::Group],
+    dots: &[(Point<Pixels>, Dot)],
+    t: f32,
+    g: &RepoGraph,
+    colors: &Colors,
+    window: &mut Window,
+) {
+    let left = f32::from(bounds.left());
+    let s = window.scale_factor();
+    for gr in groups {
+        let to = (ink::pos(s, left + gr.attach, 1.0), top);
+        for &row in gr.rows.iter().take(chrono::STEMS) {
+            let Some(&(at, _)) = dots.iter().find(|(_, d)| *d == Dot::Commit(row)) else {
+                continue;
+            };
+            let from = (f32::from(at.x), f32::from(at.y) + DOT + 1.0);
+            let lead = row == gr.rows[0];
+            let alpha = if lead { 0.55 } else { 0.25 } * t;
+            let color = ink::over(colors.node(g, row).opacity(alpha), colors.bg);
+            let c = graph::noodle(from, to, (0.0, 1.0));
+            ink::cubic(window, c, 1.0, color, None);
+        }
     }
 }
 
