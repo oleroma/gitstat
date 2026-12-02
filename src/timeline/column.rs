@@ -428,16 +428,19 @@ impl Timelines {
                     {
                         return;
                     }
+                    // The second click of a double click goes to the top,
+                    // leaving the row as the first click left it: taking
+                    // that back would flash the row open and shut.
+                    if e.click_count >= 2 {
+                        e2.update(cx, |t, cx| t.column_home(&path2, together, cx));
+                        return;
+                    }
                     let hit = at_row(&dots2, e.position);
                     // A click opens or closes the row; with Ctrl, the one
-                    // commit, whole. The second click of a double click
-                    // takes its first back and goes to the top.
+                    // commit, whole.
                     if let Some((_, Dot::Commit(row))) = hit {
                         let whole = e.modifiers.control;
                         e2.update(cx, |t, cx| t.toggle_open(&path2, row, whole, together, cx));
-                    }
-                    if e.click_count == 2 {
-                        e2.update(cx, |t, cx| t.column_home(&path2, together, cx));
                     }
                 });
             },
