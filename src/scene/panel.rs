@@ -94,6 +94,17 @@ pub struct RowSpec {
     pub status: i32,
     /// It has the status edge.
     pub edge: bool,
+    /// Logical px its chronology's time ruler takes above its tree, and
+    /// what that shows takes below it: 0 while it is a plain strip.
+    pub ruler: f32,
+    pub below: f32,
+}
+
+impl RowSpec {
+    /// Its height, logical px.
+    pub fn height(&self) -> f32 {
+        self.ruler + STRIP + self.below
+    }
 }
 
 /// The top bar.
@@ -130,8 +141,11 @@ pub struct Row {
     pub section: usize,
     pub index: usize,
     pub rect: Rect,
-    /// Its tree's strip, and the label column beside it.
+    /// Its tree's strip, and the label column beside it. A row opened into
+    /// its chronology has its tree `band` at the top of its strip, under
+    /// the time ruler.
     pub strip: Rect,
+    pub band: Rect,
     pub label: Rect,
     pub icon: Rect,
     /// The line boxes of its name, checkout and status.
@@ -250,7 +264,7 @@ pub fn layout(spec: &Spec) -> Layout {
         let rows = sec.rows.as_ref().map(|rows| {
             y += HEADING_GAP;
             let top = y;
-            y += STRIP * rows.len() as f32;
+            y += rows.iter().map(RowSpec::height).sum::<f32>();
             (top, rows.clone())
         });
         placed.push(At {
@@ -305,12 +319,18 @@ pub fn layout(spec: &Spec) -> Layout {
         let Some((rows_top, specs)) = &p.rows else {
             continue;
         };
-        for (i, row) in specs.iter().enumerate() {
-            let top_l = rows_top + STRIP * i as f32;
-            let (top, bottom) = (at(top_l), at(top_l + STRIP));
+        let mut row_top = *rows_top;
+        for row in specs {
+            let top_l = row_top;
+            row_top += row.height();
+            let (top, bottom) = (at(top_l), at(row_top));
             let rect = Rect::new(0, top, w, bottom);
             let label = Rect::new(label_left, top, w, bottom);
+            // The tree's band, which the label's words are centred on.
+            let band_l = top_l + row.ruler;
+            let band = Rect::new(0, at(band_l), label_left, at(band_l + STRIP));
             let (icon, name, checkout, status) = {
+                let top_l = band_l;
                 let side = e(MARK);
                 let left = label_left + e(GAP);
                 let icon_top = at(top_l + (STRIP - MARK) / 2.0);
@@ -355,6 +375,7 @@ pub fn layout(spec: &Spec) -> Layout {
                 index: rows.len(),
                 rect,
                 strip: Rect::new(0, top, label_left, bottom),
+                band,
                 label,
                 icon,
                 name,
@@ -365,7 +386,7 @@ pub fn layout(spec: &Spec) -> Layout {
                         0,
                         at(top_l + EDGE_INSET),
                         e(EDGE_WIDTH),
-                        at(top_l + STRIP - EDGE_INSET),
+                        at(row_top - EDGE_INSET),
                     )
                 }),
             });
@@ -418,11 +439,13 @@ mod tests {
                             checkout: e(40.0),
                             status: e(60.0),
                             edge: true,
+                            ..RowSpec::default()
                         },
                         RowSpec {
                             checkout: e(300.0),
                             status: e(300.0),
                             edge: true,
+                            ..RowSpec::default()
                         },
                         RowSpec::default(),
                     ]),

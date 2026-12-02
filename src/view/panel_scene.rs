@@ -12,9 +12,9 @@
 //! and painted between the picture's fills and its words.
 
 use super::{
-    Palette, StatusView, filter_key, fold, mode_text, prs_block, refresh, remote_problem_row, rim,
-    Chips, rim_width, section_color, section_text, section_tint, status_color, tip, title_bar, titles,
-    tone_counts,
+    Chips, Palette, StatusView, filter_key, fold, mode_text, prs_block, refresh,
+    remote_problem_row, rim, rim_width, section_color, section_text, section_tint, status_color,
+    tip, title_bar, titles, tone_counts,
 };
 use crate::config::Section;
 use crate::git::RepoStatus;
@@ -66,6 +66,8 @@ struct RowPart {
     /// Its tree, and where the mouse finds its label.
     graph: Option<AnyElement>,
     label: Option<AnyElement>,
+    /// Logical px its chronology's ruler takes above its tree.
+    ruler: f32,
 }
 
 /// The panel as one element, as big as its window: it draws itself where
@@ -238,6 +240,8 @@ impl PanelScene {
                             checkout: width(&row.checkout, TINY, window),
                             status: width(&row.status, TINY, window),
                             edge: !row.repo.is_synced() && !row.repo.remote_only,
+                            ruler: row.ruler,
+                            below: 0.0,
                         })
                         .collect()
                 }),
@@ -486,7 +490,7 @@ impl PanelScene {
         let mut out = Vec::new();
         for sec in self.sections.iter().filter(|sec| sec.open) {
             for (part, row) in sec.rows.iter().zip(&mut rows) {
-                let r = row.strip;
+                let r = row.band;
                 out.push((
                     part.repo.path.clone(),
                     part.repo.dirty,
@@ -883,6 +887,7 @@ impl StatusView {
                                     status: strip.status.into(),
                                     graph: Some(strip.graph),
                                     label: Some(strip.label),
+                                    ruler: strip.ruler,
                                 }
                             }
                             // Before the app is up: the words alone.
@@ -893,6 +898,7 @@ impl StatusView {
                                 status: s.label().into(),
                                 graph: None,
                                 label: None,
+                                ruler: 0.0,
                             },
                         }
                     })
