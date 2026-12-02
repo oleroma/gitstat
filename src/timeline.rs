@@ -2601,29 +2601,76 @@ fn chrono_ruler(
                 }
             }
         }
-        // A push spread open: a darker stretch, saying what it holds.
-        if let Some(sp) = &scale.spread {
+        // Commits too close to part, spread open: their moment of the
+        // ruler stretched, darker, cut off from the rest by break marks,
+        // with each commit's own time on it and what it holds over it.
+        let stretched = scale.spread.as_ref().map(|sp| {
             let set = &sp.set;
             let n = set.ids.len();
             let a = left + scale.x_id(strip, set.times[0], &set.ids[0]) - 14.0;
             let b = left + scale.x_id(strip, set.times[n - 1], &set.ids[n - 1]) + 14.0;
-            let (a, b) = (a.max(left), b.min(right));
-            if b > a {
+            let ink_at = |v: f32| colors.ruler.opacity(v * sp.e * t);
+            if b > left && a < right {
+                let (l, r) = (a.max(left), b.min(right));
                 window.paint_quad(fill(
-                    Bounds::new(point(px(a), px(top)), size(px(b - a), px(h))),
-                    colors.ruler.opacity(0.18 * sp.e * t),
+                    Bounds::new(point(px(l), px(top)), size(px(r - l), px(h))),
+                    ink_at(0.16),
                 ));
+                // Break marks: two slashes at each end.
+                for x in [a, b] {
+                    for d in [-2.0, 2.0] {
+                        let x = x + d;
+                        ink::line(
+                            window,
+                            (x - 3.0, top + h - 4.0),
+                            (x + 3.0, top + h - 14.0),
+                            1.0,
+                            ink_at(0.7),
+                            None,
+                        );
+                    }
+                }
+                let secs = (set.times[n - 1] - set.times[0]).round() as i64;
+                let span = match secs {
+                    0 => "the same second".to_string(),
+                    1..60 => format!("{secs} s"),
+                    60..3_600 => format!("{} min", secs / 60),
+                    _ => format!("{} h {} min", secs / 3_600, secs % 3_600 / 60),
+                };
                 paint(
                     window,
-                    &format!("{n} commits in one push").into(),
-                    &Look::new(10.5, colors.ruler.opacity(sp.e * t)).bold(),
-                    (dev(a + 6.0), dev(top + 17.0 * k)),
-                    13.0,
-                    Some(dev(b - a - 8.0)),
+                    &format!("{n} commits · {span}").into(),
+                    &Look::new(11.0, ink_at(1.0)).bold(),
+                    (dev(a + 8.0), dev(top + 3.0 * k)),
+                    14.0,
+                    Some(dev(b - a - 12.0)),
                     Align::Left,
                 );
+                // Each commit's time, to the second.
+                let look = Look::new(10.5, ink_at(0.85));
+                for (id, &time) in set.ids.iter().zip(&set.times) {
+                    let x = ink::pos(s, left + scale.x_id(strip, time, id), 1.0);
+                    if x < left - 60.0 || x > right {
+                        continue;
+                    }
+                    let foot = top + 30.0 * k;
+                    ink::line(window, (x, foot - 6.0), (x, foot), 1.0, ink_at(0.8), None);
+                    let local = time as i64 + offset;
+                    let d = local.rem_euclid(86_400);
+                    let label = format!("{:02}:{:02}:{:02}", d / 3_600, d % 3_600 / 60, d % 60);
+                    paint(
+                        window,
+                        &label.into(),
+                        &look,
+                        (dev(x + 3.0), dev(top + 17.0 * k)),
+                        13.0,
+                        None,
+                        Align::Left,
+                    );
+                }
             }
-        }
+            (set.times[0], set.times[n - 1])
+        });
         let (fine, coarse) = chrono::tiers(unit, from, to, offset);
         // The coarse tier: a line down the ruler at each, its label beside
         // it, the one the view starts inside held at the left until the
@@ -2656,6 +2703,10 @@ fn chrono_ruler(
         let tick = colors.ruler.opacity(0.5 * t);
         let foot = top + 30.0 * k;
         for (time, label) in fine {
+            // Inside a stretch its commits' own times stand instead.
+            if stretched.is_some_and(|(t0, t1)| (t0..=t1).contains(&(time as f64))) {
+                continue;
+            }
             let x = ink::pos(s, x_of(time as f64), 1.0);
             if x < left - 60.0 || x > right {
                 continue;
