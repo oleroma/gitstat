@@ -325,9 +325,19 @@ impl Timelines {
         self.zoom(notches, x, width, cx);
     }
 
-    /// Zooms the ruler by `notches` about `time`, which stays where it is
-    /// (the wheel on a tree: about the commit its nearest stack shows).
-    pub(super) fn zoom_about(&mut self, notches: f32, time: f64, cx: &mut Context<Self>) {
+    /// Zooms the ruler by `notches` about the commit made at `time` (the
+    /// wheel on a tree: the one its nearest stack's card shows), which
+    /// stays exactly where it is. Off the strip, the point at its card,
+    /// `home` px from the strip's left end, stays put instead: zoomed out,
+    /// the commit comes in towards its card, and from where it shows on,
+    /// stays put itself.
+    pub(super) fn zoom_about(
+        &mut self,
+        notches: f32,
+        time: f64,
+        home: f32,
+        cx: &mut Context<Self>,
+    ) {
         let width = self.chrono_width;
         if width <= 0.0 {
             return;
@@ -342,7 +352,13 @@ impl Timelines {
         self.ruler_pivot = Some((time, now));
         // Where it shows now, which is where it stays.
         let (at, _) = self.ruler.shown(now);
-        self.zoom(notches, at.x(width, time), width, cx);
+        let x = at.x(width, time);
+        let x = if (0.0..=width).contains(&x) {
+            x
+        } else {
+            home.clamp(0.0, width)
+        };
+        self.zoom(notches, x, width, cx);
     }
 
     /// Zooms the ruler by `notches` of the wheel (up zooms in), keeping the

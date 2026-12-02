@@ -1172,11 +1172,15 @@ impl Timelines {
             .collect();
         // The commit each stack's card shows, by time: Ctrl+wheel on the
         // tree zooms about the nearest.
-        let leads: Vec<f64> = match &graph {
+        // Where each stack's card meets its stem, and when the commit it
+        // shows was made.
+        let leads: Vec<(f32, f64)> = match &graph {
             Some(g) => groups
                 .iter()
-                .filter_map(|gr| g.commits.get(*gr.rows.get(gr.shown)?))
-                .map(|c| c.time as f64)
+                .filter_map(|gr| {
+                    let c = g.commits.get(*gr.rows.get(gr.shown)?)?;
+                    Some((gr.attach, c.time as f64))
+                })
                 .collect(),
             None => Vec::new(),
         };
@@ -1488,14 +1492,14 @@ impl Timelines {
                     && y != 0.0
                     && let Some(at) = at
                 {
-                    let (scale, _) = t.scale(Instant::now());
                     let width = t.chrono_width;
-                    let near = leads.iter().copied().min_by(|a, b| {
-                        let d = |time: f64| (scale.x(width, time) - at).abs();
-                        d(*a).total_cmp(&d(*b))
-                    });
+                    // The stack whose card is nearest the mouse.
+                    let near = leads
+                        .iter()
+                        .copied()
+                        .min_by(|a, b| (a.0 - at).abs().total_cmp(&(b.0 - at).abs()));
                     match near {
-                        Some(time) => t.zoom_about(y / (STEP * 3.0), time, cx),
+                        Some((home, time)) => t.zoom_about(y / (STEP * 3.0), time, home, cx),
                         None => t.zoom(y / (STEP * 3.0), at, width, cx),
                     }
                     return;
