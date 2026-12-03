@@ -527,12 +527,12 @@ aren't on the default branch yet, and green when everything is merged.
   tree, as on the PC: open pull requests, branches by fate, the last 30
   days' commits and how the default branch stands (tap again, or back, for
   the tree). Each commit's row shows the first line of its message;
-  tap a row to open it: the rest of the message runs on in a card under
-  it with its id, author, time, size and branches, capped as on the PC
-  (it scrolls inside; ⤢ or a long hold shows it whole, until you swipe
-  to another repo); tap it again to close it. As on the PC's
-  table, thin lines part the rows and a row opens across every repo:
-  swipe to the next and the same row is open there.
+  tap a row to open it to the whole message, with its id, author, time,
+  size and branches in a card under it, capped as on the PC (it scrolls
+  inside; a long hold opens it whole, until you swipe to another repo);
+  tap it again to close it. As on the PC's table, thin lines part the
+  rows, a row opens across every repo (swipe to the next and the same row
+  is open there), and every repo's tree scrolls together.
 - **The rows view** (↔) shows a row per repo, like the PC's panel. Tap a
   strip to open it into its **chronology**: its dots glide to when their
   commits were made, on a time ruler at the top that every open row shares,
