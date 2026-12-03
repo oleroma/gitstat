@@ -140,8 +140,11 @@ picked commit open in a frame of fixed height (the wheel reads on down a
 long one), three newer commits' lines over it and three older under it,
 fading away from it. Ctrl+wheel flips the deck, and a click on a line picks
 that commit. A click on the deck, or on the slot's words on the ruler,
-opens the slot into the slots under it, which glide out to its left. The button again glides the rows
-back. Closing the window turns the table back into rows before the flip,
+opens the slot into the slots under it, which take its place side by side,
+with no gap, between its neighbours. On the ruler an open slot's name heads
+a shade over its slots, darker the deeper it is, and a click on that name
+closes it. A slot or row holding a single commit doesn't open. The button
+again glides the rows back. Closing the window turns the table back into rows before the flip,
 and opening it turns it into time again after.
 
 ### Categories
