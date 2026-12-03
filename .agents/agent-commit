@@ -15,6 +15,8 @@ if [ "$other" = 1 ]; then message="Other: ${message#Other: }"; fi
 
 stage_all
 staged="$(git diff --cached --name-only)"
+# New files show in the status line, so a stray note or one-off script is seen before it stays.
+added="$(git diff --cached --name-only --diff-filter=A | paste -sd ',' - | sed 's/,/, /g')"
 
 if [ -z "$staged" ]; then
   committed="Nothing new to commit."
@@ -23,6 +25,6 @@ else
   committed="Committed $(git rev-parse --short HEAD)."
 fi
 git push origin "$BRANCH"
-if [ -n "$staged" ]; then status "✏️ ${message%%$'\n'*}"; fi
+if [ -n "$staged" ]; then status "✏️ ${message%%$'\n'*}${added:+ · new: $added}"; fi
 
 finish done "$committed Pushed $BRANCH."
