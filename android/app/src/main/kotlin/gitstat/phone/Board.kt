@@ -358,8 +358,8 @@ private fun TreeCanvas(repo: Repo, tree: Tree) {
                     // A darker ground, tinted in its dot's colour.
                     val at = Offset(0f, t[r].toFloat())
                     val sz = Size(size.width, (t[r + 1] - t[r]).toFloat())
-                    drawRect(Color.Black.copy(alpha = (if (dark) 0.28f else 0.07f) * k), at, sz)
-                    drawRect(Color(inks.node(tree, r)).copy(alpha = 0.10f * k), at, sz)
+                    drawRect(Color.Black.copy(alpha = (if (dark) 0.40f else 0.12f) * k), at, sz)
+                    drawRect(Color(inks.node(tree, r)).copy(alpha = 0.08f * k), at, sz)
                 }
             }
             val selColor = if (selRow >= 0) Color(inks.node(tree, selRow)) else Color.Transparent

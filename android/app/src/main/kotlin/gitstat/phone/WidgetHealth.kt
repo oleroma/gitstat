@@ -60,7 +60,7 @@ fun HealthWidget(repo: Repo, dark: Boolean) {
     val widthDp = (size.width.value - 20).coerceAtLeast(40f)
     fun open(url: String) = actionStartActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
 
-    LazyColumn(GlanceModifier.fillMaxSize().padding(top = 4.dp)) {
+    LazyColumn(GlanceModifier.fillMaxSize().padding(start = 10.dp, end = 10.dp, top = 4.dp)) {
         item { Heading("Pull requests") }
         if (h.prs.isEmpty()) item { Line("No open pull requests") }
         for (p in h.prs) {

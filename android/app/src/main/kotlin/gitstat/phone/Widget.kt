@@ -110,7 +110,9 @@ private fun WidgetBody(snap: Snapshot?, signedIn: Boolean, dark: Boolean, prefs:
     val open = actionStartActivity<MainActivity>()
     val shown = prefs[SHOWN_REPO]?.let { slug -> snap?.repos?.firstOrNull { it.slug == slug } }
 
-    Column(GlanceModifier.fillMaxSize().background(bg).cornerRadius(16.dp).padding(10.dp).clickable(open)) {
+    // A repo's view runs edge to edge, so an open row's ground spans the whole widget; its parts pad themselves.
+    val edge = shown != null && signedIn
+    Column(GlanceModifier.fillMaxSize().background(bg).cornerRadius(16.dp).padding(horizontal = if (edge) 0.dp else 10.dp, vertical = 10.dp).clickable(open)) {
         if (shown != null && signedIn) {
             RepoView(shown, dark, prefs)
             return@Column
@@ -212,8 +214,8 @@ private fun RepoView(repo: Repo, dark: Boolean, prefs: Preferences) {
             val open = commit.id in opened
             val toggle = actionRunCallback<ToggleCommit>(actionParametersOf(SlugKey to repo.slug, CommitKey to commit.id))
             // An open row stands out on a darker ground.
-            val ground = if (open) GlanceModifier.background(openGround).cornerRadius(6.dp) else GlanceModifier
-            Row(GlanceModifier.fillMaxWidth().then(ground).clickable(toggle, R.drawable.widget_press)) {
+            val ground = if (open) GlanceModifier.background(openGround) else GlanceModifier
+            Row(GlanceModifier.fillMaxWidth().then(ground).clickable(toggle, R.drawable.widget_press).padding(horizontal = 10.dp)) {
                 // The tree's slice for this row, and its lines carried on down past its message.
                 Column(GlanceModifier.width(sliceDp.dp).fillMaxHeight()) {
                     val slice = sliceBitmap(tree, r, inks, bgArgb, (sliceDp * scale).toInt(), (COMMIT_DP * scale).toInt(), scale, open = true, openAbove = r > 0)
@@ -273,7 +275,7 @@ private val WHEN = DateTimeFormatter.ofPattern("EEE d MMM yyyy, HH:mm").withZone
 /** The repo view's title row: ‹, then the repo's icon and name and how it stands. */
 @Composable
 private fun RepoHeader(repo: Repo, dark: Boolean, back: androidx.glance.action.Action, title: androidx.glance.action.Action) {
-    Row(GlanceModifier.fillMaxWidth().height(28.dp), verticalAlignment = Alignment.CenterVertically) {
+    Row(GlanceModifier.fillMaxWidth().height(28.dp).padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically) {
         Box(
             GlanceModifier.width(30.dp).height(26.dp).cornerRadius(8.dp).background(chip).clickable(back, R.drawable.widget_press),
             contentAlignment = Alignment.Center,
