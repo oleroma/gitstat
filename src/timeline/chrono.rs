@@ -431,6 +431,22 @@ impl Scale {
         }
     }
 
+    /// Which of `slots`' rows (newest first) may have their middles
+    /// between `lo` and `hi` px along a strip whose right end is at
+    /// `right`, so that only those are drawn: all of them while the
+    /// layout changes.
+    pub fn rows_near(&self, slots: &Slots, right: f32, lo: f32, hi: f32) -> std::ops::Range<usize> {
+        let n = slots.rows.len();
+        if self.was.as_ref().is_some_and(|w| w.e < 1.0) {
+            return 0..n;
+        }
+        let end = (right - self.slot / 2.0) as f64 + self.pan;
+        let slot = self.slot as f64;
+        let a = ((end - hi as f64) / slot).floor().max(0.0) as usize;
+        let b = ((end - lo as f64) / slot).ceil().max(0.0) as usize + 1;
+        a.min(n)..b.min(n)
+    }
+
     /// [`Scale::row_x`] down a table whose time runs `len` px.
     pub fn row_y(&self, len: f32, row: &SlotRow) -> f32 {
         TABLE_HEAD + len - self.row_x(len, row)
@@ -1359,25 +1375,46 @@ impl Timelines {
 
     /// The tops of the stacks `g` makes in a column side by side on
     /// `slots`: one for each row it has commits in.
-    pub(super) fn stack_faces(&self, g: &RepoGraph, slots: &Slots) -> Vec<Face> {
+    pub(super) fn stack_faces(&self, path: &Path, g: &RepoGraph, slots: &Arc<Slots>) -> Vec<Face> {
         if slots.starts.is_empty() {
             return Vec::new();
         }
-        let mut groups: Vec<(usize, Vec<usize>)> = Vec::new();
-        let mut at: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
-        for r in 0..g.commits.len() {
-            let i = slots.index(moment(g, r));
-            match at.get(&i) {
-                Some(&k) => groups[k].1.push(r),
-                None => {
-                    at.insert(i, groups.len());
-                    groups.push((i, vec![r]));
+        // Which commits each stack holds, newest first, kept until the
+        // slots or the history change: drawn every frame, read once.
+        let key = (
+            Arc::as_ptr(slots) as usize,
+            g.commits.len(),
+            g.commits.first().map_or(0, |c| c.time),
+        );
+        let cached = self
+            .stack_groups
+            .borrow()
+            .get(path)
+            .filter(|(k, _)| *k == key)
+            .map(|(_, v)| v.clone());
+        let groups = cached.unwrap_or_else(|| {
+            let mut groups: Vec<(usize, Vec<usize>)> = Vec::new();
+            let mut at: HashMap<usize, usize> = HashMap::new();
+            for r in 0..g.commits.len() {
+                let i = slots.index(moment(g, r));
+                match at.get(&i) {
+                    Some(&k) => groups[k].1.push(r),
+                    None => {
+                        at.insert(i, groups.len());
+                        groups.push((i, vec![r]));
+                    }
                 }
             }
-        }
-        let oldest = g.commits.iter().map(|c| c.time).min();
+            let oldest = g.commits.iter().map(|c| c.time).min();
+            let groups = Arc::new((groups, oldest));
+            self.stack_groups
+                .borrow_mut()
+                .insert(path.to_path_buf(), (key, groups.clone()));
+            groups
+        });
+        let (groups, oldest) = &*groups;
         groups
-            .into_iter()
+            .iter()
             .map(|(i, rows)| {
                 let lead = &g.commits[rows[0]].id;
                 let k = self
@@ -1387,7 +1424,7 @@ impl Timelines {
                     .unwrap_or(0)
                     .min(rows.len() - 1);
                 // Whole once its history is read past the row's start.
-                let start = slots.starts.get(i).copied().unwrap_or(f64::MIN);
+                let start = slots.starts.get(*i).copied().unwrap_or(f64::MIN);
                 let whole = g.end || oldest.is_some_and(|o| (o as f64) < start);
                 Face {
                     row: rows[k],

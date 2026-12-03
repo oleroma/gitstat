@@ -17,6 +17,7 @@ use gpui::{
     StatefulInteractiveElement, Styled, Window, canvas, div, fill, point, prelude::FluentBuilder,
     px, size,
 };
+use std::sync::Arc;
 use std::time::Instant;
 
 /// Px each step deeper into the stacks sets a row's words in.
@@ -131,7 +132,13 @@ fn rows(
         .and_then(|w| Some((w.slots.as_ref()?, w.e)))
         .filter(|(was, _)| was.level == slots.level);
     let mut shown: Vec<(f32, &SlotRow, f32)> = Vec::new();
-    for r in &slots.rows {
+    let near = s.rows_near(
+        slots,
+        len,
+        TABLE_HEAD + len - (height + reach),
+        TABLE_HEAD + len - (TABLE_HEAD - reach),
+    );
+    for r in &slots.rows[near] {
         let y = s.row_y(len, r);
         if !seen(y) {
             continue;
@@ -196,6 +203,52 @@ fn rows(
 }
 
 impl Timelines {
+    /// The ruler's coarse lines that run on across the columns of a table
+    /// `height` px tall: each column asks, the first each frame reads them.
+    pub(super) fn table_guides(&self, s: &Scale, len: f32, height: f32) -> Arc<Vec<(f32, f32)>> {
+        if let Some((k, l, h, g)) = &*self.table_guides.borrow()
+            && k == s
+            && *l == len
+            && *h == height
+        {
+            return g.clone();
+        }
+        let m = marks(s, len, height, local_offset());
+        let g: Arc<Vec<(f32, f32)>> = Arc::new(
+            m.coarse
+                .into_iter()
+                .filter(|c| c.0 > TABLE_HEAD && c.0 < height)
+                .map(|c| (c.0, c.2))
+                .collect(),
+        );
+        *self.table_guides.borrow_mut() = Some((s.clone(), len, height, g.clone()));
+        g
+    }
+
+    /// When the table's commits were made, sorted, read again only when a
+    /// history changes.
+    fn table_times(&self) -> Arc<Vec<i64>> {
+        let key: Vec<(usize, i64)> = self
+            .slots
+            .values()
+            .filter_map(|s| s.graph.as_deref())
+            .map(|g| (g.commits.len(), g.commits.first().map_or(0, |c| c.time)))
+            .collect();
+        if self.table_times.borrow().0 == key {
+            return self.table_times.borrow().1.clone();
+        }
+        let mut times: Vec<i64> = self
+            .slots
+            .values()
+            .filter_map(|s| s.graph.as_deref())
+            .flat_map(|g| g.commits.iter().map(|c| c.time))
+            .collect();
+        times.sort_unstable();
+        let times = Arc::new(times);
+        *self.table_times.borrow_mut() = (key, times.clone());
+        times
+    }
+
     /// The table's time ruler, at the window's left beside the table,
     /// while the table is laid out in time: how wide it is now, logical
     /// px, and the element that draws it. The wheel on it zooms the time
@@ -219,13 +272,7 @@ impl Timelines {
             (k < 1.0).then_some((time, 1.0 - k))
         });
         let moving = moving || turning || pivot.is_some();
-        let mut times: Vec<i64> = t
-            .slots
-            .values()
-            .filter_map(|s| s.graph.as_deref())
-            .flat_map(|g| g.commits.iter().map(|c| c.time))
-            .collect();
-        times.sort_unstable();
+        let times = t.table_times();
         let colors = Colors::new(dark, p);
         let lit = t.table_lit;
         let len = t.length(Axis::Table);

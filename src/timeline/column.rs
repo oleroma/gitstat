@@ -381,15 +381,10 @@ impl Timelines {
             e: time_e,
         });
         let tall_px = f32::from(window.viewport_size().height);
-        let guides: Vec<(f32, f32)> = if time_e > 0.0 {
-            let m = table_ruler::marks(&scale, len, tall_px, chrono::local_offset());
-            m.coarse
-                .into_iter()
-                .filter(|c| c.0 > chrono::TABLE_HEAD && c.0 < tall_px)
-                .map(|c| (c.0, c.2))
-                .collect()
+        let guides: Arc<Vec<(f32, f32)>> = if time_e > 0.0 {
+            t.table_guides(&scale, len, tall_px)
         } else {
-            Vec::new()
+            Arc::new(Vec::new())
         };
         let copied = t
             .copied
@@ -444,7 +439,7 @@ impl Timelines {
         // the commit on its top shows (the newest, or the one Ctrl+wheel
         // flipped to) with how many it holds, and the rest lie under it.
         let stacks = match (&graph, &scale.slots) {
-            (Some(g), Some(slots)) if time_e > 0.0 => Some(t.stack_faces(g, slots)),
+            (Some(g), Some(slots)) if time_e > 0.0 => Some(t.stack_faces(&path, g, slots)),
             _ => None,
         };
         let faces: Option<Arc<Vec<usize>>> = stacks

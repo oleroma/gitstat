@@ -377,7 +377,20 @@ pub struct Timelines {
     /// The panel's open slots of stacks, as the table's.
     panel_stacks: HashSet<(chrono::Level, i64)>,
     panel_stacks_gen: u64,
+    /// Each column's stacks side by side: the commits each holds, and the
+    /// oldest commit's time, by the slots and history they were read for.
+    stack_groups: StackGroups,
+    /// The table ruler's coarse lines, run on across every column: read
+    /// once a frame, not once a column.
+    table_guides: std::cell::RefCell<Option<(chrono::Scale, f32, f32, Arc<Vec<(f32, f32)>>)>>,
+    /// When the table's commits were made, sorted, for its ruler, by the
+    /// histories they were read from.
+    table_times: std::cell::RefCell<(Vec<(usize, i64)>, Arc<Vec<i64>>)>,
 }
+
+type StackGroups = std::cell::RefCell<
+    HashMap<PathBuf, ((usize, usize, i64), Arc<(Vec<(usize, Vec<usize>)>, Option<i64>)>)>,
+>;
 
 /// A repo's strip in the panel ([`Timelines::strip`]).
 pub struct Strip {
@@ -474,6 +487,9 @@ impl Timelines {
             table_stacks_gen: 0,
             panel_stacks: HashSet::new(),
             panel_stacks_gen: 0,
+            stack_groups: Default::default(),
+            table_guides: Default::default(),
+            table_times: Default::default(),
         }
     }
 
@@ -2864,7 +2880,8 @@ fn chrono_ruler(
             // Oldest first, for the spans. An open slot's own slots are to
             // its left, in its span.
             let mut lo = f32::INFINITY;
-            for r in slots.rows.iter().rev() {
+            let near = scale.rows_near(&slots, strip, -chrono::SLOT, strip + chrono::SLOT);
+            for r in slots.rows[near].iter().rev() {
                 let x = left + scale.row_x(strip, r);
                 lo = lo.min(x);
                 if !seen(x) {
