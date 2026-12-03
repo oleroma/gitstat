@@ -510,11 +510,6 @@ fun RulerBar(state: ChronoState, strip: Dp) {
             null -> "tick: " + TickUnit.of(scale.spp, with(density) { 64.dp.toPx() }).words()
             else -> "card: " + if (sl.level == Level.EACH) "each commit" else sl.level.label
         }
-        Row(Modifier.fillMaxWidth().height(INFO).padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text(spanWords(from, to, localOffset()), color = c.text, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
-            Spacer(Modifier.width(10.dp))
-            Text("$what · $count commit" + if (count == 1) "" else "s", color = c.muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        }
         // The layout, about the middle of the strip: a button toggles the timeline and side by
         // side, and side by side, how much each card holds.
         Row(
@@ -551,6 +546,11 @@ fun RulerBar(state: ChronoState, strip: Dp) {
                     )
                 }
             }
+        }
+        Row(Modifier.fillMaxWidth().height(INFO).padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(spanWords(from, to, localOffset()), color = c.text, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+            Spacer(Modifier.width(10.dp))
+            Text("$what · $count commit" + if (count == 1) "" else "s", color = c.muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
         // The ruler itself under them, over the trees.
         Canvas(Modifier.fillMaxWidth().height(RULER).chronoGestures(state)) {
