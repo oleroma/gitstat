@@ -20,9 +20,6 @@ use gpui::{
 use std::sync::Arc;
 use std::time::Instant;
 
-/// Px each step deeper into the stacks sets a row's words in.
-const ROW_INDENT: f32 = 9.0;
-
 /// Px between the ruler's fine ticks, at least.
 const TICK_GAP: f32 = 30.0;
 
@@ -65,6 +62,8 @@ pub(super) struct RowMark {
     pub k: f32,
     /// Its scale, which shades it: the finer the darker.
     pub level: chrono::Level,
+    /// Its level and start, for the mouse to light it.
+    pub key: (chrono::Level, i64),
 }
 
 /// The marks of the ruler on `s`, `len` px long, for a table `height` px
@@ -188,6 +187,7 @@ fn rows(s: &Scale, len: f32, height: f32, offset: i64, slots: &Slots, slotted: f
             open: r.opens().then_some(r.open),
             k: slotted,
             level: r.level,
+            key: (r.level, r.start as i64),
         });
     }
     let half = s.slot / 2.0;
@@ -226,6 +226,7 @@ fn rows(s: &Scale, len: f32, height: f32, offset: i64, slots: &Slots, slotted: f
                     open: r.opens().then_some(r.open),
                     k: slotted,
                     level: r.level,
+                    key: (r.level, r.start as i64),
                 });
             }
         }
@@ -307,6 +308,7 @@ impl Timelines {
         let times = t.table_times();
         let colors = Colors::new(dark, p);
         let lit = t.table_lit;
+        let hot = t.table_hot;
         let len = t.length(Axis::Table);
         let layout = t.layout(Axis::Table);
         let (surface, border) = (p.surface, p.border);
@@ -393,6 +395,7 @@ impl Timelines {
                         pivot,
                         lit,
                         surface,
+                        hot,
                     },
                     &colors,
                     window,
@@ -412,9 +415,21 @@ impl Timelines {
                         return;
                     }
                     let on = hitbox.is_hovered(window);
+                    let y = f32::from(window.mouse_position().y);
                     hover.update(cx, |t, cx| {
                         if t.table_lit != on {
                             t.table_lit = on;
+                            cx.notify();
+                        }
+                        // The dot under the mouse lights, inviting a double
+                        // click.
+                        let hot = on
+                            .then(|| t.stack_at(y))
+                            .flatten()
+                            .filter(|r| r.opens())
+                            .map(|r| (r.level, r.start as i64));
+                        if t.table_hot != hot {
+                            t.table_hot = hot;
                             cx.notify();
                         }
                     });
@@ -473,6 +488,8 @@ struct Ruled<'a> {
     pivot: Option<(f64, f32)>,
     lit: bool,
     surface: Hsla,
+    /// The row under the mouse that opens, lit.
+    hot: Option<(chrono::Level, i64)>,
 }
 
 /// Paints the ruler in `bounds` (the table's height, its width as far as
@@ -624,43 +641,70 @@ fn paint_ruler(
         // in the stacks over it, on a plate of the ruler's ground so that a
         // row going back into its stack slides under the one holding it.
         let span_look = Look::new(9.5, colors.ruler).bold();
-        // First each row's own stretch of the ruler, shaded by its scale.
-        let half = r.scale.slot / 2.0;
-        for row in &m.rows {
-            let (a, b) = (
-                ink::pos(s, top + row.y - half, 1.0).max(top + TABLE_HEAD),
-                ink::pos(s, top + row.y + half, 1.0).min(bottom),
+        let lane = |d: f32| left + chrono::BAND_INDENT / 2.0 + d * chrono::BAND_INDENT;
+        // First each open row's pill down its level's lane, beside the
+        // rows it opened into, its name at their head, held in view while
+        // any of them is. A double click on either closes it.
+        let band_look = Look::new(10.5, colors.ruler).bold();
+        for b in &m.bands {
+            let (a, z) = (
+                ink::pos(s, top + b.top + 3.0, 1.0).max(top + TABLE_HEAD),
+                ink::pos(s, top + b.bottom - 3.0, 1.0).min(bottom),
             );
-            if b > a {
-                window.paint_quad(fill(
-                    Bounds::new(point(px(left), px(a)), size(px(right - left), px(b - a))),
-                    colors.ruler.opacity(chrono::shade(row.level) * t * row.k),
-                ));
+            if z <= a {
+                continue;
             }
+            let x = ink::pos(s, lane(b.depth as f32), 1.0);
+            window.paint_quad(
+                fill(
+                    Bounds::new(point(px(x - 3.5), px(a)), size(px(7.0), px(z - a))),
+                    colors.ruler.opacity(chrono::ink(b.level) * 0.55 * t),
+                )
+                .corner_radii(gpui::Corners::all(px(3.5))),
+            );
+            let name = chrono::band_name_y(top + b.top, b.depth)
+                .max(top + TABLE_HEAD + 10.0 + b.depth as f32 * 15.0)
+                .min(z - 8.0);
+            let wx = x + 7.0;
+            let w = text::width(&b.words, &band_look, window).min(words_right + 4.0 - wx);
+            window.paint_quad(
+                fill(
+                    Bounds::new(
+                        point(px(wx - 4.0), px(name - 6.5)),
+                        size(px(w + 9.0), px(13.0)),
+                    ),
+                    ink::over(
+                        colors.ruler.opacity(chrono::ink(b.level) * 0.35 * t),
+                        r.surface,
+                    ),
+                )
+                .corner_radii(gpui::Corners::all(px(6.5))),
+            );
+            let look = Look {
+                color: colors.ruler.opacity(t),
+                ..band_look
+            };
+            text::paint(
+                window,
+                &b.words.clone().into(),
+                &look,
+                (dev(wx), dev(name - 6.5)),
+                13.0,
+                Some(dev((words_right + 4.0 - wx).max(0.0))),
+                Align::Left,
+            );
         }
+        // Then each row: a dot on its level's lane when it opens, lit under
+        // the mouse, and its words beside it.
         for row in &m.rows {
             let mid = ink::pos(s, top + row.y, 1.0);
             if mid < top + TABLE_HEAD - 16.0 || mid > bottom + 16.0 {
                 continue;
             }
-            let x = left + 8.0 + row.depth * ROW_INDENT;
+            let x = ink::pos(s, lane(row.depth), 1.0);
+            let on = r.hot == Some(row.key);
             // A span's words over its newest row, the row's own under them.
             let y = if row.span.is_some() { mid + 3.0 } else { mid };
-            let plate_top = if row.span.is_some() {
-                mid - 15.5
-            } else {
-                y - 7.5
-            };
-            window.paint_quad(fill(
-                Bounds::new(
-                    point(px(x - 2.0), px(plate_top)),
-                    size(px(words_right + 6.0 - x), px(y + 7.5 - plate_top)),
-                ),
-                ink::over(
-                    colors.ruler.opacity(chrono::shade(row.level) * t * row.k),
-                    r.surface,
-                ),
-            ));
             if let Some(span) = &row.span {
                 let look = Look {
                     color: colors.ruler.opacity(t * row.k),
@@ -670,80 +714,45 @@ fn paint_ruler(
                     window,
                     &span.clone().into(),
                     &look,
-                    (dev(x), dev(mid - 15.0)),
+                    (dev(x + 7.0), dev(mid - 15.0)),
                     11.0,
-                    Some(dev((words_right + 4.0 - x).max(0.0))),
+                    Some(dev((words_right + 4.0 - x - 7.0).max(0.0))),
                     Align::Left,
                 );
             }
-            let open = row.open == Some(true);
+            if row.open.is_some() {
+                let base = colors.ruler.opacity(chrono::ink(row.level) * t * row.k);
+                let rad = if on { 5.0 } else { 3.5 };
+                ink::circle(
+                    window,
+                    (x, y),
+                    rad + 1.5,
+                    Some(r.surface),
+                    Some((1.0, base, false)),
+                );
+                ink::circle(
+                    window,
+                    (x, y),
+                    rad - 0.5,
+                    Some(if on {
+                        colors.trunk.opacity(t * row.k)
+                    } else {
+                        base
+                    }),
+                    None,
+                );
+            }
             let look = Look {
-                color: small
-                    .color
-                    .opacity((if open { 1.0 } else { 0.85 }) * t * row.k),
+                color: small.color.opacity(0.9 * t * row.k),
                 ..*small
             };
-            let look = if open { look.bold() } else { look };
-            if let Some(o) = row.open {
-                text::paint(
-                    window,
-                    &(if o { "▾" } else { "▸" }).into(),
-                    &look,
-                    (dev(x), dev(y - 6.5)),
-                    13.0,
-                    None,
-                    Align::Left,
-                );
-            }
+            let look = if on { look.bold() } else { look };
+            let wx = x + 9.0;
             text::paint(
                 window,
                 &row.words.clone().into(),
                 &look,
-                (dev(x + 10.0), dev(y - 6.5)),
-                13.0,
-                Some(dev((words_right + 4.0 - x - 10.0).max(0.0))),
-                Align::Left,
-            );
-        }
-        // Over them, each open row's band: a bar beside the rows it opened
-        // into, its name at their head, held in view while any of them is.
-        // A click on either closes it.
-        let band_look = Look::new(10.5, colors.ruler).bold();
-        for b in &m.bands {
-            let (a, z) = (
-                ink::pos(s, top + b.top, 1.0).max(top + TABLE_HEAD),
-                ink::pos(s, top + b.bottom, 1.0).min(bottom),
-            );
-            if z <= a {
-                continue;
-            }
-            let x = left + chrono::BAND_LEFT + b.depth as f32 * chrono::BAND_INDENT;
-            window.paint_quad(fill(
-                Bounds::new(point(px(x), px(a + 2.0)), size(px(3.0), px(z - a - 4.0))),
-                colors.ruler.opacity(0.35 * t),
-            ));
-            let name = chrono::band_name_y(top + b.top, b.depth)
-                .max(top + TABLE_HEAD + 10.0 + b.depth as f32 * 15.0)
-                .min(z - 8.0);
-            let words = format!("▾ {}", b.words);
-            let wx = x + 6.0;
-            let w = text::width(&words, &band_look, window).min(words_right + 4.0 - wx);
-            window.paint_quad(fill(
-                Bounds::new(
-                    point(px(wx - 2.0), px(name - 7.5)),
-                    size(px(w + 4.0), px(15.0)),
-                ),
-                ink::over(colors.ruler.opacity(chrono::shade(b.level) * t), r.surface),
-            ));
-            let look = Look {
-                color: colors.ruler.opacity(t),
-                ..band_look
-            };
-            text::paint(
-                window,
-                &words.into(),
-                &look,
-                (dev(wx), dev(name - 6.5)),
+                (dev(wx), dev(y - 6.5)),
                 13.0,
                 Some(dev((words_right + 4.0 - wx).max(0.0))),
                 Align::Left,

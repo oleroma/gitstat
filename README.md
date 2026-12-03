@@ -136,8 +136,11 @@ stack flips through it. A right click on a stack (or, in rows or in
 time, on a commit) opens its commit whole over the column: its whole
 message, its change as blocks, and each file it changed with its lines
 as a bar, read on with the wheel. Ctrl+wheel there still flips the stack,
-and another right click closes it. The ruler shades each row by its
-scale, the finer the darker: single commits darkest, years lightest. A click on a
+and another right click closes it. The ruler has a lane for each level, the
+coarsest outermost: a row that opens is a dot on its level's lane, lit
+under the mouse, and opened, it stretches into a pill down its lane beside
+the rows it opened into, whose dots, darker, lie on the next lane in.
+Single commits have no dot: they open only whole, with a right click. A click on a
 row's words on the ruler, or on a stack, opens it into the stacks
 under it: a year into months, a month into days, a day into hours, an
 hour into its commits. Levels change on a double click, as a row opens into its
@@ -161,9 +164,11 @@ fading away from it. Ctrl+wheel flips the deck, and a click on a line picks
 that commit. A right click on a deck opens its commit whole in its place, down to the strip's foot,
 as in the window. A click on the deck, or on the slot's words on the ruler,
 opens the slot into the slots under it, which take its place side by side,
-with no gap, between its neighbours. On the ruler each slot is shaded by its scale,
-the finer the darker, and an open slot's name heads its slots. A click on its stretch of the ruler (away from the words
-of the slots in it, which open them) closes it. A slot or row holding a single commit doesn't open. The button
+with no gap, between its neighbours. The ruler has a lane for each level, the
+coarsest on top: a slot that opens is a dot with its words, lit under the
+mouse; opened, it stretches into a pill along its lane, named at its left,
+over the slots it opened into, whose dots, darker, lie on the lane under
+it. A double click on a pill closes it. A slot or row holding a single commit doesn't open. The button
 again glides the rows back. Closing the window turns the table back into rows before the flip,
 and opening it turns it into time again after.
 

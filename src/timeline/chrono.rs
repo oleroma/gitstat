@@ -315,8 +315,8 @@ fn holds(row: &SlotRow, time: f64) -> bool {
 
 /// An open row's band on the table's ruler: its bar's left, px from the
 /// ruler's left, and how far each level in sets it.
-pub(super) const BAND_LEFT: f32 = 2.0;
-pub(super) const BAND_INDENT: f32 = 9.0;
+pub(super) const BAND_LEFT: f32 = 0.0;
+pub(super) const BAND_INDENT: f32 = 12.0;
 
 /// Where an open row's name sits on the table's ruler, its band's top at
 /// `top`: the deeper, the lower, so nested names don't meet.
@@ -324,16 +324,21 @@ pub(super) fn band_name_y(top: f32, depth: u8) -> f32 {
     top + 10.0 + depth as f32 * 15.0
 }
 
-/// How dark a slot of `level` is shaded on the ruler: the finer the
-/// darker, single commits darkest and years lightest.
-pub fn shade(level: Level) -> f32 {
+/// The panel's ruler side by side: where its first lane is and how far
+/// apart its lanes are, a level a lane, logical px at full height.
+pub const LANE_TOP: f32 = 9.0;
+pub const LANE: f32 = 10.0;
+
+/// How dark a level's dots and pills are on a ruler: the finer, the
+/// darker.
+pub fn ink(level: Level) -> f32 {
     match level {
-        Level::Year => 0.025,
-        Level::Month => 0.05,
-        Level::Week => 0.065,
-        Level::Day => 0.08,
-        Level::Hour => 0.11,
-        Level::Each => 0.15,
+        Level::Year => 0.35,
+        Level::Month => 0.5,
+        Level::Week => 0.55,
+        Level::Day => 0.65,
+        Level::Hour => 0.8,
+        Level::Each => 0.9,
     }
 }
 
@@ -1733,7 +1738,7 @@ impl Timelines {
 
     /// The deepest open slot whose shade on the panel's ruler covers
     /// `x`, from the ruler's left: its head there closes it.
-    pub(super) fn band_at(&self, x: f32) -> Option<SlotRow> {
+    pub(super) fn band_at(&self, x: f32, depth: Option<u8>) -> Option<SlotRow> {
         let (s, _) = self.scale_on(Axis::Panel, Instant::now());
         let slots = s.slots.as_deref()?;
         let (strip, half) = (self.chrono_width, SLOT / 2.0);
@@ -1747,6 +1752,7 @@ impl Timelines {
                 let b = s.row_x(strip, newest) + half;
                 (x >= a && x <= b).then_some(slots.rows[o])
             })
+            .filter(|r| depth.is_none_or(|d| r.depth == d))
             .max_by_key(|r| r.depth)
     }
 
