@@ -126,6 +126,8 @@ fun sliceBitmap(
     density: Float,
     open: Boolean = false,
     openAbove: Boolean = false,
+    /** Ring the dot, for an open commit. */
+    ring: Boolean = open,
 ): Bitmap {
     val bmp = Bitmap.createBitmap(widthPx.coerceAtLeast(1), heightPx.coerceAtLeast(1), Bitmap.Config.ARGB_8888)
     val c = Canvas(bmp)
@@ -176,7 +178,7 @@ fun sliceBitmap(
             fill.color = bg
             c.drawCircle(cx, h / 2, r * 0.45f, fill)
         }
-        if (open) {
+        if (ring) {
             fill.style = Paint.Style.STROKE
             fill.strokeWidth = 1.5f * density
             fill.color = inks.node(tree, row)
@@ -210,8 +212,9 @@ fun gapBitmap(tree: Tree, row: Int, inks: TreeInks, widthPx: Int, heightPx: Int,
     return bmp
 }
 
+// The first lane sits far enough in that an open dot's ring (4 dp × 1.9, and its stroke) isn't cut.
 private fun sliceX(tree: Tree, l: Float, density: Float): Float =
-    7f * density + l.coerceAtMost((tree.width.coerceIn(1, MAX_LANES) - 1).toFloat()) * 12f * density
+    10f * density + l.coerceAtMost((tree.width.coerceIn(1, MAX_LANES) - 1).toFloat()) * 12f * density
 
 /** How wide [tree]'s slices are, in dp. */
-fun sliceWidthDp(tree: Tree): Float = 14f + 12f * (tree.width.coerceIn(1, MAX_LANES) - 1)
+fun sliceWidthDp(tree: Tree): Float = 20f + 12f * (tree.width.coerceIn(1, MAX_LANES) - 1)

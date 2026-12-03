@@ -119,6 +119,11 @@ private fun WidgetBody(snap: Snapshot?, signedIn: Boolean, dark: Boolean, prefs:
             RepoView(shown, dark, prefs)
             return@Column
         }
+        // The rows need no title: only signing in or the first read say anything here.
+        if (signedIn && snap != null) {
+            RowsList(snap, dark)
+            return@Column
+        }
         Row(GlanceModifier.fillMaxWidth().height(40.dp), verticalAlignment = Alignment.CenterVertically) {
             Text("gitstat", style = TextStyle(color = text, fontWeight = FontWeight.Bold, fontSize = 19.sp))
             Spacer(GlanceModifier.defaultWeight())
@@ -130,8 +135,6 @@ private fun WidgetBody(snap: Snapshot?, signedIn: Boolean, dark: Boolean, prefs:
             }
             Text(summary, style = TextStyle(color = muted, fontSize = 15.sp))
         }
-        if (snap == null || !signedIn) return@Column
-        RowsList(snap, dark)
     }
 }
 
@@ -223,7 +226,7 @@ private fun RepoView(repo: Repo, dark: Boolean, prefs: Preferences) {
             Row(GlanceModifier.fillMaxWidth().then(ground).clickable(toggle, R.drawable.widget_press).padding(horizontal = WIDGET_MARGIN.dp)) {
                 // The tree's slice for this row, and its lines carried on down past its message.
                 Column(GlanceModifier.width(sliceDp.dp).fillMaxHeight()) {
-                    val slice = sliceBitmap(tree, r, inks, bgArgb, (sliceDp * scale).toInt(), (COMMIT_DP * scale).toInt(), scale, open = true, openAbove = r > 0)
+                    val slice = sliceBitmap(tree, r, inks, bgArgb, (sliceDp * scale).toInt(), (COMMIT_DP * scale).toInt(), scale, open = true, openAbove = r > 0, ring = open)
                     Image(
                         provider = ImageProvider(slice),
                         contentDescription = null,

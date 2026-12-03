@@ -556,7 +556,8 @@ aren't on the default branch yet, and green when everything is merged.
   one card (chosen beside the button; a pinch there goes finer or
   coarser). A tap on its tree closes the row.
 - **The widget** lists a row per repo, red ones first, each with its dot,
-  name and tree as a strip, newest commit on the right, as in the tray.
+  name and tree as a strip, newest commit on the right, as in the tray,
+  with no title over them.
   A tap on a row shows that repo's tree, vertical as in the app, a
   commit per row with the first line of its message; a commit's tap
   opens the whole message with its id, author, time and size, as in the
