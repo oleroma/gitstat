@@ -24,6 +24,8 @@ It then:
 7. installs the build: an APK on the phone over adb, a Windows app with the repo's `install` hook;
 8. publishes the files as a pre-release on the `build/<n>` tag, so the phone can get them from Obtainium.
 
+A PC build runs at low priority, so a game or other work gets the CPU first. While Olex games or does other heavy work, `bash .agents/agent-light on` makes every build, in every repo, run at idle priority on half the cores with less memory, until `agent-light off`.
+
 Each repo's own steps are its hooks in `.agents/hooks/`: `quick-test`, `build`, `full-check` and, in some repos, `install`. The full checks run once before a merge, with `bash .agents/agent-check pc <branch>`. Everything a build makes stays in the repo's `build\` folder, which git ignores.
 
 ## Git Bash traps
