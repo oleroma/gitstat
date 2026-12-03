@@ -66,13 +66,13 @@ fun HealthWidget(repo: Repo, dark: Boolean) {
         for (p in h.prs) {
             item {
                 Column(GlanceModifier.fillMaxWidth().padding(vertical = 3.dp).clickable(open(p.pr.url), R.drawable.widget_press)) {
-                    Text("#${p.pr.number} ${p.pr.title}", style = TextStyle(color = text, fontSize = 13.sp, fontWeight = FontWeight.Bold), maxLines = 2)
+                    Text("#${p.pr.number} ${p.pr.title}", style = TextStyle(color = text, fontSize = 15.sp, fontWeight = FontWeight.Bold), maxLines = 2)
                     val tag = listOfNotNull(
                         if (p.pr.draft) "Draft" else "Open",
                         p.ahead?.let { "+$it commit" + if (it == 1) "" else "s" },
                         p.pr.headBranch,
                     ).joinToString(" · ")
-                    Text(tag, style = TextStyle(color = ColorProvider(if (p.pr.draft) border else green), fontSize = 11.sp), maxLines = 1)
+                    Text(tag, style = TextStyle(color = ColorProvider(if (p.pr.draft) border else green), fontSize = 13.sp), maxLines = 1)
                 }
             }
         }
@@ -91,9 +91,9 @@ fun HealthWidget(repo: Repo, dark: Boolean) {
                 if (list.isEmpty()) continue
                 item {
                     Row(GlanceModifier.padding(top = 3.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Text("●", style = TextStyle(color = ColorProvider(tones.getValue(f)), fontSize = 11.sp))
+                        Text("●", style = TextStyle(color = ColorProvider(tones.getValue(f)), fontSize = 13.sp))
                         Spacer(GlanceModifier.width(6.dp))
-                        Text("${list.size} ${f.words}", style = TextStyle(color = text, fontSize = 13.sp))
+                        Text("${list.size} ${f.words}", style = TextStyle(color = text, fontSize = 15.sp))
                     }
                 }
                 // Merged ones are done with: their names matter least.
@@ -103,7 +103,7 @@ fun HealthWidget(repo: Repo, dark: Boolean) {
                         val parts = listOfNotNull(b.name, ago(b.committedAt).takeIf { it.isNotEmpty() }, "+${b.notInMain}", b.pr?.let { "PR #${it.number}" })
                         Text(
                             parts.joinToString(" · "),
-                            style = TextStyle(color = muted, fontSize = 12.sp),
+                            style = TextStyle(color = muted, fontSize = 14.sp),
                             maxLines = 1,
                             modifier = GlanceModifier.padding(start = 16.dp).clickable(open(b.url), R.drawable.widget_press),
                         )
@@ -120,8 +120,8 @@ fun HealthWidget(repo: Repo, dark: Boolean) {
         }
         item {
             Row(GlanceModifier.fillMaxWidth()) {
-                Text("${HEALTH_DAYS}d ago", style = TextStyle(color = muted, fontSize = 11.sp), modifier = GlanceModifier.defaultWeight())
-                Text("today", style = TextStyle(color = muted, fontSize = 11.sp))
+                Text("${HEALTH_DAYS}d ago", style = TextStyle(color = muted, fontSize = 13.sp), modifier = GlanceModifier.defaultWeight())
+                Text("today", style = TextStyle(color = muted, fontSize = 13.sp))
             }
         }
         item { Line(h.activityWords()) }
@@ -135,21 +135,21 @@ fun HealthWidget(repo: Repo, dark: Boolean) {
                 Checks.PENDING -> "Checks running" to amber
                 Checks.NONE -> "No checks" to null
             }
-            Text(words, style = TextStyle(color = tone?.let { ColorProvider(it) } ?: muted, fontSize = 13.sp))
+            Text(words, style = TextStyle(color = tone?.let { ColorProvider(it) } ?: muted, fontSize = 15.sp))
         }
         ago(repo.pushedAt).takeIf { it.isNotEmpty() }?.let { item { Line("Pushed $it") } }
         if (h.behind.isNotEmpty()) {
             item {
                 Text(
                     "${branchCount(h.behind.size)} behind ${repo.defaultBranch}: " + h.behind.joinToString(", ") { "${it.name} (${it.mainAhead})" },
-                    style = TextStyle(color = ColorProvider(amber), fontSize = 12.sp),
+                    style = TextStyle(color = ColorProvider(amber), fontSize = 14.sp),
                 )
             }
         }
         item {
             Text(
                 "Open on GitHub ↗",
-                style = TextStyle(color = ColorProvider(Color(0xFF3D7BE0)), fontSize = 13.sp),
+                style = TextStyle(color = ColorProvider(Color(0xFF3D7BE0)), fontSize = 15.sp),
                 modifier = GlanceModifier.padding(vertical = 6.dp).clickable(open(repo.url), R.drawable.widget_press),
             )
         }
@@ -160,14 +160,14 @@ fun HealthWidget(repo: Repo, dark: Boolean) {
 private fun Heading(title: String) {
     Text(
         title.uppercase(),
-        style = TextStyle(color = muted, fontSize = 11.sp, fontWeight = FontWeight.Bold),
+        style = TextStyle(color = muted, fontSize = 13.sp, fontWeight = FontWeight.Bold),
         modifier = GlanceModifier.padding(top = 10.dp, bottom = 3.dp),
     )
 }
 
 @Composable
 private fun Line(words: String, indent: Boolean = false) {
-    Text(words, style = TextStyle(color = muted, fontSize = 12.sp), modifier = GlanceModifier.padding(start = if (indent) 16.dp else 0.dp))
+    Text(words, style = TextStyle(color = muted, fontSize = 14.sp), modifier = GlanceModifier.padding(start = if (indent) 16.dp else 0.dp))
 }
 
 /** The fates side by side in one rounded bar: each (count, colour), in order. */

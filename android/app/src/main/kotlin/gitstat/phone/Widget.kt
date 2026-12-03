@@ -98,10 +98,10 @@ private fun dot(h: Health) = when (h) {
     Health.UNKNOWN -> muted
 }
 
-private const val ROW_DP = 26
-private const val NAME_DP = 96
+private const val ROW_DP = 30
+private const val NAME_DP = 110
 private const val STRIP_DP = 22
-private const val COMMIT_DP = 28
+private const val COMMIT_DP = 32
 /** The most commits the repo view lists, light on the launcher's memory. */
 private const val MAX_COMMITS = 60
 
@@ -118,7 +118,7 @@ private fun WidgetBody(snap: Snapshot?, signedIn: Boolean, dark: Boolean, prefs:
             return@Column
         }
         Row(GlanceModifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Text("gitstat", style = TextStyle(color = text, fontWeight = FontWeight.Bold, fontSize = 14.sp))
+            Text("gitstat", style = TextStyle(color = text, fontWeight = FontWeight.Bold, fontSize = 16.sp))
             Spacer(GlanceModifier.defaultWeight())
             val summary = when {
                 !signedIn -> "Tap to sign in"
@@ -126,7 +126,7 @@ private fun WidgetBody(snap: Snapshot?, signedIn: Boolean, dark: Boolean, prefs:
                 snap.redCount == 0 -> "all merged"
                 else -> "${snap.redCount} not merged"
             }
-            Text(summary, style = TextStyle(color = muted, fontSize = 12.sp))
+            Text(summary, style = TextStyle(color = muted, fontSize = 14.sp))
         }
         if (snap == null || !signedIn) return@Column
         RowsList(snap, dark)
@@ -170,7 +170,7 @@ private fun RowsList(snap: Snapshot, dark: Boolean) {
                 Spacer(GlanceModifier.width(6.dp))
                 Text(
                     repo.name,
-                    style = TextStyle(color = text, fontSize = 13.sp, textAlign = TextAlign.Start),
+                    style = TextStyle(color = text, fontSize = 15.sp, textAlign = TextAlign.Start),
                     maxLines = 1,
                     modifier = GlanceModifier.width(NAME_DP.dp),
                 )
@@ -237,10 +237,10 @@ private fun RepoView(repo: Repo, dark: Boolean, prefs: Preferences) {
                 Column(GlanceModifier.defaultWeight().padding(top = 6.dp, bottom = 6.dp)) {
                     Text(
                         commit.subject,
-                        style = TextStyle(color = text, fontSize = 13.sp, fontWeight = if (open) FontWeight.Bold else FontWeight.Normal),
+                        style = TextStyle(color = text, fontSize = 15.sp, fontWeight = if (open) FontWeight.Bold else FontWeight.Normal),
                     )
                     if (commit.body.isNotEmpty()) {
-                        Text(commit.body, style = TextStyle(color = text, fontSize = 12.sp), modifier = GlanceModifier.padding(top = 2.dp))
+                        Text(commit.body, style = TextStyle(color = text, fontSize = 14.sp), modifier = GlanceModifier.padding(top = 2.dp))
                     }
                     if (open) OpenCommit(repo, r, prefs[detailKey(commit.id)])
                 }
@@ -259,14 +259,14 @@ private fun OpenCommit(repo: Repo, row: Int, detail: String?) {
     val parts = detail?.split('|', limit = 4)
     Column(GlanceModifier.fillMaxWidth().padding(top = 2.dp, end = 4.dp)) {
         val meta = commit.id.take(7) + " · " + commit.author.ifEmpty { "someone" } + " · " + WHEN.format(Instant.ofEpochSecond(commit.time))
-        Text(meta, style = TextStyle(color = muted, fontSize = 11.sp), modifier = GlanceModifier.padding(top = 2.dp))
+        Text(meta, style = TextStyle(color = muted, fontSize = 13.sp), modifier = GlanceModifier.padding(top = 2.dp))
         val size = when {
             parts == null -> "Reading…"
             parts[0] == "!" -> "Couldn't read it"
             parts[0].isNotEmpty() -> "+${parts[0]} −${parts[1]}" + (parts[2].toIntOrNull()?.let { " in $it file" + if (it == 1) "" else "s" } ?: "")
             else -> ""
         }
-        if (size.isNotEmpty()) Text(size, style = TextStyle(color = muted, fontSize = 11.sp))
+        if (size.isNotEmpty()) Text(size, style = TextStyle(color = muted, fontSize = 13.sp))
     }
 }
 
@@ -275,27 +275,27 @@ private val WHEN = DateTimeFormatter.ofPattern("EEE d MMM yyyy, HH:mm").withZone
 /** The repo view's title row: ‹, then the repo's icon and name and how it stands. */
 @Composable
 private fun RepoHeader(repo: Repo, dark: Boolean, back: androidx.glance.action.Action, title: androidx.glance.action.Action) {
-    Row(GlanceModifier.fillMaxWidth().height(28.dp).padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+    Row(GlanceModifier.fillMaxWidth().height(32.dp).padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically) {
         Box(
             GlanceModifier.width(30.dp).height(26.dp).cornerRadius(8.dp).background(chip).clickable(back, R.drawable.widget_press),
             contentAlignment = Alignment.Center,
         ) {
-            Text("‹", style = TextStyle(color = text, fontSize = 18.sp, fontWeight = FontWeight.Bold))
+            Text("‹", style = TextStyle(color = text, fontSize = 20.sp, fontWeight = FontWeight.Bold))
         }
         Spacer(GlanceModifier.width(8.dp))
-        Row(GlanceModifier.defaultWeight().height(28.dp).clickable(title, R.drawable.widget_press), verticalAlignment = Alignment.CenterVertically) {
+        Row(GlanceModifier.defaultWeight().height(32.dp).clickable(title, R.drawable.widget_press), verticalAlignment = Alignment.CenterVertically) {
             RepoMark(repo, dark)
             Spacer(GlanceModifier.width(6.dp))
             Text(
                 repo.name,
-                style = TextStyle(color = text, fontWeight = FontWeight.Bold, fontSize = 14.sp),
+                style = TextStyle(color = text, fontWeight = FontWeight.Bold, fontSize = 16.sp),
                 maxLines = 1,
                 modifier = GlanceModifier.defaultWeight(),
             )
             val unmerged = repo.branches.count { it.hanging }
             Text(
                 if (unmerged > 0) "$unmerged not merged" else "all merged",
-                style = TextStyle(color = muted, fontSize = 12.sp),
+                style = TextStyle(color = muted, fontSize = 14.sp),
             )
         }
     }
