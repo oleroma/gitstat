@@ -745,6 +745,7 @@ impl Debouncer {
             .collect();
         *self = Debouncer {
             slots,
+            order: std::mem::take(&mut self.order),
             ..Default::default()
         };
     }

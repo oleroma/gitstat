@@ -1403,13 +1403,10 @@ mod tests {
             self.until(|u| matches!(u, Update::SweepDone))
         }
 
-        /// Waits for the startup sweep to finish.
+        /// Waits for the startup sweep to finish; when it never does, says
+        /// what came instead.
         fn settle(&self) {
-            assert!(
-                self.wait_for(WAIT, |u| matches!(u, Update::SweepDone))
-                    .is_some(),
-                "startup sweep never finished"
-            );
+            self.until(|u| matches!(u, Update::SweepDone));
         }
 
         fn status(&self, repo: &str, timeout: Duration) -> Option<RepoStatus> {
