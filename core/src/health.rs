@@ -68,7 +68,6 @@ pub fn summarize(
     s
 }
 
-
 /// Days the activity chart covers.
 pub const DAYS: usize = 30;
 
@@ -112,7 +111,11 @@ impl Activity {
             "{total} commit{} in {DAYS} days, on {active} day{}{}",
             if total == 1 { "" } else { "s" },
             if active == 1 { "" } else { "s" },
-            if self.partial { " (of the commits read so far)" } else { "" }
+            if self.partial {
+                " (of the commits read so far)"
+            } else {
+                ""
+            }
         )
     }
 }
@@ -128,15 +131,33 @@ mod tests {
         assert_eq!(a.days[DAYS - 1], 2);
         assert_eq!(a.days[DAYS - 2], 1);
         assert!(a.partial);
-        assert_eq!(a.words(), "3 commits in 30 days, on 2 days (of the commits read so far)");
+        assert_eq!(
+            a.words(),
+            "3 commits in 30 days, on 2 days (of the commits read so far)"
+        );
         assert!(!Activity::of([now - 10], now, true).partial);
-        assert_eq!(Activity::of([], now, false).words(), "0 commits in 30 days, on 0 days");
+        assert_eq!(
+            Activity::of([], now, false).words(),
+            "0 commits in 30 days, on 0 days"
+        );
     }
 
     #[test]
     fn hanging_branches_come_oldest_first() {
-        let b = |name: &str, time| Branch { name: name.into(), local: true, remote: false, merged: false, time };
+        let b = |name: &str, time| Branch {
+            name: name.into(),
+            local: true,
+            remote: false,
+            merged: false,
+            time,
+        };
         let s = summarize(&[b("new", 9), b("old", 1)], |_| None);
-        assert_eq!(s.hanging.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["old", "new"]);
+        assert_eq!(
+            s.hanging
+                .iter()
+                .map(|b| b.name.as_str())
+                .collect::<Vec<_>>(),
+            ["old", "new"]
+        );
     }
 }

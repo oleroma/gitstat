@@ -43,12 +43,12 @@ class GitHubTest {
             ]},
             "open":{"nodes":[
               {"number":7,"title":"Phone app","url":"https://github.com/olex/hanging/pull/7",
-               "isDraft":true,"headRefName":"wip/phone app","isCrossRepository":false,
+               "state":"OPEN","isDraft":true,"headRefName":"wip/phone app","isCrossRepository":false,
                "updatedAt":"2026-11-03T10:00:00Z","author":{"login":"olex"},"reviewDecision":"CHANGES_REQUESTED",
                "mergeable":"CONFLICTING","reviewRequests":{"nodes":[{"requestedReviewer":{"login":"ana"}}]},
                "commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":"FAILURE"}}}]}},
               {"number":8,"title":"From a fork","url":"https://github.com/olex/hanging/pull/8",
-               "isDraft":false,"headRefName":"reused","isCrossRepository":true}
+               "state":"OPEN","isDraft":false,"headRefName":"reused","isCrossRepository":true}
             ]},
             "merged":{"nodes":[{"headRefName":"reused","headRefOid":"f1","isCrossRepository":false}]}}
         }}
@@ -199,7 +199,7 @@ class QueryTest {
             assertTrue(depth >= 0, q)
         }
         assertEquals(0, depth, q)
-        assertTrue("history(first:${GitHub.MAIN_DEPTH})" in q)
+        assertTrue("history(first:60)" in q, q)
     }
 }
 

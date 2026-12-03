@@ -638,14 +638,20 @@ folder-icon tests. They also run on Linux, where only `--once` is available.
   own; `src/notify.rs` works out and shows the notifications;
   `src/settings.rs` is the settings window.
 - `core/` is the crate the PC and the phone share: the tree layout
-  (`graph.rs`) and its commits and refs; `phone.rs` is the phone's JSON way
-  in, which `android/native` wraps for JNI (`gitstat.core.Native`). The
+  (`graph.rs`) and its commits and refs, status words (`status.rs`), repo
+  health (`health.rs`), pull request news (`news.rs`) and how pull requests
+  and commits are read from GitHub (`github.rs`). `phone.rs` and
+  `phone_github.rs` (the phone's GitHub queries and their reading) are the
+  phone's JSON way in, which `android/native` wraps for JNI
+  (`gitstat.core.Native`); the PC sends its queries through `gh`
+  (`src/github.rs`), the phone over HTTPS with its token. The
   phone's app builds that library with cargo-ndk (arm64), and its `:core`
   tests build it for the machine they run on.
 - `spec/` holds the cases the PC and the phone must agree on (tree layout,
   status text), tested on both sides; see `spec/README.md`.
-- `android/core` is the phone app's GitHub reader, model and trees (`Tree.kt`
-  lays them out through the shared core); `android/app` is its screens, widget and background
+- `android/core` is the phone app's model, GitHub transport and clones
+  (`GitHub.kt` sends the core's queries, `Tree.kt` lays trees out through the
+  core, `Local.kt` reads clones with JGit); `android/app` is its screens, widget and background
   refresh.
 - `src/config.rs` reads and writes `config.json`. `src/autostart.rs` adds or
   removes gitstat under

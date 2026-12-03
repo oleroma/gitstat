@@ -100,4 +100,3 @@ impl Refs {
         gone_or_moved.chain(added).chain(head)
     }
 }
-

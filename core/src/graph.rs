@@ -600,7 +600,11 @@ mod tests {
     fn lays_out_the_shared_spec_cases() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../spec/tree");
         let bless = std::env::var_os("GITSTAT_BLESS").is_some();
-        let mut cases: Vec<_> = std::fs::read_dir(&dir).expect("spec/tree").flatten().map(|e| e.path()).collect();
+        let mut cases: Vec<_> = std::fs::read_dir(&dir)
+            .expect("spec/tree")
+            .flatten()
+            .map(|e| e.path())
+            .collect();
         cases.sort();
         assert!(!cases.is_empty());
         for path in cases {
@@ -630,7 +634,8 @@ mod tests {
         ctx.refs.insert(tip, Ref::Local(default.to_string()));
         for (name, id) in branches {
             if name != default {
-                ctx.refs.insert(id.as_str().unwrap(), Ref::Local(name.clone()));
+                ctx.refs
+                    .insert(id.as_str().unwrap(), Ref::Local(name.clone()));
             }
         }
         let commits: Vec<Commit> = case["commits"]
@@ -638,7 +643,12 @@ mod tests {
             .unwrap()
             .iter()
             .map(|c| {
-                let parents: Vec<&str> = c["parents"].as_array().unwrap().iter().map(|p| p.as_str().unwrap()).collect();
+                let parents: Vec<&str> = c["parents"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|p| p.as_str().unwrap())
+                    .collect();
                 super::tests::c(c["id"].as_str().unwrap(), &parents)
             })
             .collect();

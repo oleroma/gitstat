@@ -1,5 +1,6 @@
 package gitstat.core
 
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
@@ -74,11 +75,22 @@ class GitHub(private val post: (query: String) -> String) {
     }
 
     private fun details(batch: List<Repo>): List<Repo> {
-        val data = ask(detailsQuery(batch))
+        val reply = JSON.decodeFromString<Details>(Native.details(batchJson(batch, url = true), post(detailsQuery(batch))))
+        reply.error?.let { throw GitHubException(it) }
         return batch.mapIndexed { i, repo ->
-            val o = data["r$i"] as? JsonObject
-                ?: return@mapIndexed repo.copy(problem = "GitHub returned nothing for this repo")
-            parseDetails(repo, o)
+            val r = reply.repos.getOrNull(i) ?: return@mapIndexed repo.copy(problem = "GitHub returned nothing for this repo")
+            if (r.problem != null) return@mapIndexed repo.copy(problem = r.problem)
+            repo.copy(
+                pushedAt = r.pushedAt ?: repo.pushedAt,
+                icon = r.icon,
+                defaultTip = r.defaultTip,
+                commits = r.commits,
+                checks = r.checks,
+                branches = r.branches,
+                branchCount = r.branchCount,
+                openPrs = r.openPrs,
+                problem = null,
+            )
         }
     }
 
@@ -93,10 +105,14 @@ class GitHub(private val post: (query: String) -> String) {
     fun more(repo: Repo): Repo {
         val roots = openEnds(repo.commits).take(MORE_ROOTS)
         if (roots.isEmpty()) return repo
-        val data = ask(moreQuery(repo, roots))
+        val input = buildJsonObject {
+            put("slug", repo.slug)
+            put("roots", JsonArray(roots.map { JsonPrimitive(it) }))
+        }.toString()
+        val reply = JSON.decodeFromString<More>(Native.more(post(Native.moreQuery(input)), roots.size))
+        reply.error?.let { throw GitHubException(it) }
         val have = repo.commits.mapTo(HashSet()) { it.id }
-        val added = mutableListOf<Commit>()
-        roots.indices.forEach { i -> commitsOf(data.obj("repository").obj("h$i").obj("history"), have, added) }
+        val added = reply.commits.filter { it.id !in have }
         return if (added.isEmpty()) repo else repo.copy(commits = Tree.order(repo.commits + added))
     }
 
@@ -130,21 +146,11 @@ class GitHub(private val post: (query: String) -> String) {
     }
 
     companion object {
-        /** Repos per details query; each repo reads up to [MAX_BRANCHES] compared branches. */
+        /** Repos per details query; each repo reads up to 30 compared branches (see `core/src/phone_github.rs`). */
         const val BATCH = 5
-        const val MAX_BRANCHES = 30
-        /** Commits read from the default branch, and from each other branch, for the trees. */
-        const val MAIN_DEPTH = 60
-        const val BRANCH_DEPTH = 25
-        /** Commits read from the first open end when scrolling asks for more, and from each other one. */
-        const val MORE_DEPTH = 100
-        const val MORE_OTHER_DEPTH = 30
+        /** Open ends read from when scrolling asks for more. */
         const val MORE_ROOTS = 8
-        const val MAX_OPEN = 30
-        const val MAX_MERGED = 50
         const val MAX_REPO_PAGES = 10
-        /** Larger repo icons are left out; the PC refuses ones over 1 MB, but these ride in every read. */
-        const val MAX_ICON_BYTES = 64 * 1024
         private val SLUG = Regex("^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
         private val JSON = Json { ignoreUnknownKeys = true }
 
@@ -158,37 +164,6 @@ class GitHub(private val post: (query: String) -> String) {
         }
 
         /**
-         * One query for [batch]. Each branch is compared with the default branch through
-         * `Ref.compare(headRef:)`, whose base is the branch and head the default branch: so
-         * `behindBy` counts the branch's commits the default branch doesn't have, and `aheadBy`
-         * the default branch's commits the branch doesn't have.
-         */
-        fun detailsQuery(batch: List<Repo>): String = buildString {
-            append("query{")
-            batch.forEachIndexed { i, r ->
-                append("r$i:repository(owner:${quote(r.owner)},name:${quote(r.name)}){pushedAt ")
-                append("defaultBranchRef{target{oid ...on Commit{statusCheckRollup{state} ")
-                append("history(first:$MAIN_DEPTH){nodes{$COMMIT}}}}} ")
-                append("refs(refPrefix:\"refs/heads/\",first:$MAX_BRANCHES,")
-                append("orderBy:{field:TAG_COMMIT_DATE,direction:DESC}){totalCount ")
-                append("nodes{name target{oid ...on Commit{committedDate ")
-                append("history(first:$BRANCH_DEPTH){nodes{$COMMIT}}}} ")
-                append("compare(headRef:${quote(r.defaultBranch)}){aheadBy behindBy}}} ")
-                append("open:pullRequests(states:OPEN,first:$MAX_OPEN,")
-                append("orderBy:{field:UPDATED_AT,direction:DESC})")
-                append("{nodes{number title url isDraft headRefName headRefOid isCrossRepository updatedAt author{login} ")
-                append("reviewDecision mergeable reviewRequests(first:20){nodes{requestedReviewer{...on User{login}}}} ")
-                append("commits(last:1){nodes{commit{statusCheckRollup{state}}}}}} ")
-                append("merged:pullRequests(states:MERGED,first:$MAX_MERGED,")
-                append("orderBy:{field:UPDATED_AT,direction:DESC})")
-                append("{nodes{headRefName headRefOid isCrossRepository}} ")
-                append("icon:object(expression:\"HEAD:.gitstat/icon.svg\"){...on Blob{text byteSize isBinary}}")
-                append("} ")
-            }
-            append("}")
-        }
-
-        /**
          * A message's subject: its first line, whole. (GitHub's messageHeadline cuts a long one
          * at about 70 chars with "…" and starts messageBody with the rest, so the message is
          * read whole and split here.)
@@ -198,10 +173,18 @@ class GitHub(private val post: (query: String) -> String) {
         /** A message's body: what follows its first line, trimmed. */
         fun bodyOf(message: String): String = message.trim().substringAfter('\n', "").trim().take(MAX_BODY)
 
-        /** The most of a commit's message body kept in the snapshot, chars. */
-        private const val MAX_BODY = 4_000
+        /** The query for [batch], built by the core. */
+        fun detailsQuery(batch: List<Repo>): String = Native.detailsQuery(batchJson(batch, url = false))
 
-        private const val COMMIT = "oid committedDate message author{name} parents(first:3){nodes{oid}}"
+        /** [batch] as the core reads it: `[[slug, (url,) default branch], ...]`. */
+        private fun batchJson(batch: List<Repo>, url: Boolean): String = JsonArray(
+            batch.map { r ->
+                JsonArray(listOfNotNull(r.slug, r.url.takeIf { url }, r.defaultBranch).map { JsonPrimitive(it) })
+            },
+        ).toString()
+
+        /** The most of a commit's message body kept in the snapshot, chars (as the core keeps). */
+        private const val MAX_BODY = 4_000
 
         /**
          * The parents not read yet of [commits] (newest first), oldest first: the oldest is where
@@ -212,32 +195,6 @@ class GitHub(private val post: (query: String) -> String) {
             val ends = LinkedHashSet<String>()
             for (c in commits.asReversed()) for (p in c.parents) if (p !in ids) ends += p
             return ends.toList()
-        }
-
-        fun moreQuery(repo: Repo, roots: List<String>): String = buildString {
-            append("query{repository(owner:${quote(repo.owner)},name:${quote(repo.name)}){")
-            roots.forEachIndexed { i, id ->
-                val depth = if (i == 0) MORE_DEPTH else MORE_OTHER_DEPTH
-                append("h$i:object(oid:${quote(id)}){...on Commit{history(first:$depth){nodes{$COMMIT}}}} ")
-            }
-            append("}}")
-        }
-
-        /** Adds [history]'s commits not in [seen] to [into]. */
-        private fun commitsOf(history: JsonObject, seen: MutableSet<String>, into: MutableList<Commit>) {
-            for (c in history.arr("nodes")) {
-                val n = c as? JsonObject ?: continue
-                val id = n.str("oid") ?: continue
-                if (!seen.add(id)) continue
-                into += Commit(
-                    id = id,
-                    parents = n.obj("parents").arr("nodes").mapNotNull { (it as? JsonObject)?.str("oid") },
-                    time = n.str("committedDate")?.let { seconds(it) } ?: 0,
-                    subject = subjectOf(n.str("message") ?: ""),
-                    author = n.obj("author").str("name") ?: "",
-                    body = bodyOf(n.str("message") ?: ""),
-                )
-            }
         }
 
         /**
@@ -265,93 +222,6 @@ class GitHub(private val post: (query: String) -> String) {
 
         /** A GraphQL string literal: JSON's escaping is GraphQL's. */
         fun quote(s: String): String = JsonPrimitive(s).toString()
-
-        /** A status rollup's state as [Checks]. */
-        fun checksOf(state: String?): Checks = when (state) {
-            "SUCCESS" -> Checks.PASSING
-            "FAILURE", "ERROR" -> Checks.FAILING
-            "PENDING", "EXPECTED" -> Checks.PENDING
-            else -> Checks.NONE
-        }
-
-        fun parseDetails(repo: Repo, o: JsonObject): Repo {
-            val checks = checksOf(o.obj("defaultBranchRef").obj("target").obj("statusCheckRollup").str("state"))
-            val open = o.obj("open").arr("nodes").mapNotNull { it as? JsonObject }
-                .filter { !it.bool("isCrossRepository") }
-                .mapNotNull { p ->
-                    Pr(
-                        number = p.int("number") ?: return@mapNotNull null,
-                        title = p.str("title") ?: "",
-                        url = p.str("url") ?: return@mapNotNull null,
-                        draft = p.bool("isDraft"),
-                        headBranch = p.str("headRefName") ?: "",
-                        author = p.obj("author").str("login") ?: "",
-                        updatedAt = p.str("updatedAt") ?: "",
-                        review = when (p.str("reviewDecision")) {
-                            "APPROVED" -> Review.APPROVED
-                            "CHANGES_REQUESTED" -> Review.CHANGES_REQUESTED
-                            "REVIEW_REQUIRED" -> Review.REQUIRED
-                            else -> Review.NONE
-                        }.name,
-                        reviewers = p.obj("reviewRequests").arr("nodes").mapNotNull {
-                            (it as? JsonObject)?.obj("requestedReviewer")?.str("login")
-                        },
-                        checks = checksOf(
-                            (p.obj("commits").arr("nodes").firstOrNull() as? JsonObject)
-                                ?.obj("commit")?.obj("statusCheckRollup")?.str("state"),
-                        ).name,
-                        conflicts = p.str("mergeable") == "CONFLICTING",
-                        head = p.str("headRefOid") ?: "",
-                    )
-                }
-            val mergedTips = o.obj("merged").arr("nodes").mapNotNull { it as? JsonObject }
-                .filter { !it.bool("isCrossRepository") }
-                .mapNotNull { p -> p.str("headRefName")?.let { it to (p.str("headRefOid") ?: "") } }
-                .toSet()
-            val refs = o.obj("refs")
-            val branches = refs.arr("nodes").mapNotNull { it as? JsonObject }.mapNotNull { b ->
-                val name = b.str("name") ?: return@mapNotNull null
-                if (name == repo.defaultBranch) return@mapNotNull null
-                val cmp = b.obj("compare")
-                val target = b.obj("target")
-                val oid = target.str("oid") ?: ""
-                Branch(
-                    name = name,
-                    url = "${repo.url}/tree/${name.split('/').joinToString("/") { encode(it) }}",
-                    notInMain = cmp.int("behindBy") ?: 0,
-                    mainAhead = cmp.int("aheadBy") ?: 0,
-                    committedAt = target.str("committedDate") ?: "",
-                    pr = open.firstOrNull { it.headBranch == name },
-                    mergedByPr = oid.isNotEmpty() && (name to oid) in mergedTips,
-                    tip = oid,
-                )
-            }
-            val seen = HashSet<String>()
-            val commits = mutableListOf<Commit>()
-            val histories = listOf(o.obj("defaultBranchRef").obj("target")) +
-                refs.arr("nodes").mapNotNull { (it as? JsonObject)?.obj("target") }
-            for (t in histories) commitsOf(t.obj("history"), seen, commits)
-            val iconBlob = o.obj("icon")
-            val icon = iconBlob.str("text")?.takeIf {
-                !iconBlob.bool("isBinary") && (iconBlob.int("byteSize") ?: 0) <= MAX_ICON_BYTES
-            }
-            return repo.copy(
-                pushedAt = o.str("pushedAt") ?: repo.pushedAt,
-                icon = icon,
-                defaultTip = o.obj("defaultBranchRef").obj("target").str("oid") ?: "",
-                commits = Tree.order(commits),
-                checks = checks.name,
-                branches = branches,
-                branchCount = refs.int("totalCount") ?: (branches.size + 1),
-                openPrs = open,
-                problem = null,
-            )
-        }
-
-        private fun seconds(iso: String): Long? =
-            runCatching { java.time.Instant.parse(iso).epochSecond }.getOrNull()
-
-        private fun encode(s: String) = java.net.URLEncoder.encode(s, "UTF-8").replace("+", "%20")
 
         /** The real transport: an HTTPS POST to GitHub's GraphQL endpoint with [token]. */
         fun https(token: String): (String) -> String = { query ->
@@ -405,6 +275,28 @@ class GitHubException(
     /** GitHub couldn't be reached at all, such as with no connection. */
     val offline: Boolean = false,
 ) : Exception(message)
+
+/** What the core read from a details query's answer (`core/src/phone_github.rs` `details_json`). */
+@Serializable
+private class Details(val error: String? = null, val repos: List<Read> = emptyList())
+
+/** One repo of [Details], named as [Repo] names its parts. */
+@Serializable
+private class Read(
+    val problem: String? = null,
+    val pushedAt: String? = null,
+    val icon: String? = null,
+    val defaultTip: String = "",
+    val commits: List<Commit> = emptyList(),
+    val checks: String = Checks.NONE.name,
+    val branches: List<Branch> = emptyList(),
+    val branchCount: Int = 0,
+    val openPrs: List<Pr> = emptyList(),
+)
+
+/** What the core read from a more query's answer (`more_json`). */
+@Serializable
+private class More(val error: String? = null, val commits: List<Commit> = emptyList())
 
 private val EMPTY = JsonObject(emptyMap())
 

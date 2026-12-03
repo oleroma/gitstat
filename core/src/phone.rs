@@ -29,7 +29,8 @@ pub fn layout_json(input: &str) -> Result<String, String> {
     for t in v["tips"].as_array().ok_or("no tips")? {
         let id = t[0].as_str().ok_or("bad tip")?;
         for name in t[1].as_array().ok_or("bad tip")? {
-            ctx.refs.insert(id, Ref::Local(name.as_str().ok_or("bad tip")?.to_string()));
+            ctx.refs
+                .insert(id, Ref::Local(name.as_str().ok_or("bad tip")?.to_string()));
         }
     }
     let commits = v["commits"]
@@ -74,7 +75,10 @@ pub fn layout_json(input: &str) -> Result<String, String> {
         edges.push(e.parent.map_or(none, |p| p.1 as i64));
         edges.push(i64::from(e.first));
     }
-    Ok(json!({ "width": l.width.max(1), "branches": l.branches, "nodes": nodes, "edges": edges }).to_string())
+    Ok(
+        json!({ "width": l.width.max(1), "branches": l.branches, "nodes": nodes, "edges": edges })
+            .to_string(),
+    )
 }
 
 /// A clone's state in words, as the PC writes it: input `{"ahead", "behind", "dirty",
@@ -83,7 +87,9 @@ pub fn layout_json(input: &str) -> Result<String, String> {
 pub fn status_json(input: &str) -> Result<String, String> {
     let v: Value = serde_json::from_str(input).map_err(|e| e.to_string())?;
     let n = |k: &str| v[k].as_u64().unwrap_or(0) as u32;
-    let unpushed: Vec<&str> = v["unpushed"].as_array().map_or(Vec::new(), |a| a.iter().filter_map(Value::as_str).collect());
+    let unpushed: Vec<&str> = v["unpushed"]
+        .as_array()
+        .map_or(Vec::new(), |a| a.iter().filter_map(Value::as_str).collect());
     let state = crate::status::State {
         ahead: n("ahead"),
         behind: n("behind"),
@@ -95,7 +101,10 @@ pub fn status_json(input: &str) -> Result<String, String> {
         unpushed,
         stashes: n("stashes"),
     };
-    Ok(json!({ "label": state.label(), "synced": state.is_synced(), "tone": state.tone().name() }).to_string())
+    Ok(
+        json!({ "label": state.label(), "synced": state.is_synced(), "tone": state.tone().name() })
+            .to_string(),
+    )
 }
 
 /// A repo's health, as the PC's health view works it out: input `{"now", "complete",
@@ -108,7 +117,11 @@ pub fn health_json(input: &str) -> Result<String, String> {
     use std::collections::HashMap;
     let v: Value = serde_json::from_str(input).map_err(|e| e.to_string())?;
     let now = v["now"].as_i64().ok_or("no now")?;
-    let times = v["times"].as_array().ok_or("no times")?.iter().filter_map(Value::as_i64);
+    let times = v["times"]
+        .as_array()
+        .ok_or("no times")?
+        .iter()
+        .filter_map(Value::as_i64);
     let activity = Activity::of(times, now, v["complete"].as_bool().unwrap_or(false));
     let mut prs = HashMap::new();
     let branches: Vec<Branch> = v["branches"]
@@ -213,8 +226,14 @@ mod tests {
 
     #[test]
     fn words_a_clones_state() {
-        let out = status_json(r#"{"ahead":2,"behind":1,"dirty":true,"has_upstream":true,"unpushed":[],"stashes":0}"#).unwrap();
-        assert_eq!(out, r#"{"label":"⬆2 ⬇1 diverged dirty","synced":false,"tone":"red"}"#);
+        let out = status_json(
+            r#"{"ahead":2,"behind":1,"dirty":true,"has_upstream":true,"unpushed":[],"stashes":0}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            out,
+            r#"{"label":"⬆2 ⬇1 diverged dirty","synced":false,"tone":"red"}"#
+        );
     }
 
     #[test]
@@ -231,7 +250,10 @@ mod tests {
         assert_eq!(v["hanging"], json!(["b", "a"]));
         assert_eq!(v["in_review"], json!(["c"]));
         assert_eq!(v["merged"], json!(["d"]));
-        assert_eq!(v["words"], "1 commit in 30 days, on 1 day (of the commits read so far)");
+        assert_eq!(
+            v["words"],
+            "1 commit in 30 days, on 1 day (of the commits read so far)"
+        );
     }
 
     #[test]

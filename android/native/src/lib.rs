@@ -1,19 +1,30 @@
 //! `gitstat.core.Native` for the phone (and for the phone's tests on the PC or in the cloud):
-//! the shared core's tree layout, status words, health and news, JSON in and out (see `gitstat_core::phone`).
+//! the shared core's tree layout, status words, health, news and GitHub reader, JSON in and out (see `gitstat_core::phone`).
 
 use jni::JNIEnv;
 use jni::objects::{JClass, JString};
-use jni::sys::jstring;
+use jni::sys::{jint, jstring};
 
 /// Calls `f` on a Java string and hands back its answer, or throws a Java
 /// `IllegalArgumentException` when the input is bad.
 fn call(env: &mut JNIEnv, input: JString, f: fn(&str) -> Result<String, String>) -> jstring {
+    call_with(env, input, f)
+}
+
+/// [`call`] for a closure.
+fn call_with(
+    env: &mut JNIEnv,
+    input: JString,
+    f: impl FnOnce(&str) -> Result<String, String>,
+) -> jstring {
     let input: String = match env.get_string(&input) {
         Ok(s) => s.into(),
         Err(_) => return std::ptr::null_mut(),
     };
     match f(&input) {
-        Ok(out) => env.new_string(out).map_or(std::ptr::null_mut(), |s| s.into_raw()),
+        Ok(out) => env
+            .new_string(out)
+            .map_or(std::ptr::null_mut(), |s| s.into_raw()),
         Err(e) => {
             let _ = env.throw_new("java/lang/IllegalArgumentException", e);
             std::ptr::null_mut()
@@ -59,4 +70,54 @@ pub extern "system" fn Java_gitstat_core_Native_news<'a>(
     input: JString<'a>,
 ) -> jstring {
     call(&mut env, input, gitstat_core::phone::news_json)
+}
+
+/// `Native.detailsQuery(repos)`: the query reading a batch of repos.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_gitstat_core_Native_detailsQuery<'a>(
+    mut env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    input: JString<'a>,
+) -> jstring {
+    call(&mut env, input, gitstat_core::phone_github::details_query)
+}
+
+/// `Native.details(repos, response)`: the repos read from GitHub's answer.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_gitstat_core_Native_details<'a>(
+    mut env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    repos: JString<'a>,
+    response: JString<'a>,
+) -> jstring {
+    let Ok(response) = env.get_string(&response).map(String::from) else {
+        return std::ptr::null_mut();
+    };
+    call_with(&mut env, repos, |repos| {
+        gitstat_core::phone_github::details_json(repos, &response)
+    })
+}
+
+/// `Native.moreQuery(input)`: the query reading older history.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_gitstat_core_Native_moreQuery<'a>(
+    mut env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    input: JString<'a>,
+) -> jstring {
+    call(&mut env, input, gitstat_core::phone_github::more_query)
+}
+
+/// `Native.more(response, count)`: the older commits read from GitHub's answer.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_gitstat_core_Native_more<'a>(
+    mut env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    response: JString<'a>,
+    count: jint,
+) -> jstring {
+    let count = usize::try_from(count).unwrap_or(0);
+    call_with(&mut env, response, |r| {
+        Ok(gitstat_core::phone_github::more_json(r, count))
+    })
 }

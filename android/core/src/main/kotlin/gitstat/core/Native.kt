@@ -24,4 +24,20 @@ object Native {
     /** The pull requests with news, of `gitstat_core::phone::news_json`: JSON in, JSON out. */
     @JvmStatic
     external fun news(input: String): String
+
+    /** The query reading a batch of repos, of `gitstat_core::phone_github::details_query`. */
+    @JvmStatic
+    external fun detailsQuery(repos: String): String
+
+    /** The repos read from GitHub's [response], of `gitstat_core::phone_github::details_json`. */
+    @JvmStatic
+    external fun details(repos: String, response: String): String
+
+    /** The query reading older history, of `gitstat_core::phone_github::more_query`. */
+    @JvmStatic
+    external fun moreQuery(input: String): String
+
+    /** The older commits read from GitHub's [response], of `gitstat_core::phone_github::more_json`. */
+    @JvmStatic
+    external fun more(response: String, count: Int): String
 }

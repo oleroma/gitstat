@@ -48,7 +48,8 @@ pub fn pr_news(want: Wanted, old: &[PrFacts], new: &[PrFacts]) -> Vec<(u64, PrNe
     let mut out = Vec::new();
     for pr in new.iter().filter(|p| p.open) {
         let was = old.iter().find(|b| b.number == pr.number);
-        let what = if want.review && pr.review_requested && !was.is_some_and(|b| b.review_requested) {
+        let what = if want.review && pr.review_requested && !was.is_some_and(|b| b.review_requested)
+        {
             PrNews::ReviewAsked
         } else if want.opened && was.is_none() && pr.number > newest {
             PrNews::Opened
@@ -71,26 +72,49 @@ mod tests {
     use super::*;
 
     fn pr(number: u64, review: bool, failing: bool, head: &str) -> PrFacts<'_> {
-        PrFacts { number, open: true, review_requested: review, checks_failing: failing, head }
+        PrFacts {
+            number,
+            open: true,
+            review_requested: review,
+            checks_failing: failing,
+            head,
+        }
     }
 
-    const ALL: Wanted = Wanted { review: true, opened: true, checks: true };
+    const ALL: Wanted = Wanted {
+        review: true,
+        opened: true,
+        checks: true,
+    };
 
     #[test]
     fn an_old_pull_request_updated_into_the_list_isnt_new() {
         let old = [pr(5, false, false, "a")];
-        assert_eq!(pr_news(ALL, &old, &[pr(3, false, false, "x"), pr(6, false, false, "b")]), [(6, PrNews::Opened)]);
+        assert_eq!(
+            pr_news(
+                ALL,
+                &old,
+                &[pr(3, false, false, "x"), pr(6, false, false, "b")]
+            ),
+            [(6, PrNews::Opened)]
+        );
     }
 
     #[test]
     fn failing_again_on_the_same_commit_is_told_once() {
         let old = [pr(5, false, true, "a")];
         assert!(pr_news(ALL, &old, &[pr(5, false, true, "a")]).is_empty());
-        assert_eq!(pr_news(ALL, &old, &[pr(5, false, true, "b")]), [(5, PrNews::ChecksFailed)]);
+        assert_eq!(
+            pr_news(ALL, &old, &[pr(5, false, true, "b")]),
+            [(5, PrNews::ChecksFailed)]
+        );
     }
 
     #[test]
     fn a_review_asked_comes_first() {
-        assert_eq!(pr_news(ALL, &[], &[pr(1, true, true, "a")]), [(1, PrNews::ReviewAsked)]);
+        assert_eq!(
+            pr_news(ALL, &[], &[pr(1, true, true, "a")]),
+            [(1, PrNews::ReviewAsked)]
+        );
     }
 }
