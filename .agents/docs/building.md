@@ -1,0 +1,35 @@
+# How builds run on Windows
+
+Every repo builds the same way. This page is the shared part; each repo's README says which tools it needs and what it builds.
+
+## Git Bash
+All the build scripts are bash scripts, and on the PC they run in **Git Bash** (it comes with [Git for Windows](https://gitforwindows.org/)), not in cmd or PowerShell. A Claude Code session on the PC uses Git Bash as its shell too. A script that needs a Windows tool calls it from there, such as `cmd //c build.cmd` or `powershell.exe`.
+
+## Running a build
+Open Git Bash in the repo's folder (`D:\dev\<repo>`) and run:
+
+```
+bash .agents/agent-build pc <branch>
+```
+
+It needs Git for Windows, the GitHub CLI (`gh`) signed in, and the repo's own tools on the `PATH`. Agents run it the same way, in a Remote Control session on the PC. One build at a time runs across all repos (`D:\dev\.build-lock`).
+
+It then:
+1. checks out `<branch>` in `D:\dev\<repo>` (it stops if tracked files have changes) and runs from a copy of the scripts in `build/run/`;
+2. opens a Git Bash window in front that shows the build live; Ctrl+C there cancels it;
+3. runs the repo's quick tests (`.agents/hooks/quick-test`);
+4. takes the next build number and pushes it as a `build/<n>` tag;
+5. builds with `.agents/hooks/build`;
+6. puts the newest build files in `build\` and keeps the last 4 builds in `build\builds\<version>-<commit>\`;
+7. installs the build: an APK on the phone over adb, a Windows app with the repo's `install` hook;
+8. publishes the files as a pre-release on the `build/<n>` tag, so the phone can get them from Obtainium.
+
+Each repo's own steps are its hooks in `.agents/hooks/`: `quick-test`, `build`, `full-check` and, in some repos, `install`. The full checks run once before a merge, with `bash .agents/agent-check pc <branch>`. Everything a build makes stays in the repo's `build\` folder, which git ignores.
+
+## Git Bash traps
+- Git Bash turns arguments that look like Unix paths into Windows paths. Set `MSYS_NO_PATHCONV=1` for adb paths such as `/sdcard`, and write `cmd //c` instead of `cmd /c`.
+- Use relative paths for tools' variables (the Rust repos set `CARGO_TARGET_DIR=build/target`), and `cygpath -w` where a Windows tool needs a full path.
+- Tools come from the `PATH` and their standard variables (`JAVA_HOME`, `ANDROID_HOME`), never a hardcoded path. A tool installed by hand goes in `D:\tools`.
+
+## When the PC is off
+The build waits for the PC. Only when Olex asks, it runs on GitHub instead (`agent-build ci`, the `fallback.yml` workflow), or in the cloud session itself for repos that can (`agent-build cloud`). Both publish the same pre-release.
