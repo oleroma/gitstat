@@ -536,7 +536,7 @@ aren't on the default branch yet, and green when everything is merged.
   the picked commit in front with its card, the rest set back behind it,
   as on the PC. The open card stays in place with three commits above it
   and at least three below (a long one is cut there); tap it to see the
-  commit on its own, whole. Drag up or down to flip through it, and swipe
+  commit on its own, whole (a tap anywhere but its buttons goes back). Drag up or down to flip through it, and swipe
   sideways to the row's next card, older to the left. The repo's name rides just past its
   newest commit. Drag sideways to pan, pinch to zoom about the
   point between your fingers, down to a second a card wide. The button
@@ -547,8 +547,9 @@ aren't on the default branch yet, and green when everything is merged.
 - **The widget** lists a row per repo, red ones first, each with its dot,
   name and tree as a strip, newest commit on the right, as in the tray.
   A tap on a row shows that repo's tree, vertical as in the app, a
-  commit per row; a commit's tap opens it on its own, and a tap on the
-  repo's icon and name at the top goes back to the rows.
+  commit per row; a commit's tap opens its whole card under it, as in
+  the app's vertical view, and a tap on the repo's icon and name at the
+  top goes back to the rows.
 - **In the background** it refreshes every 15 minutes while online and
   notifies when a repo turns red, naming the branches that aren't merged.
 

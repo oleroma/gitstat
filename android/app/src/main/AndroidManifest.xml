@@ -23,13 +23,6 @@
             </intent-filter>
         </activity>
 
-        <activity
-            android:name=".CommitActivity"
-            android:exported="false"
-            android:excludeFromRecents="true"
-            android:taskAffinity=""
-            android:theme="@style/Theme.Gitstat" />
-
         <receiver
             android:name=".GitstatWidgetReceiver"
             android:exported="true"
