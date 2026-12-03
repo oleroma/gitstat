@@ -29,7 +29,7 @@ pub(super) fn moment(g: &RepoGraph, row: usize) -> f64 {
 /// Logical px the time ruler under the panel's top bar takes: a tier of
 /// coarse labels (the month or year), a tier of fine ones, and a band
 /// showing where the open rows' commits fall.
-pub const RULER: f32 = 48.0;
+pub const RULER: f32 = 58.0;
 /// How long after a zoom from a tree the next one keeps its commit.
 const PIVOT_HOLD: Duration = Duration::from_millis(900);
 /// How long the mark of the time a zoom keeps put stays on the ruler.
@@ -361,8 +361,15 @@ pub(super) fn ruler_height(s: &Scale) -> f32 {
 /// How far in from its card's ends a slot's dots spread.
 const SPREAD_IN: f32 = 14.0;
 
+/// The cell beside the panel's ruler: its buttons' height, the first's
+/// top, the gap between them, and the top of the words under them.
+pub const BUTTON: f32 = 15.0;
+pub const CELL_TOP: f32 = 4.0;
+pub const CELL_GAP: f32 = 3.0;
+pub const CELL_WORDS: f32 = CELL_TOP + 2.0 * (BUTTON + CELL_GAP);
+
 /// Side by side, the ruler keeps room for the layout buttons beside it.
-const RULER_SIDE_MIN: f32 = 48.0;
+const RULER_SIDE_MIN: f32 = RULER;
 
 /// How dark a level's dots and pills are on a ruler: the finer, the
 /// darker.
@@ -401,15 +408,6 @@ pub fn inner(level: Level) -> Option<Level> {
         Level::Each => None,
     }
 }
-
-/// The table's levels, finest first: the panel's but the week.
-pub const TABLE_LEVELS: [Level; 5] = [
-    Level::Each,
-    Level::Hour,
-    Level::Day,
-    Level::Month,
-    Level::Year,
-];
 
 /// The layout a change of layout leaves: its slots (None: in time), its
 /// pan, and how far the change has come.

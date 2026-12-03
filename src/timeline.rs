@@ -1821,70 +1821,43 @@ impl Timelines {
             t: open,
             height,
         };
-        // Beside the trees, under what is in view: how they are laid out,
-        // in time or side by side, and side by side, a card for each
-        // commit, hour, day, week, month or year.
+        // Beside the trees, under what is in view: two controls, shaped
+        // as buttons and lit under the mouse: in time or side by side,
+        // and to either end of the timeline.
         let layout = t.layout(Axis::Panel);
         let chips_left = t.chrono_width + 10.0;
-        let chip = |key: &str, words: &'static str, on: bool| {
-            div()
-                .id(gpui::ElementId::Name(format!("chrono-layout-{key}").into()))
-                .cursor_pointer()
-                .text_color(if on { p.text } else { p.muted })
-                .when(on, |d| d.font_weight(gpui::FontWeight::SEMIBOLD))
-                .hover(|d| d.text_color(p.text))
-                .child(words)
-                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        };
-        // One toggle, either word of it: in time, or side by side.
-        let modes = div().flex().gap(px(5.0)).children(
+        let modes = segmented(
+            "chrono-mode",
             [
-                ("timeline", "timeline", layout.is_none()),
-                ("side", "side by side", layout.is_some()),
-            ]
-            .into_iter()
-            .map(|(key, words, on)| {
-                let toggle = this.clone();
-                chip(key, words, on).on_click(move |_, _, cx| {
-                    toggle.update(cx, |t, cx| t.toggle_side(Axis::Panel, cx));
-                })
-            }),
-        );
-        // To either end of the timeline.
-        let ends = div().flex().gap(px(8.0)).children(
-            [("oldest", "⇤ oldest", true), ("newest", "newest ⇥", false)]
-                .into_iter()
-                .map(|(key, words, oldest)| {
-                    let seek = this.clone();
-                    chip(key, words, false).on_click(move |_, _, cx| {
-                        seek.update(cx, |t, cx| t.seek_end(Axis::Panel, oldest, cx));
-                    })
-                }),
-        );
-        let levels = layout.map(|layout| {
-            div()
-                .flex()
-                .gap(px(5.0))
-                .children(chrono::Level::ALL.into_iter().map(|to| {
-                    let pick = this.clone();
-                    chip(to.name(), to.name(), to == layout).on_click(move |_, _, cx| {
-                        pick.update(cx, |t, cx| t.set_layout(Axis::Panel, Some(to), cx));
-                    })
-                }))
+                ("timeline", layout.is_none()),
+                ("side by side", layout.is_some()),
+            ],
+            p,
+        )
+        .map(|(b, _)| {
+            let toggle = this.clone();
+            b.on_click(move |_, _, cx| {
+                toggle.update(cx, |t, cx| t.toggle_side(Axis::Panel, cx));
+            })
         });
-        // On top, over the words on what is in view.
+        let ends =
+            segmented("chrono-end", [("⇤ oldest", false), ("newest ⇥", false)], p).map(|(b, i)| {
+                let seek = this.clone();
+                b.on_click(move |_, _, cx| {
+                    seek.update(cx, |t, cx| t.seek_end(Axis::Panel, i == 0, cx));
+                })
+            });
         let chips = div()
             .absolute()
             .left(px(chips_left))
-            .top(px(3.0 * open))
+            .top(px(chrono::CELL_TOP * open))
             .flex()
             .flex_col()
+            .gap(px(chrono::CELL_GAP))
             .text_size(px(10.0))
-            .line_height(px(14.0))
             .opacity(open)
-            .child(modes)
-            .child(ends)
-            .children(levels);
+            .child(div().flex().children(modes))
+            .child(div().flex().children(ends));
         let colors = Colors::new(dark, p);
         let (hover, wheel, placed, click) =
             (this.clone(), this.clone(), this.clone(), this.clone());
@@ -3047,26 +3020,19 @@ fn chrono_ruler(
         );
         let count = m.times.partition_point(|&c| (c as f64) <= to)
             - m.times.partition_point(|&c| (c as f64) < from);
-        // Under the layout's buttons, which are on top: in time, the span
-        // and a tick; side by side, under its levels, the span alone.
+        // Under the buttons: in time, a tick's step and how many commits
+        // are in view; side by side, how many.
         let commits = format!("{count} commit{}", if count == 1 { "" } else { "s" });
-        let span = chrono::span_words(from, to, offset);
-        let lines = if m.side {
-            vec![(
-                31.0,
-                format!("{span} · {commits}"),
-                Look::new(10.5, colors.ruler.opacity(0.85 * t)),
-            )]
+        let line = if m.side {
+            commits
         } else {
-            vec![
-                (17.0, span, Look::new(11.0, colors.ruler.opacity(t)).bold()),
-                (
-                    31.0,
-                    format!("tick: {} · {commits}", chrono::unit_words(unit)),
-                    Look::new(10.5, colors.ruler.opacity(0.85 * t)),
-                ),
-            ]
+            format!("tick: {} · {commits}", chrono::unit_words(unit))
         };
+        let lines = vec![(
+            chrono::CELL_WORDS,
+            line,
+            Look::new(10.5, colors.ruler.opacity(0.85 * t)),
+        )];
         let max = dev(full - right - 16.0);
         for (y, text, look) in lines {
             paint(
@@ -3080,6 +3046,43 @@ fn chrono_ruler(
             );
         }
     }
+}
+
+/// Buttons joined into one control, `words` each and whether it is on:
+/// each rounded at the control's ends, lit under the mouse, the one on
+/// filled. With each, its index.
+pub(super) fn segmented<const N: usize>(
+    key: &str,
+    words: [(&'static str, bool); N],
+    p: &Palette,
+) -> [(gpui::Stateful<gpui::Div>, usize); N] {
+    let (hover, on_bg, border, text, muted) = (p.hover, p.border, p.border, p.text, p.muted);
+    let mut i = 0;
+    words.map(|(w, on)| {
+        let k = i;
+        i += 1;
+        let r = px(chrono::BUTTON / 2.0);
+        let b = div()
+            .id(gpui::ElementId::Name(format!("{key}-{k}").into()))
+            .h(px(chrono::BUTTON))
+            .px(px(5.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .overflow_hidden()
+            .border_1()
+            .border_color(border)
+            .when(k > 0, |d| d.border_l_0())
+            .when(k == 0, |d| d.rounded_l(r))
+            .when(k + 1 == N, |d| d.rounded_r(r))
+            .cursor_pointer()
+            .text_color(if on { text } else { muted })
+            .when(on, |d| d.bg(on_bg).font_weight(gpui::FontWeight::SEMIBOLD))
+            .hover(move |d| d.bg(hover).text_color(text))
+            .child(w)
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation());
+        (b, k)
+    })
 }
 
 /// The panel's ruler side by side: a lane for each level, the coarsest

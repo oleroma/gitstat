@@ -315,73 +315,42 @@ impl Timelines {
         let layout = t.layout(Axis::Table);
         let (surface, border) = (p.surface, p.border);
 
-        // Its buttons, at its top beside the columns' headers: in time or
-        // side by side, and side by side, at what level.
-        let chip = |key: &str, words: &'static str, on: bool| {
-            div()
-                .id(gpui::ElementId::Name(format!("table-layout-{key}").into()))
-                .cursor_pointer()
-                .text_color(if on { p.text } else { p.muted })
-                .when(on, |d| d.font_weight(gpui::FontWeight::SEMIBOLD))
-                .hover(|d| d.text_color(p.text))
-                .child(words)
-                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        };
-        let modes = [
-            ("timeline", "timeline", layout.is_none()),
-            ("side", "side by side", layout.is_some()),
-        ]
-        .into_iter()
-        .map(|(key, words, on)| {
+        // Its two controls, at its top beside the columns' headers, shaped
+        // as buttons and lit under the mouse: in time or side by side, and
+        // to either end of the timeline, the newest at its top.
+        let modes = super::segmented(
+            "table-mode",
+            [
+                ("timeline", layout.is_none()),
+                ("side by side", layout.is_some()),
+            ],
+            p,
+        )
+        .map(|(b, _)| {
             let toggle = this.clone();
-            chip(key, words, on)
-                .on_click(move |_, _, cx| {
-                    toggle.update(cx, |t, cx| t.toggle_side(Axis::Table, cx));
+            b.flex_1().on_click(move |_, _, cx| {
+                toggle.update(cx, |t, cx| t.toggle_side(Axis::Table, cx));
+            })
+        });
+        let ends = super::segmented("table-end", [("▲ newest", false), ("▼ oldest", false)], p)
+            .map(|(b, i)| {
+                let seek = this.clone();
+                b.flex_1().on_click(move |_, _, cx| {
+                    seek.update(cx, |t, cx| t.seek_end(Axis::Table, i == 1, cx));
                 })
-                .into_any_element()
-        });
-        // The levels two to a line.
-        let levels = chrono::TABLE_LEVELS.chunks(2).map(|pair| {
-            div()
-                .flex()
-                .gap(px(8.0))
-                .children(pair.iter().map(|&to| {
-                    let pick = this.clone();
-                    let on = layout == Some(to);
-                    chip(to.name(), to.name(), on)
-                        .when(layout.is_none(), |d| d.text_color(p.muted.opacity(0.6)))
-                        .on_click(move |_, _, cx| {
-                            pick.update(cx, |t, cx| t.set_layout(Axis::Table, Some(to), cx));
-                        })
-                }))
-                .into_any_element()
-        });
-        // To either end of the timeline: the newest at its top.
-        let ends = div().flex().gap(px(8.0)).children(
-            [("newest", "▲ newest", false), ("oldest", "▼ oldest", true)]
-                .into_iter()
-                .map(|(key, words, oldest)| {
-                    let seek = this.clone();
-                    chip(key, words, false).on_click(move |_, _, cx| {
-                        seek.update(cx, |t, cx| t.seek_end(Axis::Table, oldest, cx));
-                    })
-                }),
-        );
+            });
         let chips = div()
             .absolute()
             .top(px(8.0))
             .right(px(0.0))
             .w(px(TABLE_RULER))
-            .pl(px(10.0))
+            .px(px(6.0))
             .flex()
             .flex_col()
-            .text_size(px(10.5))
-            .line_height(px(13.0))
-            .children(modes)
-            .child(div().h(px(4.0)))
-            .child(ends)
-            .child(div().h(px(4.0)))
-            .children(levels);
+            .gap(px(chrono::CELL_GAP))
+            .text_size(px(10.0))
+            .child(div().w_full().flex().children(modes))
+            .child(div().w_full().flex().children(ends));
 
         let (hover, wheel, placed, click) =
             (this.clone(), this.clone(), this.clone(), this.clone());
