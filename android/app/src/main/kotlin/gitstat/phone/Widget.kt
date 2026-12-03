@@ -145,7 +145,8 @@ private fun RowsList(snap: Snapshot, dark: Boolean) {
     // Strips are drawn at most 2 px per dp: sharp enough, and light on the launcher's memory.
     val scale = minOf(density, 2f)
     LazyColumn(GlanceModifier.fillMaxSize().padding(top = 4.dp)) {
-        items(snap.sorted()) { repo ->
+        // Stable ids, so a tap always lands on the row it was made on, however the list changes.
+        items(snap.sorted(), itemId = { stableId("repo:" + it.slug) }) { repo ->
             Row(
                 GlanceModifier.fillMaxWidth().height(ROW_DP.dp)
                     .clickable(actionRunCallback<ShowRepo>(actionParametersOf(SlugKey to repo.slug)), R.drawable.widget_press),
@@ -209,7 +210,7 @@ private fun RepoView(repo: Repo, dark: Boolean, prefs: Preferences) {
     val rows = minOf(repo.commits.size, tree.rows, MAX_COMMITS)
     val opened = prefs[OPEN_COMMITS] ?: emptySet()
     LazyColumn(GlanceModifier.fillMaxSize().padding(top = 2.dp)) {
-        items(rows) { r ->
+        items(rows, itemId = { stableId("commit:" + repo.commits[it].id) }) { r ->
             val commit = repo.commits[r]
             val open = commit.id in opened
             val toggle = actionRunCallback<ToggleCommit>(actionParametersOf(SlugKey to repo.slug, CommitKey to commit.id))
@@ -271,6 +272,13 @@ private fun OpenCommit(repo: Repo, row: Int, detail: String?) {
 }
 
 private val WHEN = DateTimeFormatter.ofPattern("EEE d MMM yyyy, HH:mm").withZone(ZoneId.systemDefault())
+
+/** A list item's id from its key: the same key, the same id, across updates. */
+private fun stableId(key: String): Long {
+    var h = 1125899906842597L
+    for (ch in key) h = 31 * h + ch.code
+    return h and Long.MAX_VALUE
+}
 
 /** The repo view's title row: ‹, then the repo's icon and name and how it stands. */
 @Composable
