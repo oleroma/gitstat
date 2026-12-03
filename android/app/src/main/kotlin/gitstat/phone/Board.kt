@@ -34,6 +34,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.snapshots.SnapshotStateMap
 import androidx.compose.runtime.remember
@@ -104,7 +106,7 @@ fun Board(
     val openRows = remember { mutableStateMapOf<Int, Boolean>() }
     // Every repo's tree scrolls together, as the PC's columns do: the page on screen leads, the rest follow.
     val sharedScroll = remember { mutableIntStateOf(0) }
-    // Every repo's cells, so a row is as tall in each as in the tallest: the pages are columns of one table.
+    // Every repo's cells, so a row is as tall in each as in the tallest laid out: the pages are columns of one table.
     val table = remember { mutableMapOf<String, Cells>() }
     val cells = remember(repos) {
         repos.associate { r -> r.slug to table.getOrPut(r.slug) { Cells() }.also { it.ids = r.commits.map { c -> c.id } } }
@@ -130,8 +132,8 @@ fun Board(
                 }
             }
         }
-        // Every page laid out, off screen too, so each row knows its tallest cell across all repos.
-        HorizontalPager(state = pager, modifier = Modifier.fillMaxSize(), beyondViewportPageCount = repos.size, key = { repos[it].slug }) { page ->
+        // The pages either side kept laid out, so a swipe finds them ready.
+        HorizontalPager(state = pager, modifier = Modifier.fillMaxSize(), beyondViewportPageCount = 1, key = { repos[it].slug }) { page ->
             val repo = repos[page]
             RepoPage(repo, trees.getValue(repo.slug), snap.login, "${page + 1} / ${repos.size}", openRows, sharedScroll, cells, current = page == pager.currentPage)
         }
@@ -279,6 +281,8 @@ private const val OPEN_MS = 260
 @Stable
 internal class Cells {
     var ids: List<String> = emptyList()
+    /** Laid out now (on screen or beside it): only these columns set a row's height. */
+    var live by mutableStateOf(false)
     internal val opened = mutableStateMapOf<String, OpenRow>()
     /** Each row's text height, its whole message's when open. */
     val heights = mutableStateMapOf<String, Int>()
@@ -294,6 +298,8 @@ internal class Cells {
 internal class OpenRow {
     val height = Animatable(0f)
     var open by mutableStateOf(true)
+    /** Made for a row already open as its page was laid out: it starts open, without gliding. */
+    var instant = false
     var whole by mutableStateOf(false)
     /** Px the card takes laid out whole, once it has been. */
     var natural by mutableIntStateOf(0)
@@ -340,14 +346,30 @@ private fun TreeCanvas(repo: Repo, tree: Tree, rows: SnapshotStateMap<Int, Boole
     val selRow = repo.commits.indexOfFirst { it.id == sel }
     val ids = repo.commits.map { it.id }
 
-    /** Row [i]'s height, its tallest cell's across every repo, as in one table. */
-    fun rowH(i: Int): Int = table.values.maxOf { it.extent(i, rowPx) }.coerceAtLeast(rowPx)
-    /** Each row's top and, last, the bottom of the last: read where they are drawn and laid out alike. */
-    fun tops(): IntArray {
-        val out = IntArray(ids.size + 1)
-        for (i in ids.indices) out[i + 1] = out[i] + rowH(i)
-        return out
+    // Only the pages laid out count, so this page goes live while it is, and forgets its cards when it isn't.
+    DisposableEffect(mine) {
+        mine.live = true
+        onDispose {
+            mine.live = false
+            mine.opened.clear()
+            mine.heights.clear()
+        }
     }
+    /**
+     * Each row's top and, last, the bottom of the last, each row as tall as its tallest cell in
+     * the repos laid out, as in one table. Worked out once per change (each frame while cards
+     * glide), and read where rows are drawn, laid out and touched alike.
+     */
+    val topsState = remember(mine, rowPx, ids) {
+        derivedStateOf {
+            val live = table.values.filter { it.live }
+            val out = IntArray(ids.size + 1)
+            for (i in ids.indices) out[i + 1] = out[i] + maxOf(rowPx, live.maxOfOrNull { it.extent(i, rowPx) } ?: rowPx)
+            out
+        }
+    }
+    fun tops(): IntArray = topsState.value
+    fun rowH(i: Int): Int = tops().let { it[i + 1] - it[i] }
     // Rows open across every repo, as on the PC's table: a tap opens or shuts the row, by its place.
     fun toggle(id: String, open: Boolean? = null) {
         val i = ids.indexOf(id)
@@ -362,13 +384,15 @@ private fun TreeCanvas(repo: Repo, tree: Tree, rows: SnapshotStateMap<Int, Boole
     // Each repo's cells follow the shared rows: opening where one is open, shutting where none is.
     // Watched as state, so a tap opens the row at once, in every repo, not at the next recomposition.
     LaunchedEffect(ids) {
+        var first = true
         androidx.compose.runtime.snapshotFlow { ids.indices.map { rows[it] == true } to whole }.collect { (want, w) ->
             for (i in ids.indices) {
                 val o = opened[ids[i]]
-                if (want[i] && o == null) opened[ids[i]] = OpenRow().also { it.whole = ids[i] == w }
+                if (want[i] && o == null) opened[ids[i]] = OpenRow().also { it.whole = ids[i] == w; it.instant = first }
                 else if (o != null && o.open != want[i]) o.open = want[i]
                 if (o != null && want[i]) o.whole = ids[i] == w
             }
+            first = false
         }
     }
 
@@ -521,7 +545,12 @@ private fun OpenCard(repo: Repo, tree: Tree, row: Int, inks: TreeInks, o: OpenRo
     SideEffect { o.natural = natural }
     val target = if (o.open) natural else 0
     LaunchedEffect(target, o.open) {
-        o.height.animateTo(target.toFloat(), tween(OPEN_MS, easing = FastOutSlowInEasing))
+        if (o.instant) {
+            o.instant = false
+            o.height.snapTo(target.toFloat())
+        } else {
+            o.height.animateTo(target.toFloat(), tween(OPEN_MS, easing = FastOutSlowInEasing))
+        }
         if (!o.open) onClosed()
     }
     // Nothing scrolls: at the fixed height the message gets the lines left above the details,
