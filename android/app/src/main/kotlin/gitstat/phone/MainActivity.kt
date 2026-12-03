@@ -167,6 +167,10 @@ private fun RepoScreen(state: UiState) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var menu by remember { mutableStateOf(false) }
+    var newsDialog by remember { mutableStateOf(false) }
+    var hiddenDialog by remember { mutableStateOf(false) }
+    var localDialog by remember { mutableStateOf(false) }
+    var filter by rememberSaveable { mutableStateOf("") }
     var sheet by remember { mutableStateOf<String?>(null) }
     var health by remember { mutableStateOf(false) }
     // The commit under the finger during a sweep.
@@ -190,7 +194,7 @@ private fun RepoScreen(state: UiState) {
             askNotify.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
         val read = state.snapshot?.readAt ?: 0
-        if (System.currentTimeMillis() - read > 60_000) Hub.refresh(context)
+        if (System.currentTimeMillis() - read > 60_000) Hub.refresh(context) else Hub.loadLocal(context)
     }
 
     val menuButton: @Composable () -> Unit = {
@@ -198,15 +202,16 @@ private fun RepoScreen(state: UiState) {
             TextButton(onClick = { menu = true }) { Text("⋮", fontSize = 20.sp, color = c.text) }
             DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                 DropdownMenuItem(
-                    text = { Text(if (state.notify) "Turn notifications off" else "Turn notifications on") },
-                    onClick = {
-                        menu = false
-                        val on = !state.notify
-                        Hub.setNotify(context, on)
-                        if (on && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                            askNotify.launch(Manifest.permission.POST_NOTIFICATIONS)
-                        }
-                    },
+                    text = { Text("Notifications…") },
+                    onClick = { menu = false; newsDialog = true },
+                )
+                DropdownMenuItem(
+                    text = { Text("Hidden repos…") },
+                    onClick = { menu = false; hiddenDialog = true },
+                )
+                DropdownMenuItem(
+                    text = { Text("Local repos…") },
+                    onClick = { menu = false; localDialog = true },
                 )
                 DropdownMenuItem(
                     text = { Text("Sign out") },
@@ -216,9 +221,34 @@ private fun RepoScreen(state: UiState) {
         }
     }
 
-    // Top right: the switch between one repo per screen and a row per repo, then the menu.
+    if (localDialog) LocalReposDialog(state) { localDialog = false }
+    if (hiddenDialog) {
+        HiddenDialog(state.hidden, onShow = { Hub.setHidden(context, state.hidden - it) }, onClose = { hiddenDialog = false })
+    }
+    if (newsDialog) {
+        NewsDialog(
+            on = state.notify,
+            kinds = state.newsOn,
+            onAll = { on ->
+                Hub.setNotify(context, on)
+                if (on && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    askNotify.launch(Manifest.permission.POST_NOTIFICATIONS)
+                }
+            },
+            onKinds = { Hub.setNews(context, it) },
+            onClose = { newsDialog = false },
+        )
+    }
+
+    // The repo on screen in the one-repo-per-screen view: a pull down there reads only it.
+    var onScreen by remember { mutableStateOf<String?>(null) }
+
+    // Top right: read every repo again, the switch between one repo per screen and a row per repo, then the menu.
     val actions: @Composable () -> Unit = {
         Row(verticalAlignment = Alignment.CenterVertically) {
+            TextButton(onClick = { scope.launch { Hub.refresh(context) } }, enabled = !state.refreshing) {
+                Text("↻", fontSize = 20.sp, color = if (state.refreshing) c.muted else c.text)
+            }
             TextButton(onClick = { focus = null; Hub.setRows(context, !state.rows) }) {
                 Text(if (state.rows) "↕" else "↔", fontSize = 20.sp, color = c.text)
             }
@@ -231,10 +261,14 @@ private fun RepoScreen(state: UiState) {
     ) { pad ->
         PullToRefreshBox(
             isRefreshing = state.refreshing,
-            onRefresh = { scope.launch { Hub.refresh(context) } },
+            onRefresh = {
+                val one = onScreen.takeIf { !state.rows && state.snapshot != null }
+                scope.launch { if (one != null) Hub.refreshRepo(context, one) else Hub.refresh(context) }
+            },
             modifier = Modifier.fillMaxSize().padding(pad),
         ) {
-            val snap = state.snapshot
+            // What the views show: hidden repos left out, and only those the filter matches.
+            val snap = state.snapshot?.let { s -> remember(s, state.hidden, filter) { s.shown(state.hidden, filter) } }
             val shown = sweep?.picked
             CompositionLocalProvider(
                 LocalTouch provides Touch(shown?.let { it.repo.slug to it.commit.id }) { sweep = it },
@@ -254,6 +288,7 @@ private fun RepoScreen(state: UiState) {
                 RowsView(
                     snap,
                     top = {
+                        Column {
                         Row(
                             Modifier.fillMaxWidth().padding(start = 12.dp, top = 4.dp, bottom = 4.dp),
                             verticalAlignment = Alignment.CenterVertically,
@@ -263,12 +298,15 @@ private fun RepoScreen(state: UiState) {
                             Text("gitstat", fontWeight = FontWeight.Bold, fontSize = 20.sp, color = c.text, modifier = Modifier.weight(1f))
                             actions()
                         }
+                        FilterField(filter) { filter = it }
+                        }
                     },
                     highlight = lit,
                     jump = jump,
                     onHighlight = { lit = it; jump = false },
                     onRepo = { lit = it.slug; jump = false; focus = it.slug; Hub.setRows(context, false) },
                     chrono = chrono,
+                    onMenu = { sheet = it.slug },
                 )
             } else {
                 Board(
@@ -278,6 +316,8 @@ private fun RepoScreen(state: UiState) {
                     menu = actions,
                     onHealth = { health = true },
                     onTab = { lit = it.slug; jump = true; Hub.setRows(context, true) },
+                    onMenu = { sheet = it.slug },
+                    onCurrent = { onScreen = it },
                 )
             }
             }
@@ -290,9 +330,18 @@ private fun RepoScreen(state: UiState) {
     val repo = snap?.repos?.firstOrNull { it.slug == sheet }
     if (snap != null && repo != null) {
         ModalBottomSheet(onDismissRequest = { sheet = null }, containerColor = c.surface) {
-            Column(Modifier.verticalScroll(rememberScrollState()).padding(start = 16.dp, end = 16.dp, bottom = 24.dp)) {
-                RepoCard(repo, snap.login, expanded = true, onToggle = {})
-            }
+            RepoMenu(
+                repo,
+                local = state.local.firstOrNull { it.slug.equals(repo.slug, ignoreCase = true) },
+                onClone = {
+                    scope.launch {
+                        val problem = Hub.clone(context, repo)
+                        android.widget.Toast.makeText(context, problem ?: "Cloned ${repo.name}", android.widget.Toast.LENGTH_LONG).show()
+                    }
+                },
+                onHide = { Hub.setHidden(context, state.hidden + repo.slug) },
+                onClose = { sheet = null },
+            )
         }
     }
     if (snap != null && health) {

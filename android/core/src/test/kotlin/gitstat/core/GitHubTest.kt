@@ -43,7 +43,10 @@ class GitHubTest {
             ]},
             "open":{"nodes":[
               {"number":7,"title":"Phone app","url":"https://github.com/olex/hanging/pull/7",
-               "isDraft":true,"headRefName":"wip/phone app","isCrossRepository":false},
+               "isDraft":true,"headRefName":"wip/phone app","isCrossRepository":false,
+               "updatedAt":"2026-11-03T10:00:00Z","author":{"login":"olex"},"reviewDecision":"CHANGES_REQUESTED",
+               "mergeable":"CONFLICTING","reviewRequests":{"nodes":[{"requestedReviewer":{"login":"ana"}}]},
+               "commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":"FAILURE"}}}]}},
               {"number":8,"title":"From a fork","url":"https://github.com/olex/hanging/pull/8",
                "isDraft":false,"headRefName":"reused","isCrossRepository":true}
             ]},
@@ -91,6 +94,14 @@ class GitHubTest {
         assertFalse(hanging.branches[1].mergedByPr)
         assertEquals(null, hanging.branches[1].pr)
         assertEquals(listOf(7), hanging.openPrs.map { it.number })
+        val pr = hanging.openPrs[0]
+        assertEquals("olex", pr.author)
+        assertEquals(Review.CHANGES_REQUESTED, pr.reviewState)
+        assertEquals(Checks.FAILING, pr.checksState)
+        assertTrue(pr.conflicts)
+        assertTrue(pr.asks("ana"))
+        assertFalse(pr.asks("olex"))
+        assertTrue(pr.needsAttention)
         assertEquals(null, hanging.icon)
     }
 
@@ -150,6 +161,22 @@ class GitHubTest {
 }
 
 class SnapshotTest {
+    @Test
+    fun listsPullRequestsMostPressingFirst() {
+        fun pr(n: Int, at: String, reviewers: List<String> = emptyList(), draft: Boolean = false, checks: Checks = Checks.PASSING) =
+            Pr(n, "#$n", "u$n", draft, "b$n", updatedAt = at, reviewers = reviewers, checks = checks.name)
+        val repo = Repo("olex/a", "u", false, false, "", "main", openPrs = listOf(
+            pr(1, "2026-11-05"),
+            pr(2, "2026-11-01", reviewers = listOf("olex")),
+            pr(3, "2026-11-02", checks = Checks.FAILING),
+            pr(4, "2026-11-09", draft = true),
+            pr(5, "2026-11-08"),
+        ))
+        val snap = Snapshot("olex", 0, listOf(repo))
+        // Asked of me, then needing attention, then the rest newest first, drafts last.
+        assertEquals(listOf(2, 3, 5, 1, 4), snap.prsInOrder().map { it.second.number })
+    }
+
     @Test
     fun roundTripsThroughJson() {
         val s = Snapshot(

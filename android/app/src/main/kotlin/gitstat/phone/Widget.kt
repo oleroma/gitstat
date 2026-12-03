@@ -75,7 +75,8 @@ class GitstatWidget : GlanceAppWidget() {
 
     override suspend fun provideGlance(context: Context, id: GlanceId) {
         val store = Store(context)
-        val snap = store.snapshot()
+        // Hidden repos stay out of the widget too.
+        val snap = store.snapshot()?.let { s -> store.hidden.let { h -> if (h.isEmpty()) s else s.copy(repos = s.repos.filter { it.slug !in h }) } }
         val signedIn = store.token != null
         // Read here, outside composition: Glance has no LocalConfiguration, and the widget is
         // drawn again when the theme changes anyway.

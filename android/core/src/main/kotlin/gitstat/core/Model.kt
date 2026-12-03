@@ -18,6 +18,9 @@ enum class Health {
 /** The default branch's combined checks, as gitstat's tray shows them. */
 enum class Checks { PASSING, FAILING, PENDING, NONE }
 
+/** A pull request's review state, as the PC's panel shows it. */
+enum class Review { APPROVED, CHANGES_REQUESTED, REQUIRED, NONE }
+
 @Serializable
 data class Pr(
     val number: Int,
@@ -25,7 +28,28 @@ data class Pr(
     val url: String,
     val draft: Boolean,
     val headBranch: String,
-)
+    val author: String = "",
+    /** When it last changed (ISO 8601), or "". */
+    val updatedAt: String = "",
+    /** Its review decision, by name (see [Review]). */
+    val review: String = Review.NONE.name,
+    /** Who is asked to review it, by login. */
+    val reviewers: List<String> = emptyList(),
+    /** Its head commit's checks, by name (see [Checks]). */
+    val checks: String = Checks.NONE.name,
+    /** It can't merge cleanly. */
+    val conflicts: Boolean = false,
+) {
+    val reviewState: Review get() = runCatching { Review.valueOf(review) }.getOrDefault(Review.NONE)
+    val checksState: Checks get() = runCatching { Checks.valueOf(checks) }.getOrDefault(Checks.NONE)
+
+    /** Whether [login] is asked to review it. */
+    fun asks(login: String): Boolean = login.isNotEmpty() && login in reviewers
+
+    /** Something on it needs a look, as on the PC: failing checks, conflicts or changes requested. */
+    val needsAttention: Boolean
+        get() = checksState == Checks.FAILING || conflicts || reviewState == Review.CHANGES_REQUESTED
+}
 
 @Serializable
 data class Branch(
@@ -93,6 +117,8 @@ data class Snapshot(
     /** When it was read, in milliseconds since 1970. */
     val readAt: Long,
     val repos: List<Repo>,
+    /** The account's display name, as commits carry it: its own pushes aren't news. */
+    val name: String = "",
 ) {
     /** Red repos first, then the rest; most recently pushed first within each. */
     fun sorted(): List<Repo> = repos.sortedWith(
@@ -100,6 +126,16 @@ data class Snapshot(
     )
 
     val redCount: Int get() = repos.count { it.health == Health.RED }
+
+    /**
+     * Every open pull request, most pressing first, as the PC's panel lists them: those asking
+     * [login]'s review, then those needing attention, drafts last, newest activity first within each.
+     */
+    fun prsInOrder(): List<Pair<Repo, Pr>> =
+        repos.flatMap { r -> r.openPrs.map { r to it } }.sortedWith(
+            compareBy<Pair<Repo, Pr>>({ !it.second.asks(login) }, { !it.second.needsAttention }, { it.second.draft })
+                .thenByDescending { it.second.updatedAt },
+        )
 
     /** The repos that are red now but weren't in [before] (a repo new since then counts when it starts red;
      * the very first read, with nothing [before], reports none). */

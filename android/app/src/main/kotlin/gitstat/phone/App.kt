@@ -14,6 +14,8 @@ import java.util.concurrent.TimeUnit
 class App : Application() {
     override fun onCreate() {
         super.onCreate()
+        // JGit, for the repos cloned on the phone: its config lives in the app's own folder.
+        gitstat.core.Local.setUp(java.io.File(filesDir, "git"))
         Hub.createChannel(this)
         RefreshWorker.schedule(this)
     }

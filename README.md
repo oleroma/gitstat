@@ -555,6 +555,32 @@ aren't on the default branch yet, and green when everything is merged.
   commit gets a slot of its own, or each hour, day, week, month or year
   one card (chosen beside the button; a pinch there goes finer or
   coarser). A tap on its tree closes the row.
+- **Filter, hide, menu**: the box at the top of the rows view keeps only
+  repos whose name or a branch holds what you type. Holding a repo's name
+  (or its header in the vertical view) opens its menu: Open on GitHub, Copy
+  branch name, Copy address, Hide this repo; ⋮ > Hidden repos… shows them
+  again. Hidden repos stay out of the widget too. Each page's header sums the
+  repo up as the PC's column header does: its branches merged, in review and
+  not merged, each count in its colour.
+- **History**: a tree starts with the last 60 commits of the default
+  branch and 25 of each other branch; scrolling near its end, in either view,
+  reads older history from where each branch stops, so the trees run on as
+  the PC's do. A refresh keeps what was read.
+- **Local repos**: ⋮ > Local repos… picks a folder of shared storage
+  (`/storage/emulated/0/dev` at first; it needs All files access), and
+  gitstat reads every git repo in it as the PC reads its own folder, with
+  JGit: the same status text (`⬆2 ⬇1 diverged dirty`, `✓ current`, …) in the
+  same colours, under each page's header and beside each row's name. A
+  refresh fetches them first. A repo's menu clones it there with its whole
+  history, and a cloned repo's tree is read from the clone, every commit at
+  once; the widget keeps drawing what GitHub sent.
+- **Refresh**: pulling down in the vertical view reads only the repo on
+  screen; in the rows view it reads them all, as ↻ at the top does.
+- **Pull requests**: under the rows, every open pull request, as at the
+  bottom of the PC's panel: those asking your review first, then those with
+  failing checks, conflicts or changes asked for, drafts last. Each shows its
+  repo, number, title, branch and author, and what stands in its way; a tap
+  opens it on GitHub.
 - **The widget** lists a row per repo, red ones first, each with its dot,
   name and tree as a strip, newest commit on the right, as in the tray,
   with no title over them.
@@ -564,7 +590,10 @@ aren't on the default branch yet, and green when everything is merged.
   app's vertical view. A tap on the repo's icon and name at the top
   shows its health, as the app's header does, and ‹ goes back a step.
 - **In the background** it refreshes every 15 minutes while online and
-  notifies when a repo turns red, naming the branches that aren't merged.
+  notifies, as the PC does, of what ⋮ > Notifications picks: a repo turning
+  red (on by default), a pull request asking your review, one opened, one's
+  checks failing, a new branch, or new commits on any branch (your own don't
+  count). The first read after signing in tells nothing.
 
 ## Build from source
 

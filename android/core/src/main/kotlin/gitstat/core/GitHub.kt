@@ -27,7 +27,8 @@ class GitHub(private val post: (query: String) -> String) {
 
     /** Reads everything; throws [GitHubException] when GitHub can't be read at all. */
     fun read(now: Long = System.currentTimeMillis()): Snapshot {
-        val (login, listed) = listRepos()
+        val (who, listed) = listRepos()
+        val (login, name) = who
         val repos = listed.chunked(BATCH).flatMap { batch ->
             try {
                 details(batch)
@@ -36,17 +37,20 @@ class GitHub(private val post: (query: String) -> String) {
                 batch.map { it.copy(problem = e.message) }
             }
         }
-        return Snapshot(login, now, repos)
+        return Snapshot(login, now, repos, name = name)
     }
 
-    private fun listRepos(): Pair<String, List<Repo>> {
+    /** The account's login and display name, and its repos. */
+    private fun listRepos(): Pair<Pair<String, String>, List<Repo>> {
         val repos = mutableListOf<Repo>()
         var login = ""
+        var name = ""
         var after: String? = null
         for (page in 0 until MAX_REPO_PAGES) {
             val data = ask(reposQuery(after))
             val viewer = data.obj("viewer")
             login = viewer.str("login") ?: login
+            name = viewer.str("name") ?: name
             val list = viewer.obj("repositories")
             for (n in list.arr("nodes")) {
                 val o = n as? JsonObject ?: continue
@@ -66,7 +70,7 @@ class GitHub(private val post: (query: String) -> String) {
             if (!info.bool("hasNextPage")) break
             after = info.str("endCursor") ?: break
         }
-        return login to repos
+        return (login to name) to repos
     }
 
     private fun details(batch: List<Repo>): List<Repo> {
@@ -76,6 +80,24 @@ class GitHub(private val post: (query: String) -> String) {
                 ?: return@mapIndexed repo.copy(problem = "GitHub returned nothing for this repo")
             parseDetails(repo, o)
         }
+    }
+
+    /** Reads [repo] alone again, as a pull in its page asks; throws [GitHubException] when it can't. */
+    fun readOne(repo: Repo): Repo = details(listOf(repo.copy(problem = null))).first()
+
+    /**
+     * Reads older history for [repo]'s tree, as scrolling to its end asks: from each commit whose
+     * parent wasn't read yet (the default branch's oldest first), up to [MORE_ROOTS] of them, and
+     * returns [repo] with those commits added. Throws [GitHubException].
+     */
+    fun more(repo: Repo): Repo {
+        val roots = openEnds(repo.commits).take(MORE_ROOTS)
+        if (roots.isEmpty()) return repo
+        val data = ask(moreQuery(repo, roots))
+        val have = repo.commits.mapTo(HashSet()) { it.id }
+        val added = mutableListOf<Commit>()
+        roots.indices.forEach { i -> commitsOf(data.obj("repository").obj("h$i").obj("history"), have, added) }
+        return if (added.isEmpty()) repo else repo.copy(commits = Tree.order(repo.commits + added))
     }
 
     /** A commit's whole message and size, read when it's tapped. Throws [GitHubException]. */
@@ -114,6 +136,10 @@ class GitHub(private val post: (query: String) -> String) {
         /** Commits read from the default branch, and from each other branch, for the trees. */
         const val MAIN_DEPTH = 60
         const val BRANCH_DEPTH = 25
+        /** Commits read from the first open end when scrolling asks for more, and from each other one. */
+        const val MORE_DEPTH = 100
+        const val MORE_OTHER_DEPTH = 30
+        const val MORE_ROOTS = 8
         const val MAX_OPEN = 30
         const val MAX_MERGED = 50
         const val MAX_REPO_PAGES = 10
@@ -124,7 +150,7 @@ class GitHub(private val post: (query: String) -> String) {
 
         fun reposQuery(after: String?): String {
             val cursor = if (after == null) "" else ",after:${quote(after)}"
-            return "query{viewer{login repositories(first:100$cursor," +
+            return "query{viewer{login name repositories(first:100$cursor," +
                 "ownerAffiliations:[OWNER,ORGANIZATION_MEMBER],isArchived:false," +
                 "orderBy:{field:PUSHED_AT,direction:DESC})" +
                 "{pageInfo{hasNextPage endCursor} " +
@@ -140,7 +166,7 @@ class GitHub(private val post: (query: String) -> String) {
         fun detailsQuery(batch: List<Repo>): String = buildString {
             append("query{")
             batch.forEachIndexed { i, r ->
-                append("r$i:repository(owner:${quote(r.owner)},name:${quote(r.name)}){")
+                append("r$i:repository(owner:${quote(r.owner)},name:${quote(r.name)}){pushedAt ")
                 append("defaultBranchRef{target{oid ...on Commit{statusCheckRollup{state} ")
                 append("history(first:$MAIN_DEPTH){nodes{$COMMIT}}}}} ")
                 append("refs(refPrefix:\"refs/heads/\",first:$MAX_BRANCHES,")
@@ -150,7 +176,9 @@ class GitHub(private val post: (query: String) -> String) {
                 append("compare(headRef:${quote(r.defaultBranch)}){aheadBy behindBy}}} ")
                 append("open:pullRequests(states:OPEN,first:$MAX_OPEN,")
                 append("orderBy:{field:UPDATED_AT,direction:DESC})")
-                append("{nodes{number title url isDraft headRefName isCrossRepository}} ")
+                append("{nodes{number title url isDraft headRefName isCrossRepository updatedAt author{login} ")
+                append("reviewDecision mergeable reviewRequests(first:20){nodes{requestedReviewer{...on User{login}}}} ")
+                append("commits(last:1){nodes{commit{statusCheckRollup{state}}}}}} ")
                 append("merged:pullRequests(states:MERGED,first:$MAX_MERGED,")
                 append("orderBy:{field:UPDATED_AT,direction:DESC})")
                 append("{nodes{headRefName headRefOid isCrossRepository}} ")
@@ -175,6 +203,62 @@ class GitHub(private val post: (query: String) -> String) {
 
         private const val COMMIT = "oid committedDate message author{name} parents(first:3){nodes{oid}}"
 
+        /**
+         * The parents not read yet of [commits] (newest first), oldest first: the oldest is where
+         * the default branch's history stops, the rest where a long branch's does.
+         */
+        fun openEnds(commits: List<Commit>): List<String> {
+            val ids = commits.mapTo(HashSet()) { it.id }
+            val ends = LinkedHashSet<String>()
+            for (c in commits.asReversed()) for (p in c.parents) if (p !in ids) ends += p
+            return ends.toList()
+        }
+
+        fun moreQuery(repo: Repo, roots: List<String>): String = buildString {
+            append("query{repository(owner:${quote(repo.owner)},name:${quote(repo.name)}){")
+            roots.forEachIndexed { i, id ->
+                val depth = if (i == 0) MORE_DEPTH else MORE_OTHER_DEPTH
+                append("h$i:object(oid:${quote(id)}){...on Commit{history(first:$depth){nodes{$COMMIT}}}} ")
+            }
+            append("}}")
+        }
+
+        /** Adds [history]'s commits not in [seen] to [into]. */
+        private fun commitsOf(history: JsonObject, seen: MutableSet<String>, into: MutableList<Commit>) {
+            for (c in history.arr("nodes")) {
+                val n = c as? JsonObject ?: continue
+                val id = n.str("oid") ?: continue
+                if (!seen.add(id)) continue
+                into += Commit(
+                    id = id,
+                    parents = n.obj("parents").arr("nodes").mapNotNull { (it as? JsonObject)?.str("oid") },
+                    time = n.str("committedDate")?.let { seconds(it) } ?: 0,
+                    subject = subjectOf(n.str("message") ?: ""),
+                    author = n.obj("author").str("name") ?: "",
+                    body = bodyOf(n.str("message") ?: ""),
+                )
+            }
+        }
+
+        /**
+         * [fresh] with the older history [old] had read past it kept: the commits [fresh]'s reach
+         * through their parents, so a deleted branch's commits go.
+         */
+        fun keepDepth(fresh: Repo, old: Repo?): Repo {
+            if (old == null || old.commits.size <= fresh.commits.size) return fresh
+            val byId = old.commits.associateBy { it.id }
+            val have = fresh.commits.mapTo(HashSet()) { it.id }
+            val added = mutableListOf<Commit>()
+            val todo = ArrayDeque(fresh.commits.flatMap { it.parents }.filter { it !in have })
+            while (todo.isNotEmpty()) {
+                val c = byId[todo.removeFirst()] ?: continue
+                if (!have.add(c.id)) continue
+                added += c
+                todo.addAll(c.parents)
+            }
+            return if (added.isEmpty()) fresh else fresh.copy(commits = Tree.order(fresh.commits + added))
+        }
+
         fun commitQuery(repo: Repo, id: String): String =
             "query{repository(owner:${quote(repo.owner)},name:${quote(repo.name)})" +
                 "{object(oid:${quote(id)}){...on Commit{message additions deletions changedFilesIfAvailable}}}}"
@@ -182,13 +266,16 @@ class GitHub(private val post: (query: String) -> String) {
         /** A GraphQL string literal: JSON's escaping is GraphQL's. */
         fun quote(s: String): String = JsonPrimitive(s).toString()
 
+        /** A status rollup's state as [Checks]. */
+        fun checksOf(state: String?): Checks = when (state) {
+            "SUCCESS" -> Checks.PASSING
+            "FAILURE", "ERROR" -> Checks.FAILING
+            "PENDING", "EXPECTED" -> Checks.PENDING
+            else -> Checks.NONE
+        }
+
         fun parseDetails(repo: Repo, o: JsonObject): Repo {
-            val checks = when (o.obj("defaultBranchRef").obj("target").obj("statusCheckRollup").str("state")) {
-                "SUCCESS" -> Checks.PASSING
-                "FAILURE", "ERROR" -> Checks.FAILING
-                "PENDING", "EXPECTED" -> Checks.PENDING
-                else -> Checks.NONE
-            }
+            val checks = checksOf(o.obj("defaultBranchRef").obj("target").obj("statusCheckRollup").str("state"))
             val open = o.obj("open").arr("nodes").mapNotNull { it as? JsonObject }
                 .filter { !it.bool("isCrossRepository") }
                 .mapNotNull { p ->
@@ -198,6 +285,22 @@ class GitHub(private val post: (query: String) -> String) {
                         url = p.str("url") ?: return@mapNotNull null,
                         draft = p.bool("isDraft"),
                         headBranch = p.str("headRefName") ?: "",
+                        author = p.obj("author").str("login") ?: "",
+                        updatedAt = p.str("updatedAt") ?: "",
+                        review = when (p.str("reviewDecision")) {
+                            "APPROVED" -> Review.APPROVED
+                            "CHANGES_REQUESTED" -> Review.CHANGES_REQUESTED
+                            "REVIEW_REQUIRED" -> Review.REQUIRED
+                            else -> Review.NONE
+                        }.name,
+                        reviewers = p.obj("reviewRequests").arr("nodes").mapNotNull {
+                            (it as? JsonObject)?.obj("requestedReviewer")?.str("login")
+                        },
+                        checks = checksOf(
+                            (p.obj("commits").arr("nodes").firstOrNull() as? JsonObject)
+                                ?.obj("commit")?.obj("statusCheckRollup")?.str("state"),
+                        ).name,
+                        conflicts = p.str("mergeable") == "CONFLICTING",
                     )
                 }
             val mergedTips = o.obj("merged").arr("nodes").mapNotNull { it as? JsonObject }
@@ -226,26 +329,13 @@ class GitHub(private val post: (query: String) -> String) {
             val commits = mutableListOf<Commit>()
             val histories = listOf(o.obj("defaultBranchRef").obj("target")) +
                 refs.arr("nodes").mapNotNull { (it as? JsonObject)?.obj("target") }
-            for (t in histories) {
-                for (c in t.obj("history").arr("nodes")) {
-                    val n = c as? JsonObject ?: continue
-                    val id = n.str("oid") ?: continue
-                    if (!seen.add(id)) continue
-                    commits += Commit(
-                        id = id,
-                        parents = n.obj("parents").arr("nodes").mapNotNull { (it as? JsonObject)?.str("oid") },
-                        time = n.str("committedDate")?.let { seconds(it) } ?: 0,
-                        subject = subjectOf(n.str("message") ?: ""),
-                        author = n.obj("author").str("name") ?: "",
-                        body = bodyOf(n.str("message") ?: ""),
-                    )
-                }
-            }
+            for (t in histories) commitsOf(t.obj("history"), seen, commits)
             val iconBlob = o.obj("icon")
             val icon = iconBlob.str("text")?.takeIf {
                 !iconBlob.bool("isBinary") && (iconBlob.int("byteSize") ?: 0) <= MAX_ICON_BYTES
             }
             return repo.copy(
+                pushedAt = o.str("pushedAt") ?: repo.pushedAt,
                 icon = icon,
                 defaultTip = o.obj("defaultBranchRef").obj("target").str("oid") ?: "",
                 commits = Tree.order(commits),
