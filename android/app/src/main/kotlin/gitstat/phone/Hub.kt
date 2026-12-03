@@ -168,7 +168,7 @@ object Hub {
      * already holds its whole history.
      */
     suspend fun more(context: Context, slug: String) {
-        if (slug.lowercase() in histories || !reading.add(slug)) return
+        if (histories.containsKey(slug.lowercase()) || !reading.add(slug)) return
         try {
             lock.withLock {
                 val store = Store(context)
