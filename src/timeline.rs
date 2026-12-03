@@ -2035,7 +2035,7 @@ impl Timelines {
 
     /// A commit card's lines cut to a card of fixed size: each one line,
     /// cut off with "…", and at most `body` lines of its message's body.
-    pub(super) fn short_card(
+    fn short_card(
         &self,
         g: &RepoGraph,
         row: usize,
