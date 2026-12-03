@@ -75,24 +75,29 @@ impl RepoStatus {
         }
     }
 
+    /// The state the shared core puts in words.
+    fn state(&self) -> gitstat_core::status::State<'_> {
+        gitstat_core::status::State {
+            ahead: self.ahead,
+            behind: self.behind,
+            dirty: self.dirty,
+            has_upstream: self.has_upstream,
+            error: self.error.as_deref(),
+            operation: self.operation.as_deref(),
+            detached: self.detached.as_deref(),
+            unpushed: self.unpushed_branches.iter().map(|(n, _)| n.as_str()).collect(),
+            stashes: self.stashes,
+        }
+    }
+
     pub fn is_synced(&self) -> bool {
-        self.error.is_none()
-            && self.has_upstream
-            && !self.dirty
-            && self.ahead == 0
-            && self.behind == 0
-            && self.operation.is_none()
-            && self.unpushed_branches.is_empty()
+        self.state().is_synced()
     }
 
     /// Short text for the other branches' unpushed work, such as
     /// `wip unpushed` or `3 branches unpushed`; empty when there is none.
     pub fn unpushed_branches_text(&self) -> String {
-        match self.unpushed_branches.as_slice() {
-            [] => String::new(),
-            [(name, _)] => format!("{name} unpushed"),
-            more => format!("{} branches unpushed", more.len()),
-        }
+        self.state().unpushed_text()
     }
 
     pub fn is_diverged(&self) -> bool {
@@ -104,46 +109,7 @@ impl RepoStatus {
         if self.remote_only {
             return "on GitHub only".to_string();
         }
-        if let Some(error) = &self.error {
-            let first = error.lines().next().unwrap_or_default();
-            if error.starts_with(repo_config::WARNING) {
-                return format!("⚠ {first}");
-            }
-            return format!("error: {first}");
-        }
-        let mut parts = Vec::new();
-        if let Some(op) = &self.operation {
-            parts.push(op.clone());
-        } else if let Some(oid) = &self.detached {
-            parts.push(format!("detached at {oid}"));
-        } else if !self.has_upstream {
-            parts.push("no upstream".to_string());
-        }
-        if self.ahead > 0 {
-            parts.push(format!("⬆{}", self.ahead));
-        }
-        if self.behind > 0 {
-            parts.push(format!("⬇{}", self.behind));
-        }
-        if self.is_diverged() {
-            parts.push("diverged".to_string());
-        }
-        if self.dirty {
-            parts.push("dirty".to_string());
-        }
-        if !self.unpushed_branches.is_empty() {
-            parts.push(self.unpushed_branches_text());
-        }
-        let stashed = (self.stashes > 0).then(|| format!("{} stashed", self.stashes));
-        if parts.is_empty() {
-            if let Some(stashed) = stashed {
-                return format!("✓ current, {stashed}");
-            }
-            "✓ current".to_string()
-        } else {
-            parts.extend(stashed);
-            parts.join(" ")
-        }
+        self.state().label()
     }
 }
 
@@ -1241,7 +1207,13 @@ mod tests {
                 stashes: n("stashes"),
                 ..RepoStatus::default()
             };
-            let got = serde_json::json!({ "label": status.label(), "synced": status.is_synced() });
+            let tone = crate::icon::FolderState::of(&status).tone();
+            assert_eq!(status.state().tone().name(), tone.name(), "{}", case["about"]);
+            let got = serde_json::json!({
+                "label": status.label(),
+                "synced": status.is_synced(),
+                "tone": tone.name(),
+            });
             if bless {
                 case["expect"] = got;
             } else {

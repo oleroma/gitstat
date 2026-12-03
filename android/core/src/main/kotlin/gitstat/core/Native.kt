@@ -12,4 +12,8 @@ object Native {
     /** The tree layout of `gitstat_core::phone::layout_json`: JSON in, JSON out. */
     @JvmStatic
     external fun layout(input: String): String
+
+    /** A clone's state in words, of `gitstat_core::phone::status_json`: JSON in, JSON out. */
+    @JvmStatic
+    external fun status(input: String): String
 }

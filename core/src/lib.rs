@@ -4,3 +4,4 @@
 pub mod commits;
 pub mod graph;
 pub mod phone;
+pub mod status;

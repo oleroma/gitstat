@@ -77,6 +77,27 @@ pub fn layout_json(input: &str) -> Result<String, String> {
     Ok(json!({ "width": l.width.max(1), "branches": l.branches, "nodes": nodes, "edges": edges }).to_string())
 }
 
+/// A clone's state in words, as the PC writes it: input `{"ahead", "behind", "dirty",
+/// "has_upstream", "error", "operation", "detached", "unpushed": [names], "stashes"}`, output
+/// `{"label", "synced", "tone"}` (`green`, `amber` or `red`).
+pub fn status_json(input: &str) -> Result<String, String> {
+    let v: Value = serde_json::from_str(input).map_err(|e| e.to_string())?;
+    let n = |k: &str| v[k].as_u64().unwrap_or(0) as u32;
+    let unpushed: Vec<&str> = v["unpushed"].as_array().map_or(Vec::new(), |a| a.iter().filter_map(Value::as_str).collect());
+    let state = crate::status::State {
+        ahead: n("ahead"),
+        behind: n("behind"),
+        dirty: v["dirty"].as_bool().unwrap_or(false),
+        has_upstream: v["has_upstream"].as_bool().unwrap_or(false),
+        error: v["error"].as_str(),
+        operation: v["operation"].as_str(),
+        detached: v["detached"].as_str(),
+        unpushed,
+        stashes: n("stashes"),
+    };
+    Ok(json!({ "label": state.label(), "synced": state.is_synced(), "tone": state.tone().name() }).to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -95,6 +116,12 @@ mod tests {
         // f1 in lane 1 on its branch, c and b on the trunk in lane 0.
         assert_eq!(v["nodes"], json!([1, 2, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0]));
         assert_eq!(v["edges"], json!([0, 1, 1, 2, 0, 1, 1, 0, 0, 2, 0, 1]));
+    }
+
+    #[test]
+    fn words_a_clones_state() {
+        let out = status_json(r#"{"ahead":2,"behind":1,"dirty":true,"has_upstream":true,"unpushed":[],"stashes":0}"#).unwrap();
+        assert_eq!(out, r#"{"label":"⬆2 ⬇1 diverged dirty","synced":false,"tone":"red"}"#);
     }
 
     #[test]

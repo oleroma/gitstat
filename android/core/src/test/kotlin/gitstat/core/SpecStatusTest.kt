@@ -41,8 +41,10 @@ class SpecStatusTest {
             val want = case["expect"]!!.jsonObject
             val label = want["label"]!!.jsonPrimitive.content
             val synced = want["synced"]!!.jsonPrimitive.boolean
-            if (status.label == label && status.synced == synced) null
-            else "${case["about"]}: want '$label' $synced, got '${status.label}' ${status.synced}"
+            val tone = want["tone"]!!.jsonPrimitive.content
+            val got = status.tone.name.lowercase()
+            if (status.label == label && status.synced == synced && got == tone) null
+            else "${case["about"]}: want '$label' $synced $tone, got '${status.label}' ${status.synced} $got"
         }
         assertEquals(emptyList(), failed, failed.joinToString("\n"))
     }
