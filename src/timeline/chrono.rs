@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub use gitstat_core::chrono::{
-    Level, days_from_civil, slot_words, snap, span_words, tiers, unit, unit_words, weekday,
+    Level, days_from_civil, slot_words, snap, tiers, unit, unit_words, weekday,
 };
 
 /// When the commit at `row` of `g` was made: see [`gitstat_core::chrono::moment`].

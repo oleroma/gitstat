@@ -14,8 +14,7 @@ use crate::view::Palette;
 use gpui::{
     AnyElement, App, Bounds, ContentMask, DispatchPhase, Entity, HitboxBehavior, Hsla,
     InteractiveElement, IntoElement, MouseMoveEvent, ParentElement, Pixels, ScrollWheelEvent,
-    StatefulInteractiveElement, Styled, Window, canvas, div, fill, point, prelude::FluentBuilder,
-    px, size,
+    StatefulInteractiveElement, Styled, Window, canvas, div, fill, point, px, size,
 };
 use std::sync::Arc;
 use std::time::Instant;
