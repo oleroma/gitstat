@@ -54,13 +54,13 @@ private val LOCAL = DateTimeFormatter.ofPattern("EEE d MMM yyyy, HH:mm").withZon
 
 /**
  * What a commit's card says, as the PC's open cells and chronology cards do: its message first
- * (its subject with [subject], or [rest] when the subject's first line shows above it already,
- * then the rest of the message), then its short id in its dot's colour, who and when, its size,
+ * (its subject with [subject], then the rest; none without [message], when it shows above the
+ * card already), then its short id in its dot's colour, who and when, its size,
  * and its branches and what its colour says, then copy and open buttons. [small] for the
  * chronology's narrow cards.
  */
 @Composable
-fun CommitBody(p: Picked, subject: Boolean, small: Boolean = false, modifier: Modifier = Modifier, rest: String? = null) {
+fun CommitBody(p: Picked, subject: Boolean, small: Boolean = false, modifier: Modifier = Modifier, message: Boolean = true) {
     val c = LocalColors.current
     val context = LocalContext.current
     val uri = LocalUriHandler.current
@@ -68,13 +68,11 @@ fun CommitBody(p: Picked, subject: Boolean, small: Boolean = false, modifier: Mo
     val d = detail?.getOrNull()
     val size: TextUnit = if (small) 12.sp else 13.sp
     Column(modifier, verticalArrangement = Arrangement.spacedBy(if (small) 3.dp else 5.dp)) {
-        if (rest != null) {
-            if (rest.isNotBlank()) Text(rest.trim(), color = c.text, fontWeight = FontWeight.SemiBold, fontSize = size)
-        } else if (subject) {
-            Text(p.commit.subject, color = c.text, fontWeight = FontWeight.SemiBold, fontSize = size)
+        if (message) {
+            if (subject) Text(p.commit.subject, color = c.text, fontWeight = FontWeight.SemiBold, fontSize = size)
+            val body = d?.message?.substringAfter('\n', "")?.trim().orEmpty().ifEmpty { p.commit.body }
+            if (body.isNotEmpty()) Text(body, color = c.text, fontSize = size)
         }
-        val body = d?.message?.substringAfter('\n', "")?.trim().orEmpty()
-        if (body.isNotEmpty()) Text(body, color = c.text, fontSize = size)
         Row {
             Text(p.commit.id.take(7), color = Color(p.color), fontFamily = FontFamily.Monospace, fontSize = size)
             Spacer(Modifier.width(8.dp))

@@ -299,8 +299,10 @@ private fun TreeCanvas(repo: Repo, tree: Tree) {
     val lanes = tree.width.coerceAtMost(MAX_LANES)
     val treeW: Dp = LANE * lanes + 14.dp
     val opened = remember(repo.slug) { mutableStateMapOf<String, OpenRow>() }
-    // Where each row's subject line ends: an open card goes on from there.
-    val cut = remember(repo.slug) { mutableStateMapOf<String, Int>() }
+    // Each row's height, its whole message's: at least a line's.
+    val heights = remember(repo.slug) { mutableStateMapOf<String, Int>() }
+    // Room above and below a message, so a one-line row is exactly [row] tall.
+    val lineGap = with(density) { ((row.toPx() - 18.sp.toPx()) / 2).coerceAtLeast(0f).toDp() }
     val sel = LocalTouch.current.selected?.takeIf { it.first == repo.slug }?.second
     val selRow = repo.commits.indexOfFirst { it.id == sel }
     val ids = repo.commits.map { it.id }
@@ -308,7 +310,7 @@ private fun TreeCanvas(repo: Repo, tree: Tree) {
     /** Each row's top and, last, the bottom of the last: read where they are drawn and laid out alike. */
     fun tops(): IntArray {
         val out = IntArray(ids.size + 1)
-        for (i in ids.indices) out[i + 1] = out[i] + rowPx + (opened[ids[i]]?.height?.value?.roundToInt() ?: 0)
+        for (i in ids.indices) out[i + 1] = out[i] + maxOf(rowPx, heights[ids[i]] ?: rowPx) + (opened[ids[i]]?.height?.value?.roundToInt() ?: 0)
         return out
     }
     fun toggle(id: String, open: Boolean? = null) {
@@ -355,7 +357,7 @@ private fun TreeCanvas(repo: Repo, tree: Tree) {
                 if (k > 0f) drawRect(Color(inks.node(tree, r)).copy(alpha = 0.08f * k), Offset(0f, t[r].toFloat()), Size(size.width, (t[r + 1] - t[r]).toFloat()))
             }
             val selColor = if (selRow >= 0) Color(inks.node(tree, selRow)) else Color.Transparent
-            if (selRow >= 0) drawRect(selColor.copy(alpha = 0.16f), Offset(0f, t[selRow].toFloat()), Size(size.width, rowPx.toFloat()))
+            if (selRow >= 0) drawRect(selColor.copy(alpha = 0.16f), Offset(0f, t[selRow].toFloat()), Size(size.width, maxOf(rowPx, heights[ids[selRow]] ?: rowPx).toFloat()))
             val stroke = Stroke(width = 1.6.dp.toPx(), cap = StrokeCap.Round)
             for (e in tree.edges) {
                 val color = Color(inks.edge(tree, e))
@@ -393,18 +395,24 @@ private fun TreeCanvas(repo: Repo, tree: Tree) {
             for ((i, commit) in repo.commits.withIndex()) {
                 val o = opened[commit.id]
                 Column(Modifier.fillMaxWidth()) {
-                    Row(Modifier.height(row).padding(end = 8.dp), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-                        // Open, its subject runs on into the card under it, cut where this line ends.
-                        Text(
-                            commit.subject,
-                            color = c.text,
-                            fontSize = 13.sp,
-                            fontWeight = if (o?.open == true) FontWeight.SemiBold else FontWeight.Normal,
-                            maxLines = 1,
-                            overflow = if (o?.open == true) TextOverflow.Clip else TextOverflow.Ellipsis,
-                            onTextLayout = { t -> t.getLineEnd(0, visibleEnd = true).let { if (cut[commit.id] != it) cut[commit.id] = it } },
-                            modifier = Modifier.weight(1f),
-                        )
+                    // The whole message, the row as tall as it needs: its first line level with the dot.
+                    Row(
+                        Modifier.heightIn(min = row).padding(end = 8.dp)
+                            .onSizeChanged { if (heights[commit.id] != it.height) heights[commit.id] = it.height },
+                        verticalAlignment = androidx.compose.ui.Alignment.Top,
+                    ) {
+                        Column(Modifier.weight(1f).padding(vertical = lineGap)) {
+                            Text(
+                                commit.subject,
+                                color = c.text,
+                                fontSize = 13.sp,
+                                lineHeight = 18.sp,
+                                fontWeight = if (o?.open == true) FontWeight.SemiBold else FontWeight.Normal,
+                            )
+                            if (commit.body.isNotEmpty()) {
+                                Text(commit.body, color = c.text.copy(alpha = 0.8f), fontSize = 12.sp, lineHeight = 17.sp, modifier = Modifier.padding(top = 3.dp))
+                            }
+                        }
                         // Shown whole past the cap, or capped again.
                         if (o != null && o.open && (o.whole || o.natural > capPx)) {
                             Text(
@@ -415,10 +423,7 @@ private fun TreeCanvas(repo: Repo, tree: Tree) {
                             )
                         }
                     }
-                    if (o != null) {
-                        val rest = commit.subject.substring((cut[commit.id] ?: commit.subject.length).coerceIn(0, commit.subject.length))
-                        OpenCard(repo, tree, i, inks, o, capPx, rest) { opened.remove(commit.id) }
-                    }
+                    if (o != null) OpenCard(repo, tree, i, inks, o, capPx) { opened.remove(commit.id) }
                 }
             }
         }
@@ -427,7 +432,7 @@ private fun TreeCanvas(repo: Repo, tree: Tree) {
 
 /** The card of an open row, its height gliding to fit it; [onClosed] once it has shut. */
 @Composable
-private fun OpenCard(repo: Repo, tree: Tree, row: Int, inks: TreeInks, o: OpenRow, capPx: Int, rest: String, onClosed: () -> Unit) {
+private fun OpenCard(repo: Repo, tree: Tree, row: Int, inks: TreeInks, o: OpenRow, capPx: Int, onClosed: () -> Unit) {
     val c = LocalColors.current
     val scroll = rememberScrollState()
     val target = when {
@@ -473,7 +478,7 @@ private fun OpenCard(repo: Repo, tree: Tree, row: Int, inks: TreeInks, o: OpenRo
             CommitBody(
                 pick(repo, tree, row, inks),
                 subject = false,
-                rest = rest,
+                message = false,
                 modifier = Modifier.fillMaxWidth().onSizeChanged { o.natural = it.height }
                     .padding(start = 2.dp, end = 12.dp, top = 2.dp, bottom = 10.dp),
             )

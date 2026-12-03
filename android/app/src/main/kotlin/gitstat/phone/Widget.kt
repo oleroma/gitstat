@@ -208,47 +208,33 @@ private fun RepoView(repo: Repo, dark: Boolean, prefs: Preferences) {
         items(rows) { r ->
             val commit = repo.commits[r]
             val open = commit.id in opened
-            val above = r > 0 && repo.commits[r - 1].id in opened
             val toggle = actionRunCallback<ToggleCommit>(actionParametersOf(SlugKey to repo.slug, CommitKey to commit.id))
             Row(GlanceModifier.fillMaxWidth().clickable(toggle)) {
-                // The tree's slice for this row, and its lines carried on past an open commit's card.
+                // The tree's slice for this row, and its lines carried on down past its message.
                 Column(GlanceModifier.width(sliceDp.dp).fillMaxHeight()) {
-                    val slice = sliceBitmap(tree, r, inks, bgArgb, (sliceDp * scale).toInt(), (COMMIT_DP * scale).toInt(), scale, open, above)
+                    val slice = sliceBitmap(tree, r, inks, bgArgb, (sliceDp * scale).toInt(), (COMMIT_DP * scale).toInt(), scale, open = true, openAbove = r > 0)
                     Image(
                         provider = ImageProvider(slice),
                         contentDescription = null,
                         contentScale = ContentScale.FillBounds,
                         modifier = GlanceModifier.width(sliceDp.dp).height(COMMIT_DP.dp),
                     )
-                    if (open) {
-                        Image(
-                            provider = ImageProvider(gapBitmap(tree, r, inks, (sliceDp * scale).toInt(), 8, scale)),
-                            contentDescription = null,
-                            contentScale = ContentScale.FillBounds,
-                            modifier = GlanceModifier.width(sliceDp.dp).fillMaxHeight(),
-                        )
-                    }
+                    Image(
+                        provider = ImageProvider(gapBitmap(tree, r, inks, (sliceDp * scale).toInt(), 8, scale)),
+                        contentDescription = null,
+                        contentScale = ContentScale.FillBounds,
+                        modifier = GlanceModifier.width(sliceDp.dp).fillMaxHeight(),
+                    )
                 }
                 Spacer(GlanceModifier.width(6.dp))
-                Column(GlanceModifier.defaultWeight()) {
-                    if (open) {
-                        // Open, the subject shows whole, its first line beside the dot, and the card goes on under it.
-                        Text(
-                            commit.subject,
-                            style = TextStyle(color = text, fontSize = 13.sp, fontWeight = FontWeight.Bold),
-                            modifier = GlanceModifier.padding(top = 6.dp),
-                        )
-                    } else {
-                        Row(GlanceModifier.fillMaxWidth().height(COMMIT_DP.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Text(
-                                commit.subject,
-                                style = TextStyle(color = text, fontSize = 13.sp),
-                                maxLines = 1,
-                                modifier = GlanceModifier.defaultWeight(),
-                            )
-                            Spacer(GlanceModifier.width(6.dp))
-                            Text(ago(commit.time * 1000), style = TextStyle(color = muted, fontSize = 11.sp), maxLines = 1)
-                        }
+                // The whole message, its first line beside the dot; open, its id, who, when and size under it.
+                Column(GlanceModifier.defaultWeight().padding(top = 6.dp, bottom = 6.dp)) {
+                    Text(
+                        commit.subject,
+                        style = TextStyle(color = text, fontSize = 13.sp, fontWeight = if (open) FontWeight.Bold else FontWeight.Normal),
+                    )
+                    if (commit.body.isNotEmpty()) {
+                        Text(commit.body, style = TextStyle(color = text, fontSize = 12.sp), modifier = GlanceModifier.padding(top = 2.dp))
                     }
                     if (open) OpenCommit(repo, r, prefs[detailKey(commit.id)])
                 }
@@ -258,17 +244,14 @@ private fun RepoView(repo: Repo, dark: Boolean, prefs: Preferences) {
 }
 
 /**
- * An open commit's card under its subject, the whole of it as the app's vertical view shows it:
- * the rest of its message, then its id, who and when, and its size, read from GitHub on opening.
+ * An open commit's details under its message, as the app's vertical view shows them: its id,
+ * who and when, and its size, read from GitHub on opening.
  */
 @Composable
 private fun OpenCommit(repo: Repo, row: Int, detail: String?) {
     val commit = repo.commits[row]
     val parts = detail?.split('|', limit = 4)
-    val message = parts?.getOrNull(3)
-    val body = message?.substringAfter('\n', "")?.trim().orEmpty()
-    Column(GlanceModifier.fillMaxWidth().padding(bottom = 8.dp, end = 4.dp)) {
-        if (body.isNotEmpty()) Text(body, style = TextStyle(color = text, fontSize = 12.sp))
+    Column(GlanceModifier.fillMaxWidth().padding(top = 2.dp, end = 4.dp)) {
         val meta = commit.id.take(7) + " · " + commit.author.ifEmpty { "someone" } + " · " + WHEN.format(Instant.ofEpochSecond(commit.time))
         Text(meta, style = TextStyle(color = muted, fontSize = 11.sp), modifier = GlanceModifier.padding(top = 2.dp))
         val size = when {

@@ -160,7 +160,10 @@ class GitHub(private val post: (query: String) -> String) {
             append("}")
         }
 
-        private const val COMMIT = "oid committedDate messageHeadline author{name} parents(first:3){nodes{oid}}"
+        /** The most of a commit's message body kept in the snapshot, chars. */
+        private const val MAX_BODY = 4_000
+
+        private const val COMMIT = "oid committedDate messageHeadline messageBody author{name} parents(first:3){nodes{oid}}"
 
         fun commitQuery(repo: Repo, id: String): String =
             "query{repository(owner:${quote(repo.owner)},name:${quote(repo.name)})" +
@@ -222,8 +225,9 @@ class GitHub(private val post: (query: String) -> String) {
                         id = id,
                         parents = n.obj("parents").arr("nodes").mapNotNull { (it as? JsonObject)?.str("oid") },
                         time = n.str("committedDate")?.let { seconds(it) } ?: 0,
-                        subject = (n.str("messageHeadline") ?: "").take(120),
+                        subject = (n.str("messageHeadline") ?: "").take(500),
                         author = n.obj("author").str("name") ?: "",
+                        body = (n.str("messageBody") ?: "").trim().take(MAX_BODY),
                     )
                 }
             }
