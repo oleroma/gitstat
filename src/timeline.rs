@@ -368,6 +368,8 @@ pub struct Timelines {
     table_len: f32,
     table_layouts: chrono::Layouts,
     table_parked: bool,
+    /// The table's ruler's left edge, window px.
+    table_ruler_left: f32,
     table_lit: bool,
     table_at: f32,
     table_pivot: Option<(f64, Instant)>,
@@ -485,7 +487,9 @@ impl Timelines {
             table_ruler: chrono::Ruler::table(),
             table_len: 0.0,
             table_layouts: Default::default(),
-            table_parked: false,
+            // The window's table opens side by side in time from the start.
+            table_parked: true,
+            table_ruler_left: 0.0,
             table_lit: false,
             table_at: 0.0,
             table_pivot: None,

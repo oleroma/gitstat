@@ -36,6 +36,19 @@ pub(super) struct Marks {
     pub weekends: Vec<(f32, f32, f32)>,
     /// Side by side, the rows of stacks: each one's words beside it.
     pub rows: Vec<RowMark>,
+    /// Side by side, each open row's band over the rows it opened into.
+    pub bands: Vec<BandMark>,
+}
+
+/// An open row of stacks on the ruler: it has no row of its own, its
+/// rows lie in its stead between `top` and `bottom`, its name at their
+/// head and a bar beside them, set in by how deep it is.
+pub(super) struct BandMark {
+    pub top: f32,
+    pub bottom: f32,
+    pub words: String,
+    pub depth: u8,
+    pub level: chrono::Level,
 }
 
 /// A row of stacks' words on the ruler: where its middle is, how deep
@@ -62,6 +75,7 @@ pub(super) fn marks(s: &Scale, len: f32, height: f32, offset: i64) -> Marks {
         fine: Vec::new(),
         weekends: Vec::new(),
         rows: Vec::new(),
+        bands: Vec::new(),
     };
     if len <= 0.0 {
         return m;
@@ -133,6 +147,9 @@ fn rows(s: &Scale, len: f32, height: f32, offset: i64, slots: &Slots, slotted: f
         TABLE_HEAD + len - (TABLE_HEAD - reach),
     );
     for r in &slots.rows[near] {
+        if r.open {
+            continue;
+        }
         let y = s.row_y(len, r);
         if !seen(y) {
             continue;
@@ -150,10 +167,8 @@ fn rows(s: &Scale, len: f32, height: f32, offset: i64, slots: &Slots, slotted: f
     let mut newer: Option<i64> = None;
     let mut topmost = true;
     for (i, &(y, r, _)) in shown.iter().enumerate() {
-        if r.depth != 0 {
-            continue;
-        }
-        let (_, key, span) = slot_words(r.level, r.start, offset);
+        // Where the day (or month, or year) of the top level changes.
+        let (_, key, span) = slot_words(slots.level, slots.level.start(r.start, offset), offset);
         let first = topmost && y >= TABLE_HEAD + s.slot / 2.0 - 1.0;
         if newer.is_some_and(|k| k != key) {
             m.coarse.push((y - s.slot / 2.0, String::new(), slotted));
@@ -175,9 +190,30 @@ fn rows(s: &Scale, len: f32, height: f32, offset: i64, slots: &Slots, slotted: f
             level: r.level,
         });
     }
+    let half = s.slot / 2.0;
+    for &o in &slots.opened {
+        let r = &slots.rows[o];
+        let (Some(newest), Some(oldest)) =
+            (slots.rows.get(o + 1), slots.rows.get(slots.last_under(o)))
+        else {
+            continue;
+        };
+        let (top, bottom) = (s.row_y(len, newest) - half, s.row_y(len, oldest) + half);
+        if bottom < TABLE_HEAD - reach || top > height + reach {
+            continue;
+        }
+        m.bands.push(BandMark {
+            top,
+            bottom,
+            words: slot_words(r.level, r.start, offset).0,
+            depth: r.depth,
+            level: r.level,
+        });
+    }
+    m.bands.sort_by_key(|b| b.depth);
     if let Some((was, e)) = toggled {
         for r in &was.rows {
-            if slots.place.contains_key(&(r.level, r.start.to_bits())) {
+            if r.open || slots.place.contains_key(&(r.level, r.start.to_bits())) {
                 continue;
             }
             let y = s.row_y(len, r);
@@ -338,6 +374,7 @@ impl Timelines {
                 // the mouse and the columns to load their history.
                 placed.update(cx, |t, _| {
                     t.place_table(f32::from(bounds.top()), f32::from(bounds.size.height));
+                    t.table_ruler_left = f32::from(bounds.right()) - TABLE_RULER;
                 });
                 window.insert_hitbox(bounds, HitboxBehavior::Normal)
             },
@@ -405,7 +442,10 @@ impl Timelines {
             })
             .on_mouse_down(gpui::MouseButton::Left, move |e, _, cx| {
                 click.update(cx, |t, cx| {
-                    if let Some(r) = t.stack_at(f32::from(e.position.y))
+                    let (x, y) = (f32::from(e.position.x), f32::from(e.position.y));
+                    if let Some(r) = t.table_band_at(x - t.table_ruler_left, y) {
+                        t.toggle_stack(Axis::Table, r.level, r.start, cx);
+                    } else if let Some(r) = t.stack_at(y)
                         && r.opens()
                     {
                         t.toggle_stack(Axis::Table, r.level, r.start, cx);
@@ -658,6 +698,50 @@ fn paint_ruler(
                 (dev(x + 10.0), dev(y - 6.5)),
                 13.0,
                 Some(dev((words_right + 4.0 - x - 10.0).max(0.0))),
+                Align::Left,
+            );
+        }
+        // Over them, each open row's band: a bar beside the rows it opened
+        // into, its name at their head, held in view while any of them is.
+        // A click on either closes it.
+        let band_look = Look::new(10.5, colors.ruler).bold();
+        for b in &m.bands {
+            let (a, z) = (
+                ink::pos(s, top + b.top, 1.0).max(top + TABLE_HEAD),
+                ink::pos(s, top + b.bottom, 1.0).min(bottom),
+            );
+            if z <= a {
+                continue;
+            }
+            let x = left + chrono::BAND_LEFT + b.depth as f32 * chrono::BAND_INDENT;
+            window.paint_quad(fill(
+                Bounds::new(point(px(x), px(a + 2.0)), size(px(3.0), px(z - a - 4.0))),
+                colors.ruler.opacity(0.35 * t),
+            ));
+            let name = chrono::band_name_y(top + b.top, b.depth)
+                .max(top + TABLE_HEAD + 10.0 + b.depth as f32 * 15.0)
+                .min(z - 8.0);
+            let words = format!("▾ {}", b.words);
+            let wx = x + 6.0;
+            let w = text::width(&words, &band_look, window).min(words_right + 4.0 - wx);
+            window.paint_quad(fill(
+                Bounds::new(
+                    point(px(wx - 2.0), px(name - 7.5)),
+                    size(px(w + 4.0), px(15.0)),
+                ),
+                ink::over(colors.ruler.opacity(chrono::shade(b.level) * t), r.surface),
+            ));
+            let look = Look {
+                color: colors.ruler.opacity(t),
+                ..band_look
+            };
+            text::paint(
+                window,
+                &words.into(),
+                &look,
+                (dev(wx), dev(name - 6.5)),
+                13.0,
+                Some(dev((words_right + 4.0 - wx).max(0.0))),
                 Align::Left,
             );
         }

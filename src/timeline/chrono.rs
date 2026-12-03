@@ -313,6 +313,17 @@ fn holds(row: &SlotRow, time: f64) -> bool {
     row.level.start(time, local_offset()) == row.start
 }
 
+/// An open row's band on the table's ruler: its bar's left, px from the
+/// ruler's left, and how far each level in sets it.
+pub(super) const BAND_LEFT: f32 = 2.0;
+pub(super) const BAND_INDENT: f32 = 9.0;
+
+/// Where an open row's name sits on the table's ruler, its band's top at
+/// `top`: the deeper, the lower, so nested names don't meet.
+pub(super) fn band_name_y(top: f32, depth: u8) -> f32 {
+    top + 10.0 + depth as f32 * 15.0
+}
+
 /// How dark a slot of `level` is shaded on the ruler: the finer the
 /// darker, single commits darkest and years lightest.
 pub fn shade(level: Level) -> f32 {
@@ -346,12 +357,6 @@ pub const TABLE_LEVELS: [Level; 5] = [
     Level::Month,
     Level::Year,
 ];
-
-/// The table's level a step finer (`by` < 0) or coarser than `level`.
-fn table_step(level: Level, by: i32) -> Option<Level> {
-    let i = TABLE_LEVELS.iter().position(|&l| l == level).unwrap_or(2) as i32 + by;
-    TABLE_LEVELS.get(usize::try_from(i).ok()?).copied()
-}
 
 /// The layout a change of layout leaves: its slots (None: in time), its
 /// pan, and how far the change has come.
@@ -387,12 +392,11 @@ impl Default for Ruler {
 }
 
 impl Ruler {
-    /// The table's ruler: a slot a row tall, with room under it for the
-    /// plates of a stack.
+    /// The table's ruler: side by side a month a row, as the panel's, a
+    /// row a stack's card tall with room under it for its plates.
     pub(super) fn table() -> Self {
         Self {
             slot: super::column::STACK_SLOT,
-            level: None,
             ..Self::default()
         }
     }
@@ -719,12 +723,13 @@ impl Timelines {
             .collect();
         leaves.sort_by(|a, b| a.0.total_cmp(&b.0));
         leaves.dedup_by(|a, b| a.0 == b.0);
-        // Along the panel's strips an open slot takes no place of its own.
+        // An open slot takes no place of its own: its slots lie side by
+        // side in its stead, between its neighbours.
         let mut backs = Vec::with_capacity(out.len());
         let mut back = 0.0;
         for r in &out {
             backs.push(back);
-            if !(a == Axis::Panel && r.open) {
+            if !r.open {
                 back += 1.0;
             }
         }
@@ -990,26 +995,14 @@ impl Timelines {
         if r.shift.as_ref().is_some_and(|s| s.morph.shown(now).1) {
             return;
         }
-        if let Some(level) = r.level {
-            // Side by side, zooming in goes finer, down to each commit, and
-            // zooming out coarser, up to a year: never back to time, which
-            // only the toggle does. The table's levels have no week.
-            let by = if notches > 0.0 {
-                -1
-            } else if notches < 0.0 {
-                1
-            } else {
-                0
+        if r.level.is_some() {
+            // Side by side the wheel only scrolls: the level changes by its
+            // buttons alone.
+            let by = match a {
+                Axis::Panel => notches * STEP * 3.0,
+                Axis::Table => -notches * super::column::ROW,
             };
-            let to = match (a, by) {
-                (_, 0) => None,
-                (Axis::Table, by) => table_step(level, by),
-                (Axis::Panel, -1) => level.finer(),
-                (Axis::Panel, _) => level.coarser(),
-            };
-            if let Some(to) = to {
-                self.lay_out(a, Some(to), x, right, cx);
-            }
+            self.pan_by(a, by, cx);
             return;
         }
         let to = (r.spp / ZOOM_STEP.powf(notches)).clamp(r.min_spp(), MAX_SPP);
@@ -1352,6 +1345,20 @@ impl Timelines {
         }
     }
 
+    /// Whether axis `a`'s stack `key` is open: the newest month starts
+    /// open, into its days, and a click on any stack turns it over.
+    fn is_open(&self, a: Axis, key: (Level, i64)) -> bool {
+        let newest = self
+            .ruled(a)
+            .iter()
+            .filter(|(_, g)| !g.commits.is_empty())
+            .map(|(_, g)| moment(g, 0))
+            .reduce(f64::max);
+        let first = newest
+            .is_some_and(|t| key == (Level::Month, Level::Month.start(t, local_offset()) as i64));
+        self.stacks_of(a).0.contains(&key) != first
+    }
+
     fn stack_rows(
         &self,
         a: Axis,
@@ -1368,9 +1375,8 @@ impl Timelines {
             while j < moments.len() && level.start(moments[j], offset) == start {
                 j += 1;
             }
-            let open = inner(level).is_some()
-                && j - i > 1
-                && self.stacks_of(a).0.contains(&(level, start as i64));
+            let open =
+                inner(level).is_some() && j - i > 1 && self.is_open(a, (level, start as i64));
             out.push(SlotRow {
                 level,
                 start,
@@ -1421,11 +1427,14 @@ impl Timelines {
             Axis::Panel => (&mut self.panel_stacks, &mut self.panel_stacks_gen),
             Axis::Table => (&mut self.table_stacks, &mut self.table_stacks_gen),
         };
-        if stacks.remove(&key) {
+        // The set holds the stacks not as they start: the newest month
+        // starts open.
+        if !stacks.remove(&key) {
+            stacks.insert(key);
+        }
+        if row.open {
             // What was open inside it closes with it.
             stacks.retain(|&(l, t)| !((l as u8) < (level as u8) && holds(&row, t as f64)));
-        } else {
-            stacks.insert(key);
         }
         *changes += 1;
         let new = self.slots_for(a, base);
@@ -1646,6 +1655,34 @@ impl Timelines {
 
     /// Where the table's ruler is in its window: its top, and how tall it
     /// is, logical px.
+    /// The open row of stacks whose band on the table's ruler is at `x` px
+    /// from the ruler's left and window y `y`: on its bar, or its name at
+    /// its head. A click there closes it.
+    pub(super) fn table_band_at(&self, x: f32, y: f32) -> Option<SlotRow> {
+        let (s, _) = self.scale_on(Axis::Table, Instant::now());
+        let slots = s.slots.as_deref()?;
+        let (len, half) = (self.table_len, s.slot / 2.0);
+        let y = y - self.table_at;
+        slots
+            .opened
+            .iter()
+            .filter_map(|&o| {
+                let r = slots.rows[o];
+                let newest = slots.rows.get(o + 1)?;
+                let oldest = slots.rows.get(slots.last_under(o))?;
+                let (top, bottom) = (s.row_y(len, newest) - half, s.row_y(len, oldest) + half);
+                if !(top..bottom).contains(&y) {
+                    return None;
+                }
+                let d = r.depth as f32;
+                let bar =
+                    (BAND_LEFT + d * BAND_INDENT..BAND_LEFT + (d + 1.0) * BAND_INDENT).contains(&x);
+                let name = (y - band_name_y(top, r.depth)).abs() < 8.0;
+                (bar || name).then_some(r)
+            })
+            .max_by_key(|r| r.depth)
+    }
+
     pub(super) fn place_table(&mut self, top: f32, height: f32) {
         self.table_at = top;
         self.table_len = (height - TABLE_HEAD).max(0.0);

@@ -125,7 +125,8 @@ through time together; Ctrl+wheel on a column, or the wheel on the
 ruler, zooms about the mouse, down to a second a row. Commits too close
 together overlap, the newest on top, until you zoom in. At the ruler's
 top, **timeline** and **side by side** switch, as on the panel's
-chronology. Side by side, each row is one interval (each commit, an
+chronology. The window opens in time, side by side, a month a row, with
+the newest month already open into its days. Side by side, each row is one interval (each commit, an
 hour, a day, a month or a year) and each column shows a stack there:
 a card of fixed height with its newest commit's line, how many it holds
 ("40+" while older history is still loading) and that commit's card,
@@ -139,11 +140,13 @@ and another right click closes it. The ruler shades each row by its
 scale, the finer the darker: single commits darkest, years lightest. A click on a
 row's words on the ruler, or on a stack, opens it into the stacks
 under it: a year into months, a month into days, a day into hours, an
-hour into its commits. Weeks don't nest. The rows under it glide down
-to make room, and another click closes it again. The wheel on the ruler
-steps finer or coarser. In time, a click on a row opens that commit's
+hour into its commits. Weeks don't nest. Its rows take its place between
+its neighbours, with no gap, under a bar on the ruler with its name at
+their head; a click on the bar or the name closes it. Side by side the
+wheel (with Ctrl too, on the ruler) only scrolls; only the level
+buttons change the level. Zooming is the timeline's. In time, a click on a row opens that commit's
 card over the rows under it. The panel's chronology opens side by side, a
-month a slot, and nests the same way. Each slot's card is a deck: its
+month a slot (the newest open into its days), where the wheel only scrolls, and nests the same way. Each slot's card is a deck: its
 picked commit open in a frame of fixed height (the wheel reads on down a
 long one), three newer commits' lines over it and three older under it,
 fading away from it. Ctrl+wheel flips the deck, and a click on a line picks
