@@ -27,6 +27,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -63,8 +64,6 @@ import androidx.compose.animation.core.tween
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.ui.draw.clipToBounds
-import androidx.compose.ui.draw.drawWithContent
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.layout.layout
 import kotlin.math.roundToInt
 import gitstat.core.Repo
@@ -298,6 +297,8 @@ internal class OpenRow {
     var whole by mutableStateOf(false)
     /** Px the card takes laid out whole, once it has been. */
     var natural by mutableIntStateOf(0)
+    /** Px the card's details (who, when, size, branches) take. */
+    var details by mutableIntStateOf(0)
 }
 
 /**
@@ -508,7 +509,7 @@ private fun TreeCanvas(repo: Repo, tree: Tree, rows: SnapshotStateMap<Int, Boole
 @Composable
 private fun OpenCard(repo: Repo, tree: Tree, row: Int, inks: TreeInks, o: OpenRow, capPx: Int, rest: String, onClosed: () -> Unit) {
     val c = LocalColors.current
-    val scroll = rememberScrollState()
+    val density = LocalDensity.current
     val target = when {
         !o.open -> 0
         o.whole -> o.natural
@@ -518,9 +519,12 @@ private fun OpenCard(repo: Repo, tree: Tree, row: Int, inks: TreeInks, o: OpenRo
         o.height.animateTo(target.toFloat(), tween(OPEN_MS, easing = FastOutSlowInEasing))
         if (!o.open) onClosed()
     }
-    // Scrolled no further than its new height lets it.
-    LaunchedEffect(o.whole) { if (o.whole) scroll.animateScrollTo(0) }
-    val bg = c.surface
+    // At the fixed height nothing scrolls: the details always show whole, and the message gets
+    // the lines left above them, cut with "…"; held open whole, all of it.
+    val lines = if (o.whole) Int.MAX_VALUE else with(density) {
+        val room = capPx - o.details - 5.dp.toPx() - 10.dp.toPx()
+        (room / 18.sp.toPx()).toInt().coerceAtLeast(1)
+    }
     Box(
         Modifier.fillMaxWidth()
             .layout { m, cons ->
@@ -533,31 +537,24 @@ private fun OpenCard(repo: Repo, tree: Tree, row: Int, inks: TreeInks, o: OpenRo
                 // The card fades with its height.
                 val full = minOf(o.natural, capPx).coerceAtLeast(1)
                 alpha = (o.height.value / full).coerceIn(0f, 1f)
-            }
-            .drawWithContent {
-                drawContent()
-                // Fades where the card runs on past its cap.
-                val more = scroll.maxValue - scroll.value
-                if (more > 0) {
-                    val fade = 24.dp.toPx() * (more / 24.dp.toPx()).coerceAtMost(1f)
-                    drawRect(
-                        Brush.verticalGradient(listOf(bg.copy(alpha = 0f), bg), startY = size.height - fade, endY = size.height),
-                        Offset(0f, size.height - fade),
-                        Size(size.width, fade),
-                    )
-                }
             },
     ) {
-        Column(Modifier.verticalScroll(scroll)) {
-            // The rest of the message, on from the row's line, then who, when and the rest.
-            Column(
-                Modifier.fillMaxWidth().onSizeChanged { o.natural = it.height }
-                    .padding(start = 2.dp, end = 12.dp, top = 0.dp, bottom = 10.dp),
-                verticalArrangement = Arrangement.spacedBy(5.dp),
-            ) {
-                if (rest.isNotEmpty()) Text(rest, color = c.text, fontSize = 13.sp, lineHeight = 18.sp)
-                CommitBody(pick(repo, tree, row, inks), subject = false, message = false)
+        // The rest of the message, on from the row's line, then who, when and the rest.
+        Column(
+            Modifier.fillMaxWidth().wrapContentHeight(androidx.compose.ui.Alignment.Top, unbounded = true)
+                .onSizeChanged { o.natural = it.height }
+                .padding(start = 2.dp, end = 12.dp, top = 0.dp, bottom = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+            if (rest.isNotEmpty()) {
+                Text(rest, color = c.text, fontSize = 13.sp, lineHeight = 18.sp, maxLines = lines, overflow = TextOverflow.Ellipsis)
             }
+            CommitBody(
+                pick(repo, tree, row, inks),
+                subject = false,
+                message = false,
+                modifier = Modifier.onSizeChanged { o.details = it.height },
+            )
         }
     }
 }

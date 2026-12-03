@@ -529,7 +529,8 @@ aren't on the default branch yet, and green when everything is merged.
   the tree). Each commit's row shows the first line of its message;
   tap a row to open it to a fixed height, as on the PC: the rest of the
   message runs on in a card under it with its id, author, time, size and
-  branches (it scrolls inside). A long hold opens it to its full height,
+  branches (nothing scrolls: a long message is cut with "…" so the
+  details always show). A long hold opens it to its full height,
   and it folds back to the fixed height when you swipe to another repo;
   tap it again to close it. As on the PC's table, thin lines part the
   rows, a row opens across every repo (swipe to the next and the same row
