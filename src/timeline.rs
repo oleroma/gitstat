@@ -1832,7 +1832,7 @@ impl Timelines {
                 });
             })
             // Side by side, a click on a slot's words opens it into the
-            // slots under it; one on an open slot's name, along the top,
+            // slots under it; one anywhere else on an open slot's shade
             // closes it.
             .on_mouse_down(gpui::MouseButton::Left, move |e, _, cx| {
                 click.update(cx, |t, cx| {
@@ -1840,8 +1840,12 @@ impl Timelines {
                         return;
                     }
                     let x = f32::from(e.position.x) - t.ruler_at.0;
-                    let head = f32::from(e.position.y) - t.ruler_top < 16.0;
-                    if head && let Some(r) = t.band_at(x) {
+                    // The slots' words lie on the second line; elsewhere
+                    // an open slot's shade closes it.
+                    let y = f32::from(e.position.y) - t.ruler_top;
+                    let words = (14.0..34.0).contains(&y)
+                        && t.slot_at(x).is_some_and(|r| r.opens());
+                    if !words && let Some(r) = t.band_at(x) {
                         cx.stop_propagation();
                         t.toggle_stack(Axis::Panel, r.level, r.start, cx);
                     } else if let Some(r) = t.slot_at(x)

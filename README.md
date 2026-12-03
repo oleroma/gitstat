@@ -142,8 +142,8 @@ fading away from it. Ctrl+wheel flips the deck, and a click on a line picks
 that commit. A click on the deck, or on the slot's words on the ruler,
 opens the slot into the slots under it, which take its place side by side,
 with no gap, between its neighbours. On the ruler an open slot's name heads
-a shade over its slots, darker the deeper it is, and a click on that name
-closes it. A slot or row holding a single commit doesn't open. The button
+a shade over its slots, darker the deeper it is, and a click on the shade (away from the words
+of the slots in it, which open them) closes it. A slot or row holding a single commit doesn't open. The button
 again glides the rows back. Closing the window turns the table back into rows before the flip,
 and opening it turns it into time again after.
 
