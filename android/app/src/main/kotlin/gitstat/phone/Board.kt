@@ -11,6 +11,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.pager.HorizontalPager
@@ -57,6 +58,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -95,6 +97,8 @@ fun Board(
     onHealth: () -> Unit,
     /** A repo's tab was tapped: back to the list of rows, that repo lit. */
     onTab: (Repo) -> Unit,
+    /** A repo's header was held: its menu. */
+    onMenu: (Repo) -> Unit = {},
 ) {
     val repos = remember(snap) { snap.sorted() }
     val trees = remember(snap) { repos.associate { it.slug to it.tree() } }
@@ -135,7 +139,7 @@ fun Board(
         // The pages either side kept laid out, so a swipe finds them ready.
         HorizontalPager(state = pager, modifier = Modifier.fillMaxSize(), beyondViewportPageCount = 1, key = { repos[it].slug }) { page ->
             val repo = repos[page]
-            RepoPage(repo, trees.getValue(repo.slug), snap.login, "${page + 1} / ${repos.size}", openRows, sharedScroll, cells, current = page == pager.currentPage)
+            RepoPage(repo, trees.getValue(repo.slug), snap.login, "${page + 1} / ${repos.size}", openRows, sharedScroll, cells, current = page == pager.currentPage, onMenu = onMenu)
         }
     }
 }
@@ -190,6 +194,7 @@ private fun Pill(repo: Repo, selected: Boolean, onClick: () -> Unit) {
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun RepoPage(
     repo: Repo,
@@ -200,6 +205,7 @@ private fun RepoPage(
     sharedScroll: androidx.compose.runtime.MutableIntState,
     cells: Map<String, Cells>,
     current: Boolean,
+    onMenu: (Repo) -> Unit,
 ) {
     val c = LocalColors.current
     // The header opens the repo's health in place of its tree, as on the PC; again, or back, shuts it.
@@ -211,8 +217,12 @@ private fun RepoPage(
     // The page on screen tells where the trees stand; the pages beside it, half seen while swiping, stand there too.
     LaunchedEffect(current) {
         if (current) {
+            // A shorter repo stops at its own end, but the shared place stays: only the finger
+            // moving this page moves it, so swiping past a short repo keeps the others where they were.
             treeScroll.scrollTo(sharedScroll.intValue)
-            androidx.compose.runtime.snapshotFlow { treeScroll.value }.collect { sharedScroll.intValue = it }
+            androidx.compose.runtime.snapshotFlow { treeScroll.value }.collect {
+                if (treeScroll.isScrollInProgress) sharedScroll.intValue = it
+            }
         } else {
             androidx.compose.runtime.snapshotFlow { sharedScroll.intValue }.collect { treeScroll.scrollTo(it) }
         }
@@ -224,7 +234,9 @@ private fun RepoPage(
             .clip(RoundedCornerShape(12.dp)),
     ) {
         Column(
-            Modifier.fillMaxWidth().clickable { health = !health }.padding(horizontal = 14.dp, vertical = 8.dp),
+            Modifier.fillMaxWidth()
+                .combinedClickable(onLongClick = { onMenu(repo) }) { health = !health }
+                .padding(horizontal = 14.dp, vertical = 8.dp),
         ) {
             Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
                 RepoMark(repo, 24.dp)
@@ -240,14 +252,23 @@ private fun RepoPage(
                 )
                 Text(position, color = c.muted, fontSize = 12.sp)
             }
-            val n = repo.hanging.size
+            // The repo summed up, as the PC's column header: its branches by fate, each count in its colour.
+            val fates = remember(repo) { gitstat.core.RepoHealth.of(repo, System.currentTimeMillis() / 1000).fates }
+            val tones = mapOf(gitstat.core.Fate.MERGED to c.purple, gitstat.core.Fate.IN_REVIEW to c.green, gitstat.core.Fate.HANGING to c.red)
             Text(
-                when {
-                    repo.problem != null -> "couldn't read"
-                    n > 0 -> "${branchCount(n)} not merged: " + repo.hanging.joinToString(", ") { it.name }
-                    else -> "all merged"
-                } + if (repo.owner != login) " · ${repo.owner}" else "",
-                color = if (n > 0) c.red else c.muted,
+                androidx.compose.ui.text.buildAnnotatedString {
+                    val parts = gitstat.core.Fate.entries.mapNotNull { f -> fates[f]?.size?.takeIf { it > 0 }?.let { f to it } }
+                    when {
+                        repo.problem != null -> append("couldn't read")
+                        parts.isEmpty() -> append("only ${repo.defaultBranch}")
+                        else -> parts.forEachIndexed { i, (f, count) ->
+                            if (i > 0) append("  ")
+                            withStyle(androidx.compose.ui.text.SpanStyle(color = tones.getValue(f))) { append("● $count ${f.words}") }
+                        }
+                    }
+                    if (repo.owner != login) append(" · ${repo.owner}")
+                },
+                color = c.muted,
                 fontSize = 13.sp,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,

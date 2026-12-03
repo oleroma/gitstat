@@ -555,6 +555,13 @@ aren't on the default branch yet, and green when everything is merged.
   commit gets a slot of its own, or each hour, day, week, month or year
   one card (chosen beside the button; a pinch there goes finer or
   coarser). A tap on its tree closes the row.
+- **Filter, hide, menu**: the box at the top of the rows view keeps only
+  repos whose name or a branch holds what you type. Holding a repo's name
+  (or its header in the vertical view) opens its menu: Open on GitHub, Copy
+  branch name, Copy address, Hide this repo; ⋮ > Hidden repos… shows them
+  again. Hidden repos stay out of the widget too. Each page's header sums the
+  repo up as the PC's column header does: its branches merged, in review and
+  not merged, each count in its colour.
 - **Pull requests**: under the rows, every open pull request, as at the
   bottom of the PC's panel: those asking your review first, then those with
   failing checks, conflicts or changes asked for, drafts last. Each shows its

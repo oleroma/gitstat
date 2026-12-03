@@ -27,6 +27,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /** What the screens show. */
@@ -39,6 +40,8 @@ data class UiState(
     val rows: Boolean = false,
     /** The kinds of news told ([gitstat.core.NewsKind] names). */
     val newsOn: Set<String> = emptySet(),
+    /** Repos hidden from every view, by slug. */
+    val hidden: Set<String> = emptySet(),
 )
 
 /**
@@ -67,6 +70,7 @@ object Hub {
                 notify = store.notify,
                 rows = store.rows,
                 newsOn = store.newsOn,
+                hidden = store.hidden,
             )
             loaded = true
         }
@@ -132,6 +136,12 @@ object Hub {
     fun setNotify(context: Context, on: Boolean) {
         Store(context).notify = on
         _state.update { it.copy(notify = on) }
+    }
+
+    fun setHidden(context: Context, slugs: Set<String>) {
+        Store(context).hidden = slugs
+        _state.update { it.copy(hidden = slugs) }
+        kotlinx.coroutines.MainScope().launch { runCatching { GitstatWidget().updateAll(context) } }
     }
 
     fun setNews(context: Context, kinds: Set<String>) {

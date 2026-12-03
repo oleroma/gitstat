@@ -42,6 +42,11 @@ class Store(context: Context) {
             ?: gitstat.core.NewsKind.entries.filter { it.onByDefault }.map { it.name }.toSet()
         set(value) = prefs.edit { putStringSet(KEY_NEWS, value) }
 
+    /** Repos hidden from every view, by slug, as the PC's "Hide this repo" adds them to `ignore`. */
+    var hidden: Set<String>
+        get() = prefs.getStringSet(KEY_HIDDEN, null)?.toSet() ?: emptySet()
+        set(value) = prefs.edit { putStringSet(KEY_HIDDEN, value) }
+
     /** The horizontal view (a row per repo) instead of one repo per screen. */
     var rows: Boolean
         get() = prefs.getBoolean(KEY_ROWS, false)
@@ -81,6 +86,7 @@ class Store(context: Context) {
         const val KEY_PROBLEM = "problem"
         const val KEY_ROWS = "rows"
         const val KEY_NEWS = "news"
+        const val KEY_HIDDEN = "hidden"
         const val KEY_TODO_HIDDEN = "todo_hidden"
     }
 }

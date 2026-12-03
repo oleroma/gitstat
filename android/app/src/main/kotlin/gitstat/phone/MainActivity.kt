@@ -168,6 +168,8 @@ private fun RepoScreen(state: UiState) {
     val scope = rememberCoroutineScope()
     var menu by remember { mutableStateOf(false) }
     var newsDialog by remember { mutableStateOf(false) }
+    var hiddenDialog by remember { mutableStateOf(false) }
+    var filter by rememberSaveable { mutableStateOf("") }
     var sheet by remember { mutableStateOf<String?>(null) }
     var health by remember { mutableStateOf(false) }
     // The commit under the finger during a sweep.
@@ -203,6 +205,10 @@ private fun RepoScreen(state: UiState) {
                     onClick = { menu = false; newsDialog = true },
                 )
                 DropdownMenuItem(
+                    text = { Text("Hidden repos…") },
+                    onClick = { menu = false; hiddenDialog = true },
+                )
+                DropdownMenuItem(
                     text = { Text("Sign out") },
                     onClick = { menu = false; scope.launch { Hub.signOut(context) } },
                 )
@@ -210,6 +216,9 @@ private fun RepoScreen(state: UiState) {
         }
     }
 
+    if (hiddenDialog) {
+        HiddenDialog(state.hidden, onShow = { Hub.setHidden(context, state.hidden - it) }, onClose = { hiddenDialog = false })
+    }
     if (newsDialog) {
         NewsDialog(
             on = state.notify,
@@ -243,7 +252,8 @@ private fun RepoScreen(state: UiState) {
             onRefresh = { scope.launch { Hub.refresh(context) } },
             modifier = Modifier.fillMaxSize().padding(pad),
         ) {
-            val snap = state.snapshot
+            // What the views show: hidden repos left out, and only those the filter matches.
+            val snap = state.snapshot?.let { s -> remember(s, state.hidden, filter) { s.shown(state.hidden, filter) } }
             val shown = sweep?.picked
             CompositionLocalProvider(
                 LocalTouch provides Touch(shown?.let { it.repo.slug to it.commit.id }) { sweep = it },
@@ -263,6 +273,7 @@ private fun RepoScreen(state: UiState) {
                 RowsView(
                     snap,
                     top = {
+                        Column {
                         Row(
                             Modifier.fillMaxWidth().padding(start = 12.dp, top = 4.dp, bottom = 4.dp),
                             verticalAlignment = Alignment.CenterVertically,
@@ -272,12 +283,15 @@ private fun RepoScreen(state: UiState) {
                             Text("gitstat", fontWeight = FontWeight.Bold, fontSize = 20.sp, color = c.text, modifier = Modifier.weight(1f))
                             actions()
                         }
+                        FilterField(filter) { filter = it }
+                        }
                     },
                     highlight = lit,
                     jump = jump,
                     onHighlight = { lit = it; jump = false },
                     onRepo = { lit = it.slug; jump = false; focus = it.slug; Hub.setRows(context, false) },
                     chrono = chrono,
+                    onMenu = { sheet = it.slug },
                 )
             } else {
                 Board(
@@ -287,6 +301,7 @@ private fun RepoScreen(state: UiState) {
                     menu = actions,
                     onHealth = { health = true },
                     onTab = { lit = it.slug; jump = true; Hub.setRows(context, true) },
+                    onMenu = { sheet = it.slug },
                 )
             }
             }
@@ -299,9 +314,7 @@ private fun RepoScreen(state: UiState) {
     val repo = snap?.repos?.firstOrNull { it.slug == sheet }
     if (snap != null && repo != null) {
         ModalBottomSheet(onDismissRequest = { sheet = null }, containerColor = c.surface) {
-            Column(Modifier.verticalScroll(rememberScrollState()).padding(start = 16.dp, end = 16.dp, bottom = 24.dp)) {
-                RepoCard(repo, snap.login, expanded = true, onToggle = {})
-            }
+            RepoMenu(repo, onHide = { Hub.setHidden(context, state.hidden + repo.slug) }, onClose = { sheet = null })
         }
     }
     if (snap != null && health) {
