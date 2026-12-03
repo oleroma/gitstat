@@ -12,11 +12,11 @@ use crate::layout::Rect;
 
 /// The panel's width, logical px: wide enough for a timeline strip next to
 /// each repo's name.
-pub const WIDTH: f32 = 480.0;
+pub const WIDTH: f32 = crate::config::PANEL_WIDTH;
 /// A row's height.
 pub const STRIP: f32 = 36.0;
 /// The label column at a row's right: icon, name, checkout and status.
-pub const LABEL: f32 = 168.0;
+pub const LABEL: f32 = crate::config::PANEL_LABEL;
 /// The label column of a row that is its repo's icon alone: the floating
 /// view's.
 pub const ICON_LABEL: f32 = 40.0;
@@ -44,8 +44,12 @@ pub const TINY: f32 = 12.0;
 const PAD_X: f32 = 16.0;
 const PAD_Y: f32 = 12.0;
 const GAP: f32 = 8.0;
-/// The most a row's status takes of its label's second line.
-const STATUS_MAX: f32 = LABEL * 0.6;
+/// The most a row's status takes of its label's second line, of the
+/// label column's width.
+const STATUS_SHARE: f32 = 0.6;
+/// The narrowest the label column and the trees beside it may be dragged.
+pub const LABEL_MIN: f32 = 96.0;
+pub const TREES_MIN: f32 = 120.0;
 
 /// A line's height for words `size` px high, as GPUI sets it: the golden
 /// ratio, on whole px.
@@ -74,6 +78,11 @@ pub struct Spec {
     pub footer: Option<i32>,
     /// How far the list is scrolled.
     pub scroll: i32,
+    /// The label column's width, logical px: `LABEL` when 0.
+    pub label: f32,
+    /// How tall the time ruler under the top bar is, logical px: 0 while
+    /// no row is open into its chronology.
+    pub ruler: f32,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -94,6 +103,17 @@ pub struct RowSpec {
     pub status: i32,
     /// It has the status edge.
     pub edge: bool,
+    /// Logical px its chronology's time ruler takes above its tree, and
+    /// what that shows takes below it: 0 while it is a plain strip.
+    pub ruler: f32,
+    pub below: f32,
+}
+
+impl RowSpec {
+    /// Its height, logical px.
+    pub fn height(&self) -> f32 {
+        self.ruler + STRIP + self.below
+    }
 }
 
 /// The top bar.
@@ -130,8 +150,11 @@ pub struct Row {
     pub section: usize,
     pub index: usize,
     pub rect: Rect,
-    /// Its tree's strip, and the label column beside it.
+    /// Its tree's strip, and the label column beside it. A row opened into
+    /// its chronology has its tree `band` at the top of its strip, under
+    /// the time ruler.
     pub strip: Rect,
+    pub band: Rect,
     pub label: Rect,
     pub icon: Rect,
     /// The line boxes of its name, checkout and status.
@@ -156,6 +179,9 @@ pub struct Layout {
     pub max_scroll: i32,
     pub headings: Vec<Heading>,
     pub rows: Vec<Row>,
+    /// The time ruler across the panel under its top bar, when it shows:
+    /// its time runs over the trees, its words over their labels.
+    pub ruler: Option<Rect>,
     pub tail: Vec<Rect>,
     pub footer: Option<Rect>,
 }
@@ -250,7 +276,7 @@ pub fn layout(spec: &Spec) -> Layout {
         let rows = sec.rows.as_ref().map(|rows| {
             y += HEADING_GAP;
             let top = y;
-            y += STRIP * rows.len() as f32;
+            y += rows.iter().map(RowSpec::height).sum::<f32>();
             (top, rows.clone())
         });
         placed.push(At {
@@ -268,12 +294,16 @@ pub fn layout(spec: &Spec) -> Layout {
             top
         })
         .collect();
-    let content = e(header_h + y) - e(header_h);
+    // The time ruler, while rows are open into their chronology: under the
+    // top bar, over the list.
+    let ruler_h = spec.ruler.max(0.0);
+    let top_h = header_h + ruler_h;
+    let content = e(top_h + y) - e(top_h);
 
     // The bottom bar, and the list between the bars: as tall as what it
     // holds, until the panel is as tall as it may be.
     let footer_h = spec.footer.unwrap_or(0).max(0);
-    let list_top = e(header_h);
+    let list_top = e(top_h);
     let room = (spec.max_height - list_top - footer_h).max(0);
     let list_h = content.min(room);
     let list = Rect::new(0, list_top, w, list_top + list_h);
@@ -284,9 +314,11 @@ pub fn layout(spec: &Spec) -> Layout {
     let scroll = spec.scroll.clamp(0, max_scroll);
 
     // Where the list's parts are now, scrolled.
-    let at = |v: f32| e(header_h + v) - scroll;
-    let label_w = e(LABEL);
+    let at = |v: f32| e(top_h + v) - scroll;
+    let label_l = if spec.label > 0.0 { spec.label } else { LABEL };
+    let label_w = e(label_l).min((w - e(TREES_MIN)).max(e(LABEL_MIN)));
     let label_left = (w - label_w).max(0);
+    let ruler = (ruler_h > 0.0).then(|| Rect::new(0, e(header_h), w, list_top));
     let mut headings = Vec::new();
     let mut rows = Vec::new();
     for p in &placed {
@@ -305,12 +337,18 @@ pub fn layout(spec: &Spec) -> Layout {
         let Some((rows_top, specs)) = &p.rows else {
             continue;
         };
-        for (i, row) in specs.iter().enumerate() {
-            let top_l = rows_top + STRIP * i as f32;
-            let (top, bottom) = (at(top_l), at(top_l + STRIP));
+        let mut row_top = *rows_top;
+        for row in specs {
+            let top_l = row_top;
+            row_top += row.height();
+            let (top, bottom) = (at(top_l), at(row_top));
             let rect = Rect::new(0, top, w, bottom);
             let label = Rect::new(label_left, top, w, bottom);
+            // The tree's band, which the label's words are centred on.
+            let band_l = top_l + row.ruler;
+            let band = Rect::new(0, at(band_l), label_left, at(band_l + STRIP));
             let (icon, name, checkout, status) = {
+                let top_l = band_l;
                 let side = e(MARK);
                 let left = label_left + e(GAP);
                 let icon_top = at(top_l + (STRIP - MARK) / 2.0);
@@ -325,7 +363,7 @@ pub fn layout(spec: &Spec) -> Layout {
                 // The status keeps its width, up to its share; the
                 // checkout takes what is left.
                 let room = words_right - words_left;
-                let status_w = row.status.min(e(STATUS_MAX)).min(room).max(0);
+                let status_w = row.status.min(e(label_l * STATUS_SHARE)).min(room).max(0);
                 let checkout_w = row.checkout.min(room - e(4.0) - status_w).max(0);
                 let status_left = words_left + checkout_w + e(4.0);
                 (
@@ -355,6 +393,7 @@ pub fn layout(spec: &Spec) -> Layout {
                 index: rows.len(),
                 rect,
                 strip: Rect::new(0, top, label_left, bottom),
+                band,
                 label,
                 icon,
                 name,
@@ -365,7 +404,7 @@ pub fn layout(spec: &Spec) -> Layout {
                         0,
                         at(top_l + EDGE_INSET),
                         e(EDGE_WIDTH),
-                        at(top_l + STRIP - EDGE_INSET),
+                        at(row_top - EDGE_INSET),
                     )
                 }),
             });
@@ -389,6 +428,7 @@ pub fn layout(spec: &Spec) -> Layout {
         max_scroll,
         headings,
         rows,
+        ruler,
         tail,
         footer,
     }
@@ -418,11 +458,13 @@ mod tests {
                             checkout: e(40.0),
                             status: e(60.0),
                             edge: true,
+                            ..RowSpec::default()
                         },
                         RowSpec {
                             checkout: e(300.0),
                             status: e(300.0),
                             edge: true,
+                            ..RowSpec::default()
                         },
                         RowSpec::default(),
                     ]),
@@ -443,6 +485,8 @@ mod tests {
             tail: vec![e(36.0) + 3 * e(38.0)],
             footer: Some(e(36.0)),
             scroll: 0,
+            label: LABEL,
+            ruler: 0.0,
         }
     }
 
@@ -543,7 +587,7 @@ mod tests {
     fn long_words_are_cut_to_the_label() {
         let l = layout(&spec(1.25));
         let r = &l.rows[1];
-        assert_eq!(r.status.width(), px(STATUS_MAX, 1.25));
+        assert_eq!(r.status.width(), px(LABEL * STATUS_SHARE, 1.25));
         assert!(r.checkout.width() > 0);
         assert!(r.status.right <= r.name.right);
     }

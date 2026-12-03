@@ -280,6 +280,12 @@ pub enum Folder {
     Overlaps(PathBuf),
 }
 
+/// The panel's width, logical px, until it is dragged wider or narrower.
+pub const PANEL_WIDTH: f32 = 480.0;
+/// The panel's label column (icon, name, checkout and status), logical px,
+/// until its handle is dragged.
+pub const PANEL_LABEL: f32 = 168.0;
+
 /// `PartialEq` lets the app ignore reloads of its own writes.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -327,6 +333,12 @@ pub struct Config {
     /// How long the panel takes to slide in from the taskbar, in ms; 0
     /// shows it at once.
     pub panel_slide_ms: u32,
+    /// The panel's width, logical px: dragged wider at its inner edge, for
+    /// longer strips and rows opened into their chronology.
+    pub panel_width: f32,
+    /// The panel's label column's width, logical px: dragged at its edge
+    /// beside the trees.
+    pub panel_label: f32,
     /// How long the flip between the panel and the window takes, in ms.
     pub flip_ms: u32,
     /// For checking the flip and the panel's slide: each saves every frame
@@ -627,6 +639,8 @@ impl Default for Config {
             scroll_together: true,
             flip_animation: true,
             panel_slide_ms: 150,
+            panel_width: PANEL_WIDTH,
+            panel_label: PANEL_LABEL,
             flip_ms: 560,
             record_frames: false,
             flip_frames: String::new(),

@@ -9,6 +9,7 @@
 //! canvas that paints only the dots and noodles in view and hit-tests the
 //! mouse against the dots it painted.
 
+mod chrono;
 mod column;
 mod health;
 pub(crate) mod ink;
@@ -27,9 +28,9 @@ use crate::view::Palette;
 use gpui::{
     Animation, AnimationExt, AnyElement, App, AppContext, BorderStyle, Bounds, ClipboardItem,
     ContentMask, Context, Corner, DispatchPhase, Entity, HitboxBehavior, Hsla, IntoElement,
-    MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, PathBuilder, Pixels, Point,
-    ScrollWheelEvent, Styled, Window, anchored, canvas, deferred, div, fill, linear_color_stop,
-    linear_gradient, outline, point, prelude::*, px, rgb, size,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, PathBuilder, Pixels,
+    Point, ScrollWheelEvent, Styled, Window, anchored, canvas, deferred, div, fill,
+    linear_color_stop, linear_gradient, outline, point, prelude::*, px, rgb, size,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -38,6 +39,8 @@ use std::time::{Duration, Instant};
 
 /// Px between commits along a strip.
 const STEP: f32 = 14.0;
+/// A panel row's tree band: a plain strip's height.
+const STRIP_BAND: f32 = crate::scene::panel::STRIP;
 /// Px between lanes across a strip.
 const LANE: f32 = 5.0;
 /// Lanes a strip shows; the rest fold into a dimmed band at its edge. The
@@ -314,6 +317,43 @@ pub struct Timelines {
     open_next: u64,
     /// A press on a big mode column, until the button goes up.
     press: Option<column::Press>,
+    /// Panel rows opened into their chronology ([`chrono`]), the time
+    /// ruler they share, a press on one, and the width of their strips.
+    chrono: HashMap<PathBuf, chrono::Chrono>,
+    ruler: chrono::Ruler,
+    chrono_press: Option<chrono::Press>,
+    chrono_width: f32,
+    /// Each card's Ctrl+wheel scroll and its message's whole height, by
+    /// commit id.
+    chrono_cards: HashMap<String, (f32, f32)>,
+    /// The mouse is on the time ruler; where that is across its window,
+    /// and how wide, logical px.
+    ruler_lit: bool,
+    ruler_at: (f32, f32),
+    /// The time the last zoom from a tree kept put, and when: marked on
+    /// the ruler for a moment.
+    ruler_pivot: Option<(f64, Instant)>,
+    /// Rows the flip closed, to open again with the panel.
+    chrono_parked: Vec<PathBuf>,
+    /// Which commit each stack's card shows, by its newest commit's id;
+    /// the card expanded over its row; Ctrl+wheel short of a flip.
+    chrono_pick: HashMap<String, usize>,
+    chrono_big: Option<chrono::Big>,
+    chrono_flip: f32,
+    /// The open stack's list: how far it is scrolled, and its height.
+    chrono_stacks: HashMap<String, (f32, f32)>,
+    /// An open stack shows as a deck around the commit picked, else as a
+    /// plain list.
+    chrono_deck: bool,
+    /// A deck's room, by its stack's lead; each commit's whole card's
+    /// height in it, by id; its glides; the commit shown alone, if any.
+    chrono_body: HashMap<String, f32>,
+    chrono_heights: HashMap<String, f32>,
+    chrono_glides: std::cell::RefCell<HashMap<String, chrono::Glide>>,
+    chrono_focus: Option<String>,
+    /// The slots of the open rows at each level, and what they were made
+    /// from.
+    chrono_layouts: chrono::Layouts,
 }
 
 /// A repo's strip in the panel ([`Timelines::strip`]).
@@ -325,6 +365,10 @@ pub struct Strip {
     /// Its label's second line: what is checked out, and how it stands.
     pub checkout: String,
     pub status: String,
+    /// Logical px its chronology's ruler takes above its tree now, and
+    /// its cards below it.
+    pub ruler: f32,
+    pub below: f32,
 }
 
 /// How many commits' line stats and messages are kept: past that, the
@@ -376,6 +420,25 @@ impl Timelines {
             open: Vec::new(),
             open_next: 0,
             press: None,
+            chrono: HashMap::new(),
+            ruler: chrono::Ruler::default(),
+            chrono_press: None,
+            chrono_width: 0.0,
+            chrono_cards: HashMap::new(),
+            ruler_lit: false,
+            ruler_at: (0.0, 0.0),
+            ruler_pivot: None,
+            chrono_parked: Vec::new(),
+            chrono_pick: HashMap::new(),
+            chrono_big: None,
+            chrono_flip: 0.0,
+            chrono_stacks: HashMap::new(),
+            chrono_deck: true,
+            chrono_body: HashMap::new(),
+            chrono_heights: HashMap::new(),
+            chrono_glides: Default::default(),
+            chrono_focus: None,
+            chrono_layouts: Default::default(),
         }
     }
 
@@ -716,6 +779,9 @@ impl Timelines {
         self.table_top = 0.0;
         self.open.clear();
         self.expanded.clear();
+        // Rows open into their chronology stay open, as they were left.
+        self.chrono_resume();
+        self.chrono_press = None;
         self.unhover();
         cx.notify();
     }
@@ -724,6 +790,7 @@ impl Timelines {
     pub fn gliding(&self) -> bool {
         let now = Instant::now();
         self.open_moving(now)
+            || self.chrono_moving(now)
             || self.expanded.keys().any(|p| self.health_shown(p, now).1)
             || self
                 .slots
@@ -757,6 +824,8 @@ impl Timelines {
         // Open rows close with the glide, so the flip starts from rows at
         // rest.
         moving |= self.close_all(over, cx);
+        // And the panel's rows open into their chronology.
+        moving |= self.close_chrono(over);
         // So do the columns showing their health.
         let shown: Vec<PathBuf> = self
             .expanded
@@ -1055,7 +1124,127 @@ impl Timelines {
         let error = slot.and_then(|s| s.error.clone());
         let dirty = status.dirty;
         let grow = t.grow(&path, dirty, now);
-        let moving = gliding || grow.going();
+        // Opened into its chronology: how far, and the ruler it is on.
+        let (open_t, opening) = if float {
+            (0.0, false)
+        } else {
+            t.chrono_shown(&path, now)
+        };
+        let (scale, zooming) = t.scale(now);
+        let time = (open_t > 0.0).then_some((scale.clone(), open_t));
+        // The ruler is the panel's own, at its top.
+        let ruler = 0.0;
+        let below = open_t * chrono::BELOW;
+        // Its commits' cards, laid out where their dots will be.
+        let width = t.chrono_width;
+        let groups: Arc<Vec<chrono::Group>> = Arc::new(match (&graph, open_t > 0.0) {
+            (Some(g), true) => {
+                let dots: Vec<(usize, f32)> = g
+                    .commits
+                    .iter()
+                    .enumerate()
+                    .map(|(row, _)| (row, scale.x(width, chrono::moment(g, row))))
+                    .collect();
+                // Laid out in slots, a card for each slot; in time, the
+                // cards that would meet stack.
+                let mut groups = if scale.slotted() >= 1.0 {
+                    chrono::slot_groups(&dots, width)
+                } else {
+                    chrono::groups(&dots, width)
+                };
+                for gr in &mut groups {
+                    gr.shown = t.picked(g, gr);
+                }
+                groups
+            }
+            _ => Vec::new(),
+        });
+        // An expanded card grows its row, up to as tall as the screen
+        // lets the panel be.
+        let extra = match &graph {
+            Some(g) if open_t > 0.0 => {
+                let scale = crate::view::sane_scale(crate::win::primary_monitor().scale);
+                let room = crate::panel::room(cx).map_or(900.0, |(_, h)| h as f32 / scale);
+                let _ = g;
+                t.big_extra(&path, (room - 220.0).max(chrono::CARD_H))
+            }
+            _ => 0.0,
+        };
+        let below = below + extra;
+        let cards = match &graph {
+            Some(g) if open_t > 0.0 => t.chrono_cards(
+                this,
+                g,
+                &path,
+                &groups,
+                (ruler + STRIP_BAND + chrono::STEM, width, open_t, extra),
+                g.info.web.as_deref(),
+                &Colors::new(dark, p),
+                p,
+            ),
+            _ => Vec::new(),
+        };
+        let wanted: Vec<usize> = groups
+            .iter()
+            .filter_map(|g| g.rows.get(g.shown).copied())
+            .collect();
+        // Each commit in a stack: its stack's newest commit's id, and its
+        // place in that stack, for a click on its dot to put it on top.
+        let picks: Arc<HashMap<usize, (String, usize)>> = Arc::new(match &graph {
+            Some(g) => groups
+                .iter()
+                .filter_map(|gr| {
+                    let lead = g.commits.get(*gr.rows.first()?)?.id.clone();
+                    Some(
+                        gr.rows
+                            .iter()
+                            .enumerate()
+                            .map(move |(k, &r)| (r, (lead.clone(), k))),
+                    )
+                })
+                .flatten()
+                .collect(),
+            None => HashMap::new(),
+        });
+        let wheel_picks = picks.clone();
+        // Where each stack's card meets its stem, and the moment of the
+        // commit it shows.
+        let leads: Vec<(f32, f64)> = match &graph {
+            Some(g) => groups
+                .iter()
+                .filter_map(|gr| {
+                    let row = *gr.rows.get(gr.shown)?;
+                    Some((gr.attach, chrono::moment(g, row)))
+                })
+                .collect(),
+            None => Vec::new(),
+        };
+        let painted_groups = groups.clone();
+        // With one card expanded, the others' stems fade with them.
+        let stem_fades: Vec<f32> = match &graph {
+            Some(g) => {
+                let others = 1.0 - t.row_big(&path, now);
+                groups
+                    .iter()
+                    .map(|gr| {
+                        let lead = gr.rows.first().and_then(|&r| g.commits.get(r));
+                        match lead {
+                            Some(c) if t.big_shown(&path, &c.id, now).0 > 0.0 => 1.0,
+                            _ => others,
+                        }
+                    })
+                    .collect()
+            }
+            None => Vec::new(),
+        };
+        let is_open = !float && t.chrono_open(&path);
+        let moving = gliding || grow.going() || opening || (time.is_some() && zooming);
+        let strip_bounds = std::rc::Rc::new(std::cell::Cell::new(None::<Bounds<Pixels>>));
+        let painted_bounds = strip_bounds.clone();
+        // The dots as last painted, for Ctrl+wheel on one.
+        let strip_dots =
+            std::rc::Rc::new(std::cell::RefCell::new(Vec::<(Point<Pixels>, Dot)>::new()));
+        let painted_dots = strip_dots.clone();
         let copied = t
             .copied
             .as_ref()
@@ -1081,13 +1270,24 @@ impl Timelines {
             // Only strips inside the list's scrolled viewport load.
             move |bounds, window, cx| {
                 if window.content_mask().bounds.intersects(&bounds) {
-                    shown.update(cx, |t, cx| t.shown(&shown_path, cx));
+                    shown.update(cx, |t, cx| {
+                        t.shown(&shown_path, cx);
+                        // The cards follow the strip as the panel's width
+                        // changes.
+                        if open_t > 0.0 {
+                            t.chrono_width = f32::from(bounds.size.width);
+                        }
+                        if !wanted.is_empty() {
+                            t.want_cards(&shown_path, &wanted, cx);
+                        }
+                    });
                 }
                 // The mouse handlers act only while this hitbox is hovered,
                 // so the hover card, which occludes it, keeps its clicks.
                 window.insert_hitbox(bounds, HitboxBehavior::Normal)
             },
             move |bounds, hitbox, window, _cx| {
+                painted_bounds.set(Some(bounds));
                 let Some(g) = graph else { return };
                 if moving {
                     window.request_animation_frame();
@@ -1096,21 +1296,54 @@ impl Timelines {
                     point(bounds.left(), bounds.top() - px(BLEED)),
                     size(bounds.size.width, bounds.size.height + px(2.0 * BLEED)),
                 );
+                // The tree's band: under the ruler, over the cards. Shut,
+                // exactly the strip, as the flip draws it.
+                let band = Bounds::new(
+                    point(bounds.left(), bounds.top() + px(ruler)),
+                    size(
+                        bounds.size.width,
+                        bounds.size.height - px(ruler) - px(below),
+                    ),
+                );
                 let dots = window.with_content_mask(Some(ContentMask { bounds: mask }), |window| {
                     paint_strip(
-                        bounds,
+                        band,
                         &g,
                         scroll,
                         grow,
                         copied,
                         dirty,
                         (tree, true),
+                        time.as_ref().map(|(s, t)| (s, *t)),
                         &colors,
                         window,
                     )
                 });
-                let (older, newer) = strip_hidden(bounds, &g, scroll, dirty, window);
+                let (older, newer) = strip_hidden(
+                    band,
+                    &g,
+                    scroll,
+                    dirty,
+                    time.as_ref().map(|(s, t)| (s, *t)),
+                    window,
+                );
                 fade(bounds, surface, (older, newer), window);
+                if let Some((_, t)) = time {
+                    let top = f32::from(band.bottom()) + chrono::STEM;
+                    window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                        chrono_stems(
+                            bounds,
+                            top,
+                            &painted_groups,
+                            &stem_fades,
+                            &dots,
+                            t,
+                            &g,
+                            &colors,
+                            window,
+                        );
+                    });
+                }
                 if !tree {
                     return;
                 }
@@ -1124,6 +1357,7 @@ impl Timelines {
                     .collect();
                 let (e1, e2) = (entity.clone(), entity);
                 let (path1, path2) = (paint_path.clone(), paint_path);
+                *painted_dots.borrow_mut() = dots.clone();
                 let dots = Arc::new(dots);
                 let dots2 = dots.clone();
                 // The nearest dot within reach.
@@ -1138,8 +1372,46 @@ impl Timelines {
                         .map(|(dot, at, _)| (dot, at))
                 };
                 let hitbox2 = hitbox.clone();
+                // A click on a dot copies its commit's id; with Ctrl, opens
+                // it on GitHub.
+                let click = {
+                    let (entity, path, web) = (e2.clone(), path2.clone(), web.clone());
+                    std::rc::Rc::new(move |row: usize, ctrl: bool, cx: &mut App| {
+                        let Some(id) = entity.read(cx).commit_id(&path, row) else {
+                            return;
+                        };
+                        match (&web, ctrl) {
+                            (Some(web), true) => cx.open_url(&format!("{web}/commit/{id}")),
+                            _ => {
+                                cx.write_to_clipboard(ClipboardItem::new_string(id));
+                                entity.update(cx, |t, cx| t.flash_copied(&path, row, cx));
+                            }
+                        }
+                    })
+                };
+                let click2 = click.clone();
+                let (e3, e4, path3, path4) = (e1.clone(), e2.clone(), path1.clone(), path1.clone());
+                let left = f32::from(bounds.left());
+                let dots3 = dots.clone();
                 window.on_mouse_event(move |e: &MouseMoveEvent, phase, window, cx| {
                     if phase != DispatchPhase::Bubble {
+                        return;
+                    }
+                    // A press on an open row drags its ruler.
+                    let pressed = e.pressed_button == Some(MouseButton::Left);
+                    let dragging = e3.update(cx, |t, cx| {
+                        if t.chrono_press.as_ref().is_none_or(|p| p.path != path3) {
+                            return false;
+                        }
+                        if !pressed {
+                            t.chrono_press = None;
+                            return false;
+                        }
+                        t.chrono_drag(f32::from(e.position.x) - left, cx);
+                        t.chrono_dragging()
+                    });
+                    if dragging {
+                        window.refresh();
                         return;
                     }
                     // Not while the panel slides away under the mouse.
@@ -1156,7 +1428,9 @@ impl Timelines {
                         return;
                     }
                     let win = crate::win::hwnd(window);
-                    e1.update(cx, |t, cx| t.hover_at(&path1, e.position, found, win, true, cx));
+                    e1.update(cx, |t, cx| {
+                        t.hover_at(&path1, e.position, found, win, !is_open, cx)
+                    });
                 });
                 window.on_mouse_event(move |e: &MouseDownEvent, phase, window, cx| {
                     if phase != DispatchPhase::Bubble
@@ -1166,21 +1440,54 @@ impl Timelines {
                         return;
                     }
                     if e.click_count >= 2 {
-                        e2.update(cx, |t, cx| t.scroll_home(&path2, cx));
+                        let width = f32::from(bounds.size.width);
+                        e2.update(cx, |t, cx| {
+                            if float {
+                                t.scroll_home(&path2, cx);
+                            } else {
+                                t.chrono_press = None;
+                                t.toggle_chrono(&path2, width, cx);
+                            }
+                        });
+                        return;
+                    }
+                    if is_open {
+                        // A drag pans the ruler; let go where it went down,
+                        // it is a click. An expanded card shuts first.
+                        let x = f32::from(e.position.x) - left;
+                        e2.update(cx, |t, cx| {
+                            t.shut_big(&path2, cx);
+                            t.chrono_press(&path2, x);
+                        });
                         return;
                     }
                     let Some((Dot::Commit(row), _)) = nearest(&dots2, e.position) else {
                         return;
                     };
-                    let Some(id) = e2.read(cx).commit_id(&path2, row) else {
+                    click(row, e.modifiers.control, cx);
+                });
+                window.on_mouse_event(move |e: &MouseUpEvent, phase, _, cx| {
+                    if phase != DispatchPhase::Bubble || e.button != MouseButton::Left {
                         return;
-                    };
-                    match (&web, e.modifiers.control) {
-                        (Some(web), true) => cx.open_url(&format!("{web}/commit/{id}")),
-                        _ => {
-                            cx.write_to_clipboard(ClipboardItem::new_string(id));
-                            e2.update(cx, |t, cx| t.flash_copied(&path2, row, cx));
+                    }
+                    let clicked = e4.update(cx, |t, _| {
+                        if t.chrono_press.as_ref().is_none_or(|p| p.path != path4) {
+                            return None;
                         }
+                        t.chrono_release()
+                    });
+                    if clicked == Some(true)
+                        && let Some((Dot::Commit(row), _)) = nearest(&dots3, e.position)
+                    {
+                        // A click on an open row's dot puts its commit on
+                        // top of its stack; Ctrl+click opens it on GitHub.
+                        if !e.modifiers.control
+                            && let Some((lead, k)) = picks.get(&row)
+                        {
+                            e4.update(cx, |t, cx| t.pick(lead, *k, cx));
+                            return;
+                        }
+                        click2(row, e.modifiers.control, cx);
                     }
                 });
             },
@@ -1219,12 +1526,80 @@ impl Timelines {
             cx.stop_propagation();
             entity.update(cx, |t, cx| t.scroll(&wheel_path, dx, all, cx));
         });
-        let on_graph = wheel.clone();
+        let on_strip = wheel.clone();
+        let zoom_entity = this.clone();
+        let lead_path = path.clone();
+        // On a row open into its chronology the wheel scrolls its commits
+        // through time; with Ctrl it zooms the ruler about the commit
+        // shown nearest the mouse, which stays put.
+        let on_graph = move |e: &ScrollWheelEvent, cx: &mut App| {
+            if !is_open {
+                on_strip(e, cx);
+                return;
+            }
+            let d = e.delta.pixel_delta(px(STEP * 3.0));
+            let (x, y) = (f32::from(d.x), f32::from(d.y));
+            cx.stop_propagation();
+            let at = strip_bounds
+                .get()
+                .map(|b| f32::from(e.position.x - b.left()));
+            zoom_entity.update(cx, |t, cx| {
+                if e.modifiers.control
+                    && y != 0.0
+                    && let Some(at) = at
+                {
+                    let width = t.chrono_width;
+                    // On a dot: its commit goes on top of its stack, and
+                    // the zoom is about it exactly.
+                    let on_dot = strip_dots
+                        .borrow()
+                        .iter()
+                        .map(|&(p, d)| {
+                            (
+                                d,
+                                f32::from(p.x - e.position.x).hypot(f32::from(p.y - e.position.y)),
+                            )
+                        })
+                        .filter(|&(_, d)| d <= HIT)
+                        .min_by(|a, b| a.1.total_cmp(&b.1))
+                        .map(|(d, _)| d);
+                    if let Some(Dot::Commit(row)) = on_dot
+                        && let Some((lead, k)) = wheel_picks.get(&row)
+                    {
+                        let time = t
+                            .slots
+                            .get(&lead_path)
+                            .and_then(|s| s.graph.as_deref())
+                            .map(|g| chrono::moment(g, row));
+                        t.pick(lead, *k, cx);
+                        if let Some(time) = time {
+                            t.zoom_on(y / (STEP * 3.0), time, cx);
+                        }
+                        return;
+                    }
+                    // The stack whose card is nearest the mouse.
+                    let near = leads
+                        .iter()
+                        .min_by(|a, b| (a.0 - at).abs().total_cmp(&(b.0 - at).abs()));
+                    match near {
+                        Some(&(home, time)) => t.zoom_about(y / (STEP * 3.0), (time, home), cx),
+                        None => t.zoom(y / (STEP * 3.0), at, width, cx),
+                    }
+                    return;
+                }
+                t.pan_by(if x.abs() > y.abs() { x } else { y }, cx);
+            });
+        };
         let graph_slot = div()
             .id(("strip-graph", index))
+            .relative()
             .size_full()
             .on_scroll_wheel(move |e: &ScrollWheelEvent, _, cx| on_graph(e, cx))
             .child(painter)
+            .when(!cards.is_empty(), |d| {
+                // Cut to the row as it grows.
+                d.child(div().absolute().inset_0().overflow_hidden().children(cards))
+            })
             .into_any_element();
 
         let this_for_label = this.clone();
@@ -1275,7 +1650,166 @@ impl Timelines {
             label,
             checkout,
             status: status_text,
+            ruler,
+            below,
         }
+    }
+
+    /// The panel's time ruler, over the trees under its top bar, while any
+    /// row is open into its chronology: how tall it is now, logical px,
+    /// and the element that draws it. The wheel on it zooms the time
+    /// under the mouse in or out.
+    pub fn ruler_bar(
+        this: &Entity<Timelines>,
+        p: &Palette,
+        dark: bool,
+        cx: &App,
+    ) -> (f32, Option<AnyElement>) {
+        let t = this.read(cx);
+        let now = Instant::now();
+        let open = t
+            .chrono
+            .values()
+            .map(|c| c.shown(now).0)
+            .fold(0.0f32, f32::max);
+        if open <= 0.0 {
+            return (0.0, None);
+        }
+        let height = open * chrono::RULER;
+        let (scale, moving) = t.scale(now);
+        // The pivot of the last zoom from a tree, fading.
+        let pivot = t.ruler_pivot.and_then(|(time, at)| {
+            let k = progress(at, now, chrono::PIVOT);
+            (k < 1.0).then_some((time, 1.0 - k))
+        });
+        let moving = moving || pivot.is_some();
+        // When the open rows' commits were made, for the band along its
+        // foot.
+        let mut times: Vec<i64> = t
+            .chrono
+            .keys()
+            .filter(|p| t.chrono_open(p))
+            .filter_map(|p| t.slots.get(p)?.graph.as_deref())
+            .flat_map(|g| g.commits.iter().map(|c| c.time))
+            .collect();
+        times.sort_unstable();
+        let marks = RulerMarks {
+            side: t.layout().is_some(),
+            scale,
+            strip: t.chrono_width,
+            times,
+            pivot,
+            lit: t.ruler_lit,
+            t: open,
+            height,
+        };
+        // Beside the trees, under what is in view: how they are laid out,
+        // in time or side by side, and side by side, a card for each
+        // commit, hour, day, week, month or year.
+        let layout = t.layout();
+        let chips_left = t.chrono_width + 10.0;
+        let chip = |key: &str, words: &'static str, on: bool| {
+            div()
+                .id(gpui::ElementId::Name(format!("chrono-layout-{key}").into()))
+                .cursor_pointer()
+                .text_color(if on { p.text } else { p.muted })
+                .when(on, |d| d.font_weight(gpui::FontWeight::SEMIBOLD))
+                .hover(|d| d.text_color(p.text))
+                .child(words)
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        };
+        // One toggle, either word of it: in time, or side by side.
+        let modes = div().flex().gap(px(5.0)).children(
+            [
+                ("timeline", "timeline", layout.is_none()),
+                ("side", "side by side", layout.is_some()),
+            ]
+            .into_iter()
+            .map(|(key, words, on)| {
+                let toggle = this.clone();
+                chip(key, words, on).on_click(move |_, _, cx| {
+                    toggle.update(cx, |t, cx| t.toggle_side(cx));
+                })
+            }),
+        );
+        let levels = layout.map(|layout| {
+            div()
+                .flex()
+                .gap(px(5.0))
+                .children(chrono::Level::ALL.into_iter().map(|to| {
+                    let pick = this.clone();
+                    chip(to.name(), to.name(), to == layout).on_click(move |_, _, cx| {
+                        pick.update(cx, |t, cx| t.set_layout(Some(to), cx));
+                    })
+                }))
+        });
+        // On top, over the words on what is in view.
+        let chips = div()
+            .absolute()
+            .left(px(chips_left))
+            .top(px(3.0 * open))
+            .flex()
+            .flex_col()
+            .text_size(px(10.0))
+            .line_height(px(14.0))
+            .opacity(open)
+            .child(modes)
+            .children(levels);
+        let colors = Colors::new(dark, p);
+        let (hover, wheel, placed) = (this.clone(), this.clone(), this.clone());
+        let painter = canvas(
+            move |bounds, window, cx| {
+                // Where its time runs, for the wheel to zoom about the
+                // mouse: over the trees, which start at its left.
+                placed.update(cx, |t, _| {
+                    let strip = if t.chrono_width > 0.0 {
+                        t.chrono_width
+                    } else {
+                        f32::from(bounds.size.width)
+                    };
+                    t.ruler_at = (f32::from(bounds.left()), strip);
+                });
+                window.insert_hitbox(bounds, HitboxBehavior::Normal)
+            },
+            move |bounds, hitbox, window, cx| {
+                if moving {
+                    window.request_animation_frame();
+                }
+                chrono_ruler(bounds, &marks, &colors, window, cx);
+                window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
+                    if phase != DispatchPhase::Bubble {
+                        return;
+                    }
+                    let on = hitbox.is_hovered(window);
+                    hover.update(cx, |t, cx| {
+                        if t.ruler_lit != on {
+                            t.ruler_lit = on;
+                            cx.notify();
+                        }
+                    });
+                });
+            },
+        )
+        .size_full();
+        let bar = div()
+            .id("chrono-ruler")
+            .size_full()
+            .on_scroll_wheel(move |e: &ScrollWheelEvent, _, cx| {
+                let d = e.delta.pixel_delta(px(STEP * 3.0));
+                let (x, y) = (f32::from(d.x), f32::from(d.y));
+                cx.stop_propagation();
+                wheel.update(cx, |t, cx| {
+                    if x.abs() > y.abs() || e.modifiers.shift {
+                        t.pan_by(if x != 0.0 { x } else { y }, cx);
+                    } else {
+                        t.zoom_at(y / (STEP * 3.0), e.position.x, cx);
+                    }
+                });
+            })
+            .child(painter)
+            .when(chips_left > 0.0 && open > 0.5, |d| d.child(chips))
+            .into_any_element();
+        (height, Some(bar))
     }
 
     /// The card for the dot under the mouse, drawn above everything once
@@ -1629,6 +2163,8 @@ struct Colors {
     hues: [Hsla; 6],
     /// What the graph is drawn on.
     bg: Hsla,
+    /// The chronology's time ruler.
+    ruler: Hsla,
 }
 
 impl Colors {
@@ -1657,6 +2193,7 @@ impl Colors {
                     c(0xff7b72),
                 ],
                 bg: p.surface,
+                ruler: p.muted,
             }
         } else {
             Self {
@@ -1680,6 +2217,7 @@ impl Colors {
                     c(0xc4432b),
                 ],
                 bg: p.surface,
+                ruler: p.muted,
             }
         }
     }
@@ -1820,20 +2358,43 @@ fn paint_strip(
     copied: Option<usize>,
     dirty: bool,
     (tree, marks): (bool, bool),
+    time: Option<(&chrono::Scale, f32)>,
     colors: &Colors,
     window: &mut Window,
 ) -> Vec<(Point<Pixels>, Dot)> {
     let rows = g.layout.nodes.len();
     let left = f32::from(bounds.left());
+    let right = f32::from(bounds.right());
     let s = window.scale_factor();
     let geo = StripGeo::new(bounds, g, scroll, dirty, s);
-    let x = |row: f32| geo.x(row);
+    let x = |row: f32| row_x(&geo, g, time, right, row);
     let y = |lane: f32| geo.y(lane);
     let at = |pos: graph::Pos| point(px(x(pos.row)), px(y(pos.lane)));
     let folded = |lane: f32| lane.round() as usize >= LANES;
 
     // Rows whose dots are in view, one step of slack each side.
-    let (lo, hi) = geo.rows(rows);
+    let (lo, hi) = match time {
+        None => geo.rows(rows),
+        // Laid out in time, rows needn't keep to their order: every row
+        // whose dot is in view, or whose noodle may cross it.
+        Some(_) => {
+            let shown: Vec<usize> = (0..rows)
+                .filter(|&r| {
+                    let x = x(r as f32);
+                    x >= left - STEP && x <= right + STEP
+                })
+                .collect();
+            match (shown.first(), shown.last()) {
+                (Some(&lo), Some(&hi)) => (lo.saturating_sub(1), (hi + 2).min(rows)),
+                _ => {
+                    // None in view: the rows either side of the view, so
+                    // a noodle across it still shows.
+                    let older = (0..rows).find(|&r| x(r as f32) < left).unwrap_or(rows);
+                    (older.saturating_sub(1), older.min(rows))
+                }
+            }
+        }
+    };
     if lo >= hi && rows > 0 && lo >= rows {
         return Vec::new();
     }
@@ -1894,7 +2455,7 @@ fn paint_strip(
 
     if dirty {
         let r = grow.radius(Dot::Wip, DOT + 0.5, DOT_HOVER);
-        let (c, noodle) = geo.wip(g, r);
+        let (c, noodle) = wip_at(&geo, g, time, right, r);
         dots.push((point(px(c.0), px(c.1)), Dot::Wip));
         if let Some([from, to]) = noodle.filter(|_| tree) {
             // Joined to HEAD by a short dashed noodle.
@@ -1920,6 +2481,12 @@ fn paint_strip(
 
     for row in lo..hi {
         let node = &g.layout.nodes[row];
+        if time.is_some() {
+            let cx = x(row as f32);
+            if cx < left - STEP || cx > right + STEP {
+                continue;
+            }
+        }
         let center = point(px(x(row as f32)), px(y(node.lane as f32)));
         dots.push((center, Dot::Commit(row)));
         let color = colors.node(g, row);
@@ -1967,6 +2534,447 @@ fn paint_strip(
         }
     }
     dots
+}
+
+/// Where row `row`'s dot goes along a strip whose right end is at
+/// `right`: its even step, or `t` of the way from there to its commit's
+/// time on the ruler `time` gives. Rows past the loaded ones (an open
+/// noodle's end) lie past the oldest, a step apart.
+fn row_x(
+    geo: &StripGeo,
+    g: &RepoGraph,
+    time: Option<(&chrono::Scale, f32)>,
+    right: f32,
+    row: f32,
+) -> f32 {
+    let even = geo.x(row);
+    let Some((scale, t)) = time.filter(|(_, t)| *t > 0.0) else {
+        return even;
+    };
+    let n = g.commits.len();
+    let r = row.max(0.0) as usize;
+    let at = if r < n {
+        scale.x(right, chrono::moment(g, r))
+    } else if let Some(last) = g.commits.last() {
+        scale.x(right, last.time as f64) - STEP * (r + 1 - n) as f32
+    } else {
+        even
+    };
+    ink::pos(geo.s, even + (at - even) * t, STROKE)
+}
+
+/// The work-in-progress dot and its noodle, as `StripGeo::wip` places
+/// them, moved with HEAD when the strip is laid out in time.
+fn wip_at(
+    geo: &StripGeo,
+    g: &RepoGraph,
+    time: Option<(&chrono::Scale, f32)>,
+    right: f32,
+    r: f32,
+) -> Wip {
+    let (c, noodle) = geo.wip(g, r);
+    if time.is_none() {
+        return (c, noodle);
+    }
+    let head = g
+        .head_row
+        .filter(|&row| row < g.layout.nodes.len())
+        .unwrap_or(0) as f32;
+    let dx = row_x(geo, g, time, right, head) - geo.x(head);
+    (
+        (c.0 + dx, c.1),
+        noodle.map(|[a, b]| [(a.0 + dx, a.1), (b.0 + dx, b.1)]),
+    )
+}
+
+/// What the time ruler shows: its scale, how wide the trees under it
+/// are (its time runs over them, its words over their labels), when the
+/// open rows' commits were made (sorted), the pivot of a zoom from a tree
+/// and how much of it is left, whether the mouse is on it, how open it
+/// is, its height now, and whether it lays commits side by side.
+struct RulerMarks {
+    side: bool,
+    scale: chrono::Scale,
+    strip: f32,
+    times: Vec<i64>,
+    pivot: Option<(f64, f32)>,
+    lit: bool,
+    t: f32,
+    height: f32,
+}
+
+/// Paints the time ruler: weekends shaded while days show, a tier of
+/// coarse labels (each sticks at the left while its span is in view) and
+/// a tier of fine ticks, where the open rows' commits fall along its
+/// foot, now, the pivot of a zoom from a tree, and beside it, over the
+/// labels, under the layout's buttons, the span in view, a tick's step,
+/// and how many commits it holds.
+fn chrono_ruler(
+    bounds: Bounds<Pixels>,
+    m: &RulerMarks,
+    colors: &Colors,
+    window: &mut Window,
+    _cx: &mut App,
+) {
+    use crate::scene::text::{Align, Look, paint};
+    let s = window.scale_factor();
+    let left = f32::from(bounds.left());
+    let top = f32::from(bounds.top());
+    let strip = if m.strip > 0.0 {
+        m.strip.min(f32::from(bounds.size.width))
+    } else {
+        f32::from(bounds.size.width)
+    };
+    let right = left + strip;
+    let full = f32::from(bounds.right());
+    let scale = &m.scale;
+    // The scale's x is from the trees' left end.
+    let x_of = |time: f64| left + scale.x(strip, time);
+    let h = m.height;
+    let k = h / chrono::RULER;
+    let t = if m.lit { m.t } else { m.t * 0.8 };
+    let dev = |v: f32| (v * s).round() as i32;
+    if m.lit {
+        // Lit while the mouse is on it: the wheel zooms it.
+        window.paint_quad(fill(
+            Bounds::new(bounds.origin, size(bounds.size.width, px(h))),
+            colors.ruler.opacity(0.10 * t),
+        ));
+    }
+    let offset = local_offset();
+    let unit = chrono::unit(scale.spp, 64.0);
+    let from = scale.time(strip, 0.0);
+    let to = scale.time(strip, strip);
+    let clip = Bounds::new(bounds.origin, size(px(strip), px(h)));
+    window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
+        // In time, or side by side in slots, or on the way
+        // between: each fades as the other comes.
+        let slotted = scale.slotted();
+        let all_t = t;
+        let t = all_t * (1.0 - slotted);
+        // Weekends, while a day is wide enough to see.
+        if scale.spp * 20.0 < 86_400.0 {
+            let shade = colors.ruler.opacity(0.07 * t);
+            let first = (from.floor() as i64 + offset).div_euclid(86_400);
+            let last = (to.ceil() as i64 + offset).div_euclid(86_400);
+            for day in first..=last.min(first + 400) {
+                if !matches!(chrono::weekday(day), 0 | 6) {
+                    continue;
+                }
+                let a = x_of((day * 86_400 - offset) as f64).max(left);
+                let b = x_of(((day + 1) * 86_400 - offset) as f64).min(right);
+                if b > a {
+                    window.paint_quad(fill(
+                        Bounds::new(point(px(a), px(top)), size(px(b - a), px(h))),
+                        shade,
+                    ));
+                }
+            }
+        }
+        let (fine, coarse) = chrono::tiers(unit, from, to, offset);
+        // The coarse tier: a line down the ruler at each, its label beside
+        // it, the one the view starts inside held at the left until the
+        // next one pushes it off.
+        let big = Look::new(11.0, colors.ruler.opacity(t)).bold();
+        let line = colors.ruler.opacity(0.22 * t);
+        let xs: Vec<f32> = coarse.iter().map(|(c, _)| x_of(*c as f64)).collect();
+        for (i, (_, label)) in coarse.iter().enumerate() {
+            let x = ink::pos(s, xs[i], 1.0);
+            if x >= left && x <= right {
+                ink::line(window, (x, top), (x, top + h), 1.0, line, None);
+            }
+            let next = xs.get(i + 1).copied().unwrap_or(f32::INFINITY);
+            let at = (x + 4.0).max(left + 4.0).min(next - 4.0 - 90.0);
+            if at > right || next < left {
+                continue;
+            }
+            paint(
+                window,
+                &label.clone().into(),
+                &big,
+                (dev(at), dev(top + 3.0 * k)),
+                14.0,
+                None,
+                Align::Left,
+            );
+        }
+        // The fine tier.
+        let small = Look::new(10.5, colors.ruler.opacity(0.85 * t));
+        let tick = colors.ruler.opacity(0.5 * t);
+        let foot = top + 30.0 * k;
+        for (time, label) in fine {
+            let x = ink::pos(s, x_of(time as f64), 1.0);
+            if x < left - 60.0 || x > right {
+                continue;
+            }
+            ink::line(window, (x, foot - 4.0), (x, foot), 1.0, tick, None);
+            paint(
+                window,
+                &label.into(),
+                &small,
+                (dev(x + 3.0), dev(top + 17.0 * k)),
+                13.0,
+                None,
+                Align::Left,
+            );
+        }
+        // Where the commits fall: how many in each few px, as bars along
+        // its foot.
+        let bin = 3.0;
+        let n = (strip / bin).ceil().max(1.0) as usize;
+        let mut counts = vec![0u32; n];
+        let lo = m.times.partition_point(|&c| (c as f64) < from);
+        let hi = m.times.partition_point(|&c| (c as f64) <= to);
+        for &c in &m.times[lo..hi] {
+            let x = scale.x(strip, c as f64);
+            if (0.0..strip).contains(&x) {
+                counts[((x / bin) as usize).min(n - 1)] += 1;
+            }
+        }
+        let most = counts.iter().copied().max().unwrap_or(0).max(1) as f32;
+        let band = 11.0 * k;
+        let base = top + h - 2.0 * k;
+        let dots = colors.ruler.opacity(0.55 * t);
+        for (i, &c) in counts.iter().enumerate() {
+            if c == 0 {
+                continue;
+            }
+            // Even one commit shows; many grow on a gentle curve.
+            let tall = (2.0 + (band - 2.0) * ((c as f32).ln_1p() / most.ln_1p())).round();
+            let x = left + i as f32 * bin;
+            window.paint_quad(fill(
+                Bounds::new(point(px(x), px(base - tall)), size(px(bin - 1.0), px(tall))),
+                dots,
+            ));
+        }
+        // Now, when it is in view.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0.0, |d| d.as_secs_f64());
+        let x = ink::pos(s, x_of(now), 1.0);
+        if x >= left && x <= right {
+            ink::line(
+                window,
+                (x, top),
+                (x, top + h),
+                1.0,
+                colors.unpulled.opacity(0.7 * t),
+                None,
+            );
+        }
+        // The time a zoom from a tree kept put.
+        if let Some((time, left_of)) = m.pivot {
+            let x = ink::pos(s, x_of(time), 1.0);
+            let c = colors.unpushed.opacity(left_of * t);
+            ink::line(window, (x, top), (x, top + h), 1.0, c, None);
+            let tri = 4.0;
+            window.paint_quad(fill(
+                Bounds::new(
+                    point(px(x - tri), px(top + h - 2.0 * tri)),
+                    size(px(2.0 * tri), px(2.0 * tri)),
+                ),
+                c,
+            ));
+        }
+        // In slots: a tick at each, what it holds, and where the day (or
+        // month, or year) changes, a line and its name, held at the left
+        // while its span is in view.
+        let slots = scale
+            .slots
+            .clone()
+            .or_else(|| scale.was.as_ref().and_then(|w| w.slots.clone()));
+        let t = all_t * slotted;
+        if let Some(slots) = slots.filter(|_| t > 0.0) {
+            let small = Look::new(10.5, colors.ruler.opacity(0.85 * t));
+            let big = Look::new(11.0, colors.ruler.opacity(t)).bold();
+            let tick = colors.ruler.opacity(0.5 * t);
+            let line = colors.ruler.opacity(0.22 * t);
+            let foot = top + 30.0 * k;
+            let half = chrono::SLOT / 2.0;
+            let mut spans: Vec<(f32, String)> = Vec::new();
+            let mut last_key = None;
+            for &start in &slots.starts {
+                let x = left + scale.x(strip, start);
+                // Only those in view are read: the first one's span holds
+                // at the left whenever it began.
+                if x < left - chrono::SLOT || x > right + chrono::SLOT {
+                    continue;
+                }
+                let (words, key, span) = chrono::slot_words(slots.level, start, offset);
+                if last_key != Some(key) {
+                    let at = if last_key.is_none() {
+                        left - half
+                    } else {
+                        x - half
+                    };
+                    last_key = Some(key);
+                    if !span.is_empty() {
+                        spans.push((at, span));
+                    }
+                }
+                let x = ink::pos(s, x, 1.0);
+                ink::line(window, (x, foot - 5.0), (x, foot), 1.0, tick, None);
+                paint(
+                    window,
+                    &words.into(),
+                    &small,
+                    (dev(x + 3.0), dev(top + 17.0 * k)),
+                    13.0,
+                    Some(dev(chrono::SLOT - 10.0)),
+                    Align::Left,
+                );
+            }
+            for (i, (x, label)) in spans.iter().enumerate() {
+                let next = spans.get(i + 1).map_or(f32::INFINITY, |n| n.0);
+                if next < left || *x > right {
+                    continue;
+                }
+                let lx = ink::pos(s, *x, 1.0);
+                if lx >= left {
+                    ink::line(window, (lx, top), (lx, top + h), 1.0, line, None);
+                }
+                let at = (x + 4.0).max(left + 4.0).min(next - 4.0 - 120.0);
+                paint(
+                    window,
+                    &label.clone().into(),
+                    &big,
+                    (dev(at), dev(top + 3.0 * k)),
+                    14.0,
+                    None,
+                    Align::Left,
+                );
+            }
+        }
+    });
+    // A hair line along its foot, under the trees and their labels both.
+    ink::line(
+        window,
+        (left, ink::pos(s, top + h - 0.5, 1.0)),
+        (full, ink::pos(s, top + h - 0.5, 1.0)),
+        1.0,
+        colors.ruler.opacity(0.2 * t),
+        None,
+    );
+    // Over the labels: what is in view.
+    if full - right > 40.0 {
+        let x = ink::pos(s, right, 1.0);
+        ink::line(
+            window,
+            (x, top),
+            (x, top + h),
+            1.0,
+            colors.ruler.opacity(0.2 * t),
+            None,
+        );
+        let count = m.times.partition_point(|&c| (c as f64) <= to)
+            - m.times.partition_point(|&c| (c as f64) < from);
+        // Under the layout's buttons, which are on top: in time, the span
+        // and a tick; side by side, under its levels, the span alone.
+        let commits = format!("{count} commit{}", if count == 1 { "" } else { "s" });
+        let span = chrono::span_words(from, to, offset);
+        let lines = if m.side {
+            vec![(
+                31.0,
+                format!("{span} · {commits}"),
+                Look::new(10.5, colors.ruler.opacity(0.85 * t)),
+            )]
+        } else {
+            vec![
+                (17.0, span, Look::new(11.0, colors.ruler.opacity(t)).bold()),
+                (
+                    31.0,
+                    format!("tick: {} · {commits}", chrono::unit_words(unit)),
+                    Look::new(10.5, colors.ruler.opacity(0.85 * t)),
+                ),
+            ]
+        };
+        let max = dev(full - right - 16.0);
+        for (y, text, look) in lines {
+            paint(
+                window,
+                &text.into(),
+                &look,
+                (dev(right + 10.0), dev(top + y * k)),
+                14.0,
+                Some(max),
+                Align::Left,
+            );
+        }
+    }
+}
+
+/// The stems from an open row's dots down to their cards, whose tops are
+/// at `top`: a stack's dots all lead to its one card.
+#[allow(clippy::too_many_arguments)]
+fn chrono_stems(
+    bounds: Bounds<Pixels>,
+    top: f32,
+    groups: &[chrono::Group],
+    fades: &[f32],
+    dots: &[(Point<Pixels>, Dot)],
+    t: f32,
+    g: &RepoGraph,
+    colors: &Colors,
+    window: &mut Window,
+) {
+    let left = f32::from(bounds.left());
+    let s = window.scale_factor();
+    for (gr, &fade) in groups.iter().zip(fades) {
+        let t = t * fade;
+        if t <= 0.0 {
+            continue;
+        }
+        let to = (ink::pos(s, left + gr.attach, 1.0), top);
+        for &row in gr.rows.iter().take(chrono::STEMS) {
+            let Some(&(at, _)) = dots.iter().find(|(_, d)| *d == Dot::Commit(row)) else {
+                continue;
+            };
+            let from = (f32::from(at.x), f32::from(at.y) + DOT + 1.0);
+            let lead = Some(&row) == gr.rows.get(gr.shown);
+            let alpha = if lead { 0.55 } else { 0.25 } * t;
+            let color = ink::over(colors.node(g, row).opacity(alpha), colors.bg);
+            let c = graph::noodle(from, to, (0.0, 1.0));
+            ink::cubic(window, c, 1.0, color, None);
+        }
+        // The dot whose card shows: larger, ringed apart from the tree.
+        let Some(&row) = gr.rows.get(gr.shown) else {
+            continue;
+        };
+        let Some(&(at, _)) = dots.iter().find(|(_, d)| *d == Dot::Commit(row)) else {
+            continue;
+        };
+        let node = colors.node(g, row);
+        let c = (f32::from(at.x), f32::from(at.y));
+        ink::circle(
+            window,
+            c,
+            DOT + 4.0,
+            Some(ink::over(node.opacity(0.18 * t), colors.bg)),
+            Some((1.0, ink::over(node.opacity(0.7 * t), colors.bg), false)),
+        );
+        ink::circle(
+            window,
+            c,
+            DOT + 1.5,
+            Some(ink::over(node.opacity(t), colors.bg)),
+            None,
+        );
+    }
+}
+
+/// Seconds local time is ahead of UTC, read once a minute.
+fn local_offset() -> i64 {
+    thread_local! {
+        static AT: std::cell::Cell<Option<(Instant, i64)>> = const { std::cell::Cell::new(None) };
+    }
+    AT.with(|at| match at.get() {
+        Some((when, offset)) if when.elapsed() < Duration::from_secs(60) => offset,
+        _ => {
+            let offset = chrono::local_offset();
+            at.set(Some((Instant::now(), offset)));
+            offset
+        }
+    })
 }
 
 /// A hollow square for the stashes made on the commit at `base`, newer than
@@ -2027,6 +3035,7 @@ fn paint_strip_tree(
             None,
             dirty,
             (true, false),
+            None,
             colors,
             window,
         );
@@ -2041,6 +3050,7 @@ fn strip_hidden(
     g: &RepoGraph,
     scroll: f32,
     dirty: bool,
+    time: Option<(&chrono::Scale, f32)>,
     window: &Window,
 ) -> (f32, f32) {
     let rows = g.layout.nodes.len();
@@ -2049,17 +3059,28 @@ fn strip_hidden(
     }
     let geo = StripGeo::new(bounds, g, scroll, dirty, window.scale_factor());
     let (left, right) = (f32::from(bounds.left()), f32::from(bounds.right()));
+    let x = |row: f32| row_x(&geo, g, time, right, row);
+    // Laid out in time, the oldest and newest needn't be the last and
+    // first rows.
+    let (oldest, newest) = match time {
+        None => (x((rows - 1) as f32), x(0.0)),
+        Some(_) => (0..rows)
+            .map(|r| x(r as f32))
+            .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), x| {
+                (lo.min(x), hi.max(x))
+            }),
+    };
     // Shown whole, the oldest dot sits PAD in from the left end; older
     // history still to load is past it.
     let older = if g.end {
-        ((left + PAD - geo.x((rows - 1) as f32)) / FADE).clamp(0.0, 1.0)
+        ((left + PAD - oldest) / FADE).clamp(0.0, 1.0)
     } else {
         1.0
     };
     let newest = if dirty {
-        geo.wip(g, DOT).0.0
+        wip_at(&geo, g, time, right, DOT).0.0.max(newest)
     } else {
-        geo.x(0.0)
+        newest
     };
     let newer = ((newest - (right - PAD)) / FADE).clamp(0.0, 1.0);
     (older, newer)

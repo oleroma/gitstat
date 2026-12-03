@@ -74,6 +74,10 @@ pub enum TrayAction {
     SetFloatRecent(f64),
     /// The floating view's own order, and whether it is turned round.
     SetFloatSort(Option<RepoSort>, bool),
+    /// The panel was dragged to this width, logical px.
+    SetPanelWidth(f32),
+    /// The panel's label column was dragged to this width, logical px.
+    SetPanelLabel(f32),
 
     /// Folds or opens a section of the repo list, in the panel and big
     /// mode both.
