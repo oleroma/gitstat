@@ -173,7 +173,10 @@ pill on its lane holding its name, right over its stack: a press opens it,
 and opened it stretches over the slots it opened into, whose pills lie on
 the lane under it; a press on it folds it back. Pills light under the
 mouse, and the finer the level, the darker its pills, a year's lightest.
-Beside the ruler, by each lane, a button (**Ye**, **Mo**, **Da**, **Ho**,
+A tree scrolls back only until its first commit reaches the strip's left
+end. Scrolling every strip at once (Shift+wheel), or panning the ruler,
+past a tree's first commit greys that tree out: it has nothing older, and
+no longer lines up with the others. Beside the ruler, by each lane, a button (**Ye**, **Mo**, **Da**, **Ho**,
 **Mi**) opens every slot on that lane at once, and again folds them all;
 beside them, **⇤ oldest** and **newest ⇥** glide the ruler to
 either end of the timeline, the oldest end loading history as it goes;

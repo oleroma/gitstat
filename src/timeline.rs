@@ -340,6 +340,8 @@ pub struct Timelines {
     ruler_hot: Option<(chrono::Level, i64)>,
     /// The ruler gliding to its oldest end, following history in.
     seek_oldest: Option<Axis>,
+    /// How far back every strip was scrolled at once (Shift+wheel).
+    all_scroll: f32,
     /// The time the last zoom from a tree kept put, and when: marked on
     /// the ruler for a moment.
     ruler_pivot: Option<(f64, Instant)>,
@@ -492,6 +494,7 @@ impl Timelines {
             ruler_top: 0.0,
             ruler_hot: None,
             seek_oldest: None,
+            all_scroll: 0.0,
             ruler_pivot: None,
             chrono_parked: Vec::new(),
             chrono_pick: HashMap::new(),
@@ -810,14 +813,32 @@ impl Timelines {
     fn scroll(&mut self, path: &Path, dx: f32, all: bool, cx: &mut Context<Self>) {
         let now = Instant::now();
         let mut more = Vec::new();
+        let width = self.chrono_width;
+        // Every strip at once: one scroll for all, as far as the longest
+        // goes; each stops at its oldest commit, and the ones stopped
+        // grey out.
+        if all {
+            let top = self
+                .slots
+                .values()
+                .filter_map(|s| s.graph.as_deref())
+                .map(|g| scroll_max(g, width))
+                .fold(0.0f32, f32::max);
+            self.all_scroll = (self.all_scroll + dx).clamp(0.0, top);
+        }
+        let shared = self.all_scroll;
         for (p, slot) in self.slots.iter_mut() {
             if !all && p != path {
                 continue;
             }
             let Some(g) = &slot.graph else { continue };
             let rows = g.commits.len() as f32;
-            let max = ((rows - 1.0) * STEP).max(0.0);
-            let to = (slot.scroll + dx).clamp(0.0, max);
+            let max = scroll_max(g, width);
+            let to = if all {
+                shared.min(max)
+            } else {
+                (slot.scroll + dx).clamp(0.0, max)
+            };
             if !g.end && rows * STEP - to < PRELOAD {
                 more.push(p.clone());
             }
@@ -1236,6 +1257,26 @@ impl Timelines {
         };
         let (scale, zooming) = t.scale(now);
         let time = (open_t > 0.0).then_some((scale.clone(), open_t));
+        // Greyed once it has no older commits where the others still go:
+        // scrolled together past its first commit, or on the ruler with
+        // its first commit right of the strip's left end.
+        let grey = match graph.as_deref().filter(|g| g.end && !float) {
+            None => 0.0,
+            Some(g) => {
+                let width = t.chrono_width;
+                let max = scroll_max(g, width);
+                let plain = if slot.is_some_and(|s| s.scroll >= max - 0.5) {
+                    ((t.all_scroll - max) / STEP).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let first = g.commits.iter().map(|c| c.time).min();
+                let timed = first.map_or(0.0, |f| {
+                    ((scale.x(width, f as f64) - PAD - STEP) / FADE).clamp(0.0, 1.0)
+                });
+                (plain * (1.0 - open_t)).max(timed * open_t)
+            }
+        };
         // The ruler is the panel's own, at its top.
         let ruler = 0.0;
         // Side by side, each card is a deck, taller than a card in time.
@@ -1429,6 +1470,9 @@ impl Timelines {
                     window,
                 );
                 fade(bounds, surface, (older, newer), window);
+                if grey > 0.0 {
+                    window.paint_quad(fill(bounds, surface.opacity(0.6 * grey)));
+                }
                 if let Some((_, t)) = time {
                     let top = f32::from(band.bottom()) + chrono::STEM;
                     window.with_content_mask(Some(ContentMask { bounds }), |window| {
@@ -2767,6 +2811,18 @@ fn paint_strip(
         }
     }
     dots
+}
+
+/// How far back a strip `width` px wide scrolls: until its oldest
+/// commit is at its left end, once its whole history is read; until then
+/// on, for more to load.
+fn scroll_max(g: &RepoGraph, width: f32) -> f32 {
+    let full = ((g.commits.len() as f32 - 1.0) * STEP).max(0.0);
+    if g.end {
+        (full - (width - 2.0 * PAD).max(0.0)).max(0.0)
+    } else {
+        full
+    }
 }
 
 /// Where row `row`'s dot goes along a strip whose right end is at
