@@ -95,8 +95,6 @@ pub(super) struct PanelScene {
     /// The time ruler under its top bar while rows are open into their
     /// chronology: how tall, logical px, and what draws it.
     ruler: (f32, Option<AnyElement>),
-    /// An open stack, over the whole list.
-    stack: Option<AnyElement>,
 }
 
 /// How wide the panel's inner edge is held, logical px.
@@ -549,9 +547,6 @@ impl PanelScene {
         if let (Some(slot), Some(r)) = (self.ruler.1.take(), layout.ruler) {
             top.push(put(slot, r, at, s, alpha, window, cx));
         }
-        if let Some(slot) = self.stack.take() {
-            top.push(put(slot, layout.list, at, s, alpha, window, cx));
-        }
         if let Some(slot) = self.split.take()
             && let Some(row) = layout.rows.first()
         {
@@ -817,6 +812,7 @@ impl StatusView {
             WindowAppearance::Dark | WindowAppearance::VibrantDark
         );
         let filter_state = self.state.clone();
+        let esc_timelines = self.timelines.clone();
         let timelines = self.timelines.clone();
         let state = self.state.clone();
         let state = state.read(cx);
@@ -1028,10 +1024,6 @@ impl StatusView {
                 Some(t) if !staged => Timelines::ruler_bar(t, &p, dark, cx),
                 _ => (0.0, None),
             },
-            stack: match &timelines {
-                Some(t) if !staged => Timelines::stack_view(t, &p, dark, cx),
-                _ => None,
-            },
             split: (!staged).then(|| {
                 div()
                     .id("panel-split")
@@ -1076,7 +1068,13 @@ impl StatusView {
                     return;
                 }
                 if event.keystroke.key == "escape" {
-                    panel::dismiss(window, cx);
+                    // Esc first closes the chronology's levels, one a press.
+                    let level = esc_timelines
+                        .as_ref()
+                        .is_some_and(|t| t.update(cx, |t, cx| t.escape_panel(cx)));
+                    if !level {
+                        panel::dismiss(window, cx);
+                    }
                 }
             })
             .size_full()

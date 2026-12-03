@@ -317,6 +317,55 @@ fn parse_stat(out: &str) -> Stat {
     stat
 }
 
+/// One file a commit changed: its path, and its lines added and removed
+/// (`None` for a binary file).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileStat {
+    pub path: String,
+    pub lines: Option<(u32, u32)>,
+}
+
+/// The files commit `id` changed, against its first parent for a merge,
+/// in git's order.
+pub fn files(repo: &Path, id: &str) -> Result<Vec<FileStat>, String> {
+    if !(id.len() >= 40 && id.bytes().all(|b| b.is_ascii_hexdigit())) {
+        return Err("not a commit id".to_string());
+    }
+    let out = git::git(
+        repo,
+        &[
+            "show",
+            "--no-color",
+            "--numstat",
+            "--format=",
+            "--diff-merges=first-parent",
+            id,
+            "--",
+        ],
+        git::LOCAL_TIMEOUT,
+    )?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(parse_numstat(&String::from_utf8_lossy(&out.stdout)))
+}
+
+/// `git show --numstat` lines: added, removed (`-` for a binary file) and
+/// the path, tab apart.
+fn parse_numstat(out: &str) -> Vec<FileStat> {
+    out.lines()
+        .filter_map(|line| {
+            let mut parts = line.splitn(3, '\t');
+            let (a, r, path) = (parts.next()?, parts.next()?, parts.next()?);
+            let lines = a.parse().ok().zip(r.parse().ok());
+            (!path.is_empty()).then(|| FileStat {
+                path: path.to_string(),
+                lines,
+            })
+        })
+        .collect()
+}
+
 /// `5m`, `3h`, `2d`, `4mo`, `1y` since `time`; `now` for anything under a
 /// minute or in the future.
 pub fn ago(now: i64, time: i64) -> String {
@@ -464,6 +513,29 @@ fn parse_stashes(out: &str) -> Vec<Stash> {
 
 #[cfg(test)]
 pub(crate) mod tests {
+
+    #[test]
+    fn numstat_reads_text_and_binary_files() {
+        let out = "3\t1\tsrc/a.rs\n-\t-\tlogo.png\n0\t7\tdocs/old name.md\n";
+        assert_eq!(
+            parse_numstat(out),
+            vec![
+                FileStat {
+                    path: "src/a.rs".into(),
+                    lines: Some((3, 1))
+                },
+                FileStat {
+                    path: "logo.png".into(),
+                    lines: None
+                },
+                FileStat {
+                    path: "docs/old name.md".into(),
+                    lines: Some((0, 7))
+                },
+            ]
+        );
+    }
+
     use super::*;
     use std::path::PathBuf;
     use std::process::Command;

@@ -60,8 +60,8 @@ the taskbar. Unsynced repos come first, worst first; the synced ones are
 folded into one "✓ N synced" row that expands on click. A repo that needs
 something has an edge in its status colour, and the header sums them up: a
 thin bar and counts of synced (✓), local-work (●) and needs-a-look (!)
-repos. Click a repo to open it in the status window, scrolled to its column
-(or its folder, with the window turned off). ↻ fetches every repo now, ⧉
+repos. Double-click a repo's name to open its row into its chronology, and
+again to close it; right-click it for its menu. ↻ fetches every repo now, ⧉
 turns the panel into the status window and ⚙ opens the settings. The panel
 closes when you click elsewhere, press Esc or click the tray icon again.
 
@@ -114,6 +114,82 @@ them), and the tree's lines stretch to fit. A double-click on a row goes to
 the top without closing the row. **Ctrl+click** a commit to open that one
 whole in its own column until the next row opens; in an open row, Ctrl+click
 shows that cell whole until the next click.
+
+**The clock button** in the top bar lays the table out in **time**: a time
+ruler slides out at the window's left, and every column's commits glide
+from their rows to where their times are on it, newest at the top, so
+commits made at the same time line up across the table (time runs on
+evenly, gaps and all). Faint lines run across the columns at each day,
+month or year. The wheel on a column, or a drag, moves every column
+through time together; Ctrl+wheel on a column, or the wheel on the
+ruler, zooms about the mouse, down to a second a row. Commits too close
+together overlap, the newest on top, until you zoom in. At the ruler's
+top, two button pairs: **time** and **side by side** switch, as on the
+panel's chronology, and **▲ newest** and **▼ oldest** glide to either end. The window opens in time, side by side, a month a row, with
+the newest month already open into its days. Side by side, each row is one interval (each commit, an
+hour, a day, a month or a year) and each column shows a stack there:
+a card of fixed height with its newest commit's line, how many it holds
+("40+" while older history is still loading) and that commit's card,
+with plates under it for the rest. Cards keep their size: each line is
+cut off with "…", and the wheel only scrolls the view. Ctrl+wheel on a
+stack flips through it. A right click on a stack (or, in rows or in
+time, on a commit) opens its commit whole over the column: its whole
+message, its change as blocks, and each file it changed with its lines
+as a bar, read on with the wheel. Ctrl+wheel there still flips the stack,
+and another right click closes it. The ruler has a lane for each level, the
+coarsest outermost: a row that opens is a dot on its level's lane, lit
+under the mouse, and opened, it stretches into a pill down its lane beside
+the rows it opened into, whose dots, darker, lie on the next lane in.
+Single commits have no dot: they open only whole, with a right click. A click on a
+row's words on the ruler, or on a stack, opens it into the stacks
+under it: a year into months, a month into days, a day into hours, an
+hour into minutes, a minute into its commits. Levels change on a double click, as a row opens into its
+tree: a double click on a stack (or a ruler's words) opens it, a press on
+an open row's pill on the ruler (a button, lit under the mouse) folds it
+back into its dot. A stack opens
+around the commit on its top: the finer stack holding it takes its place,
+with that commit still on top and its card glowing a moment, and the rest
+glide out around it; that commit doesn't move at all. A double click on a
+single commit folds the row holding it back onto it, and the next double
+click opens it again. Closing a level (on
+the ruler, or **Esc**, which closes the last level opened, one a press)
+folds it back onto the commit it was opened around, again on top and held
+in place. In the window, Esc first closes a commit opened whole. Weeks don't nest. Its rows take its place between
+its neighbours, with no gap, under a bar on the ruler with its name at
+their head; a click on the bar or the name closes it. Side by side the
+wheel (with Ctrl too, on the ruler) only scrolls; levels open and close
+on the ruler. Zooming is the timeline's. In time, a click on a row opens that commit's
+card over the rows under it. The panel's chronology opens side by side, a
+month a slot (the newest open into its days), where the wheel only scrolls, and nests the same way. Each slot's card is a deck: its
+picked commit open in a frame of fixed height (the wheel reads on down a
+long one), three newer commits' lines over it and three older under it,
+fading away from it. Ctrl+wheel flips the deck, and a click on a line picks
+that commit. A right click on a deck opens its commit whole in its place, down to the strip's foot,
+as in the window. A click on the deck, or on the slot's words on the ruler,
+opens the slot into the slots under it, which take its place side by side,
+with no gap, between its neighbours. The ruler has a lane for each level, the
+coarsest on top, and grows a lane for each level opened. Every slot is a
+pill on its lane holding its name, right over its stack, down to each
+commit under a minute, whose pill gives the second it was made: a press on
+one that opens opens it,
+and opened it stretches over the slots it opened into, whose pills lie on
+the lane under it; a press on it folds it back. Pills light under the
+mouse, and the finer the level, the darker its pills, a year's lightest.
+A tree scrolls back only until its first commit reaches the strip's left
+end. Scrolling every strip at once (Shift+wheel), or panning the ruler,
+past a tree's first commit greys that tree out: it has nothing older, and
+no longer lines up with the others. Beside the ruler, by each lane, a button (**Ye**, **Mo**, **Da**, **Ho**,
+**Mi**) opens every slot on that lane at once, and again folds them all;
+beside them, **⇤ oldest** and **newest ⇥** glide the ruler to
+either end of the timeline, the oldest end loading history as it goes;
+under them, how many commits are in view. Side by side, a slot's dots on the tree spread evenly over its
+card's width, newest at the right, and the dot whose card shows is ringed.
+A slot or row holding a single commit doesn't open. A double click on a
+commit's dot in a row's tree, open or not, opens the row and every slot
+holding that commit, down to the level where it is alone, with it on top,
+lit, under the mouse. The button
+again glides the rows back. Closing the window turns the table back into rows before the flip,
+and opening it turns it into time again after.
 
 ### Categories
 
@@ -638,7 +714,8 @@ folder-icon tests. They also run on Linux, where only `--once` is available.
   own; `src/notify.rs` works out and shows the notifications;
   `src/settings.rs` is the settings window.
 - `core/` is the crate the PC and the phone share: the tree layout
-  (`graph.rs`) and its commits and refs, status words (`status.rs`), repo
+  (`graph.rs`) and its commits and refs, the chronology's calendar, ruler
+  ticks and column time layout (`chrono.rs`), status words (`status.rs`), repo
   health (`health.rs`), pull request news (`news.rs`) and how pull requests
   and commits are read from GitHub (`github.rs`). `phone.rs` and
   `phone_github.rs` (the phone's GitHub queries and their reading) are the
