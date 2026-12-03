@@ -1021,7 +1021,13 @@ impl Timelines {
             return 0.0;
         };
         let (e, _) = b.morph.shown(Instant::now());
-        let h = self.chrono_stacks.get(&b.lead).map_or(0.0, |s| s.1);
+        // A deck takes all the room it may, so that nothing in it moves
+        // as it flips; a list, what it needs.
+        let h = if self.chrono_deck {
+            f32::MAX / 4.0
+        } else {
+            self.chrono_stacks.get(&b.lead).map_or(0.0, |s| s.1)
+        };
         let whole = (h + STACK_HEAD + 2.0 * CARD_PAD).min(cap.max(CARD_H));
         e * (whole - CARD_H).max(0.0)
     }
@@ -1065,6 +1071,8 @@ impl Timelines {
                     others,
                 });
                 self.chrono_stacks.clear();
+                self.chrono_glides.borrow_mut().clear();
+                self.chrono_focus = None;
             }
         }
         cx.notify();
@@ -1076,6 +1084,7 @@ impl Timelines {
         let now = Instant::now();
         match &mut self.chrono_big {
             Some(b) if b.morph.open && b.path == path => {
+                self.chrono_focus = None;
                 let l = b.morph.linear(now);
                 b.morph = Chrono {
                     open: false,
@@ -1474,15 +1483,14 @@ const STACK_HEAD: f32 = 26.0;
 const STACK_LINE: f32 = 22.0;
 
 impl Timelines {
-    /// The panel's stack view while a card's stack is open: over the whole
-    /// list, everything else gone, the stack top to bottom at its card's
-    /// place, newest first. The commit picked is open to its whole card,
-    /// the rest a line each; Ctrl+wheel moves along, a click on a line
-    /// picks it, the wheel scrolls a stack too tall for the screen, and
-    /// ✕ or a click beside it shuts it.
-    /// One stack's column in the stack view: `lead`'s stack, its
-    /// commits `ids` (newest first), at `left` px along the strip; the
-    /// one the view was opened on has its mode and its close.
+    /// One stack's column in the panel's stack view, newest first: as a
+    /// deck, the commit picked in a frame that stands still, the rest a
+    /// line each, the wheel flipping it; as a list, every commit open,
+    /// the wheel flipping and Ctrl+wheel scrolling. A click on a line
+    /// picks it; ✕ or a click beside the columns shuts the view.
+    /// It is `lead`'s stack, its commits `ids`, at `left` px along the
+    /// strip; the one the view was opened on has its mode and its close.
+    /// Also whether its deck glides.
     #[allow(clippy::too_many_arguments)]
     fn stack_column(
         this: &Entity<Timelines>,
@@ -1494,7 +1502,7 @@ impl Timelines {
         title: String,
         colors: &Colors,
         p: &Palette,
-    ) -> AnyElement {
+    ) -> (AnyElement, bool) {
         let rows: Vec<usize> = ids
             .iter()
             .filter_map(|id| g.commits.iter().position(|c| &c.id == id))
@@ -1589,13 +1597,18 @@ impl Timelines {
                             ),
                         )
                     });
-                items.push(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .p(px(CARD_PAD))
-                        .rounded_md()
+                let card = div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .p(px(CARD_PAD))
+                    .child(graphic)
+                    .children(lines);
+                // In a deck its frame draws its edge; in a list, it does.
+                items.push(if deck {
+                    card.into_any_element()
+                } else {
+                    card.rounded_md()
                         .border_1()
                         .border_color(if k == pick {
                             color.opacity(0.7)
@@ -1604,10 +1617,8 @@ impl Timelines {
                         })
                         .bg(p.bg)
                         .when(k == pick, |d| d.shadow_md())
-                        .child(graphic)
-                        .children(lines)
-                        .into_any_element(),
-                );
+                        .into_any_element()
+                });
             } else {
                 let picker = this.clone();
                 let lead = lead.to_string();
@@ -1705,33 +1716,47 @@ impl Timelines {
         .w_full();
         let (lead, len) = (lead.to_string(), n);
         let left = left.max(0.0);
-        let list = div()
-            .absolute()
-            .left_0()
-            .right_0()
-            .top(px(-scroll))
-            .flex()
-            .flex_col()
-            .gap_1()
-            .children(items)
-            .child(
-                canvas(
-                    move |bounds, _, cx| {
-                        let h = f32::from(bounds.size.height);
-                        measure.update(cx, |t, cx| {
-                            t.want_cards(&want_path, &want_rows, cx);
-                            let s = t.chrono_stacks.entry(measured.clone()).or_default();
-                            if (s.1 - h).abs() > 0.5 {
-                                s.1 = h;
-                                cx.notify();
-                            }
-                        });
-                    },
-                    |_, _, _, _| {},
-                )
+        let mut moving = false;
+        let body = if deck {
+            let (body, glides) =
+                Self::deck((this, t), (path, &lead), (&rows, pick), items, colors, p);
+            moving = glides;
+            body
+        } else {
+            let list = div()
                 .absolute()
-                .inset_0(),
-            );
+                .left_0()
+                .right_0()
+                .top(px(-scroll))
+                .flex()
+                .flex_col()
+                .gap_1()
+                .children(items)
+                .child(
+                    canvas(
+                        move |bounds, _, cx| {
+                            let h = f32::from(bounds.size.height);
+                            measure.update(cx, |t, cx| {
+                                t.want_cards(&want_path, &want_rows, cx);
+                                let s = t.chrono_stacks.entry(measured.clone()).or_default();
+                                if (s.1 - h).abs() > 0.5 {
+                                    s.1 = h;
+                                    cx.notify();
+                                }
+                            });
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .inset_0(),
+                );
+            div()
+                .relative()
+                .flex_1()
+                .overflow_hidden()
+                .child(list)
+                .into_any_element()
+        };
         let head = div()
             .h(px(STACK_HEAD))
             .flex()
@@ -1781,7 +1806,7 @@ impl Timelines {
                         closer.update(cx, |t, cx| t.shut_any_big(cx));
                     }),
             ));
-        div()
+        let column = div()
             .id(ElementId::Name(format!("stack-column-{lead}").into()))
             .absolute()
             .left(px(left))
@@ -1797,16 +1822,16 @@ impl Timelines {
                 scroller.update(cx, |t, cx| {
                     // The wheel flips the stack under it, the picked commit
                     // kept in sight; with Ctrl it scrolls the column.
-                    if !ev.modifiers.control {
+                    if t.chrono_deck {
+                        // A deck stands still but for its frame's content:
+                        // there is nothing to scroll.
+                        t.flip(&lead, len, d, cx);
+                    } else if !ev.modifiers.control {
                         t.flip(&lead, len, d, cx);
                         let k = t.chrono_pick.get(&lead).copied().unwrap_or(0) as f32;
-                        let top = if t.chrono_deck {
-                            k * (STACK_LINE + 4.0)
-                        } else {
-                            // As a list, about where it is down the list.
-                            let h = t.chrono_stacks.get(&lead).map_or(0.0, |s| s.1);
-                            h * k / len.max(1) as f32
-                        };
+                        // About where it is down the list.
+                        let h = t.chrono_stacks.get(&lead).map_or(0.0, |s| s.1);
+                        let top = h * k / len.max(1) as f32;
                         let view = f32::from(window.viewport_size().height) * 0.5;
                         let s = t.chrono_stacks.entry(lead.clone()).or_default();
                         if top < s.0 || top > s.0 + view {
@@ -1824,7 +1849,310 @@ impl Timelines {
             .when(n > 1, |d| {
                 d.child(div().px(px(CARD_PAD)).pb_1().child(span))
             })
-            .child(div().relative().flex_1().overflow_hidden().child(list))
+            .child(body)
+            .into_any_element();
+        (column, moving)
+    }
+
+    /// A stack as a deck: the picked commit open in one frame whose top
+    /// never moves, three lines down under the three newer commits'
+    /// lines, the older ones' lines under it. A flip only swaps what the
+    /// frame shows, its height easing to the new commit's, at most what
+    /// leaves three lines in view under it; the lines glide to their new
+    /// places, under the frame where they cross it. A commit too long for
+    /// it fades out at its foot: a click on the frame shows it whole.
+    fn deck(
+        (this, t): (&Entity<Timelines>, &Timelines),
+        (path, lead): (&Path, &str),
+        (rows, pick): (&[usize], usize),
+        items: Vec<AnyElement>,
+        colors: &Colors,
+        p: &Palette,
+    ) -> (AnyElement, bool) {
+        let now = Instant::now();
+        let row = STACK_LINE + DECK_GAP;
+        let top = DECK_AROUND * row;
+        let body = t.chrono_body.get(lead).copied().unwrap_or(0.0);
+        let cap = (body - top - DECK_AROUND * row).max(2.0 * STACK_LINE);
+        let id = rows
+            .get(pick)
+            .and_then(|&r| t.slots.get(path)?.graph.as_ref()?.commits.get(r))
+            .map(|c| c.id.clone());
+        let whole = id
+            .as_ref()
+            .and_then(|id| t.chrono_heights.get(id).copied())
+            .unwrap_or(CARD_H);
+        let want = whole.min(cap);
+        let (shown, height, moving) = if body <= 0.0 {
+            // Not laid out yet: nothing to glide from.
+            (pick as f32, want, false)
+        } else {
+            let mut glides = t.chrono_glides.borrow_mut();
+            let gl = glides.entry(lead.to_string()).or_insert(Glide {
+                from: pick as f32,
+                to: pick,
+                start: now,
+                h_from: want,
+                h_to: want,
+                h_start: now,
+            });
+            if gl.to != pick {
+                gl.from = gl.pick(now).0;
+                gl.to = pick;
+                gl.start = now;
+            }
+            if (gl.h_to - want).abs() > 0.5 {
+                gl.h_from = gl.height(now).0;
+                gl.h_to = want;
+                gl.h_start = now;
+            }
+            let ((at, a), (h, b)) = (gl.pick(now), gl.height(now));
+            (at, h, a || b)
+        };
+        let mut lines = Vec::new();
+        let mut card = None;
+        for (k, item) in items.into_iter().enumerate() {
+            if k == pick {
+                card = Some(item);
+                continue;
+            }
+            // Newer above the frame, a line apart; older under it. Those
+            // crossing it pass under it.
+            let d = k as f32 - shown;
+            let y = if d <= 0.0 {
+                top + d * row
+            } else {
+                top + height + DECK_GAP + (d - 1.0) * row
+            };
+            if y + STACK_LINE < 0.0 || y > body {
+                continue;
+            }
+            lines.push(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .top(px(y))
+                    .child(item)
+                    .into_any_element(),
+            );
+        }
+        let edge = rows
+            .get(pick)
+            .and_then(|&r| Some(colors.node(t.slots.get(path)?.graph.as_ref()?, r)))
+            .unwrap_or(p.border);
+        let cut = whole > height + 1.0;
+        let (measure, measured, focus) = (this.clone(), id.clone(), this.clone());
+        let (sizer, sized, want_path, want_rows) = (
+            this.clone(),
+            lead.to_string(),
+            path.to_path_buf(),
+            rows.to_vec(),
+        );
+        let frame = card.map(|card| {
+            div()
+                .id(ElementId::Name(format!("stack-frame-{lead}").into()))
+                .absolute()
+                .left_0()
+                .right_0()
+                .top(px(top))
+                .h(px(height))
+                .overflow_hidden()
+                .rounded_md()
+                .border_1()
+                .border_color(edge.opacity(0.7))
+                .bg(p.bg)
+                .shadow_md()
+                .cursor_pointer()
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .child(card)
+                        .child(
+                            canvas(
+                                move |bounds, _, cx| {
+                                    // Its edge's two px with it.
+                                    let h = f32::from(bounds.size.height) + 2.0;
+                                    if let Some(id) = &measured {
+                                        measure.update(cx, |t, cx| {
+                                            let was = t.chrono_heights.insert(id.clone(), h);
+                                            if was.is_none_or(|w| (w - h).abs() > 0.5) {
+                                                cx.notify();
+                                            }
+                                        });
+                                    }
+                                },
+                                |_, _, _, _| {},
+                            )
+                            .absolute()
+                            .inset_0(),
+                        ),
+                )
+                .when(cut, |d| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .right_0()
+                            .bottom_0()
+                            .h(px(DECK_FADE))
+                            .flex()
+                            .items_end()
+                            .justify_center()
+                            .pb(px(3.0))
+                            .text_xs()
+                            .text_color(p.muted)
+                            .bg(gpui::linear_gradient(
+                                180.,
+                                gpui::linear_color_stop(p.bg.opacity(0.0), 0.),
+                                gpui::linear_color_stop(p.bg, 0.6),
+                            ))
+                            .child("Click for all of it"),
+                    )
+                })
+                .on_click(move |_, _, cx| {
+                    let id = id.clone();
+                    focus.update(cx, |t, cx| {
+                        t.chrono_focus = id;
+                        cx.notify();
+                    });
+                })
+        });
+        let deck = div()
+            .relative()
+            .flex_1()
+            .overflow_hidden()
+            .children(lines)
+            .children(frame)
+            .child(
+                canvas(
+                    move |bounds, _, cx| {
+                        let h = f32::from(bounds.size.height);
+                        sizer.update(cx, |t, cx| {
+                            t.want_cards(&want_path, &want_rows, cx);
+                            let was = t.chrono_body.insert(sized.clone(), h);
+                            if was.is_none_or(|w| (w - h).abs() > 0.5) {
+                                cx.notify();
+                            }
+                        });
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            )
+            .into_any_element();
+        (deck, moving)
+    }
+
+    /// One commit alone over the stack view, its whole card scrolling:
+    /// ← or a click beside it goes back to the deck.
+    fn focus_view(
+        this: &Entity<Timelines>,
+        t: &Timelines,
+        g: &RepoGraph,
+        path: &Path,
+        row: usize,
+        colors: &Colors,
+        p: &Palette,
+    ) -> AnyElement {
+        let lines = t
+            .commit_card(g, row, path, colors, p, true)
+            .unwrap_or_default();
+        let c = &g.commits[row];
+        let stat = t.stats.get(&c.id).copied();
+        let web = g.info.web.clone().map(|web| {
+            let url = format!("{web}/commit/{}", c.id);
+            div()
+                .id("stack-focus-web")
+                .text_color(colors.trunk)
+                .cursor_pointer()
+                .hover(|d| d.underline())
+                .on_click(move |_, _, cx| cx.open_url(&url))
+                .child(if web.contains("github.com") {
+                    "Open on GitHub ↗"
+                } else {
+                    "Open in the browser ↗"
+                })
+        });
+        let (back, beside) = (this.clone(), this.clone());
+        div()
+            .id("stack-focus")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .bg(p.surface)
+            .flex()
+            .flex_col()
+            .on_mouse_down(gpui::MouseButton::Left, move |_, _, cx| {
+                cx.stop_propagation();
+                beside.update(cx, |t, cx| {
+                    t.chrono_focus = None;
+                    cx.notify();
+                });
+            })
+            .child(
+                div()
+                    .h(px(STACK_HEAD))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .px(px(CARD_PAD))
+                    .text_xs()
+                    .text_color(p.muted)
+                    .child(
+                        div()
+                            .id("stack-focus-back")
+                            .px_1()
+                            .h(px(18.0))
+                            .flex()
+                            .items_center()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .hover(|d| d.bg(p.hover).text_color(p.text))
+                            .child("← Back")
+                            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation()
+                            })
+                            .on_click(move |_, _, cx| {
+                                back.update(cx, |t, cx| {
+                                    t.chrono_focus = None;
+                                    cx.notify();
+                                });
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .id("stack-focus-body")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .px(px(CARD_PAD))
+                    .pb(px(CARD_PAD))
+                    .child(
+                        div()
+                            .w_full()
+                            .max_w(px(FOCUS_W))
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .p(px(CARD_PAD))
+                            .rounded_md()
+                            .border_1()
+                            .border_color(colors.node(g, row).opacity(0.7))
+                            .bg(p.bg)
+                            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation()
+                            })
+                            .child(diff_blocks(stat, 10, 8.0, colors, p))
+                            .children(lines)
+                            .children(web),
+                    ),
+            )
             .into_any_element()
     }
 
@@ -1861,7 +2189,7 @@ impl Timelines {
             }
             None => name.clone(),
         };
-        let mut columns = vec![Self::stack_column(
+        let (main, mut moving_cols) = Self::stack_column(
             this,
             t,
             &g,
@@ -1871,9 +2199,10 @@ impl Timelines {
             title(&b.ids),
             &colors,
             p,
-        )];
+        );
+        let mut columns = vec![main];
         for (lead, ids, left) in &b.others {
-            columns.push(Self::stack_column(
+            let (column, glides) = Self::stack_column(
                 this,
                 t,
                 &g,
@@ -1883,8 +2212,17 @@ impl Timelines {
                 title(ids),
                 &colors,
                 p,
-            ));
+            );
+            columns.push(column);
+            moving_cols |= glides;
         }
+        let moving = moving || moving_cols;
+        // A commit the deck's frame was clicked on, alone over it all.
+        let focus = t
+            .chrono_focus
+            .as_ref()
+            .and_then(|id| g.commits.iter().position(|c| &c.id == id))
+            .map(|row| Self::focus_view(this, t, &g, &b.path, row, &colors, p));
         let outside = this.clone();
         Some(
             div()
@@ -1898,6 +2236,7 @@ impl Timelines {
                     outside.update(cx, |t, cx| t.shut_any_big(cx));
                 })
                 .children(columns)
+                .children(focus)
                 // Drawn again each frame while it fades in or out.
                 .child(
                     canvas(
@@ -1921,6 +2260,48 @@ impl Timelines {
             self.shut_big(&path, cx);
         }
     }
+}
+
+/// A deck: px between its lines, how many show on each side of its
+/// frame, how tall its fade is, and how long its lines and its frame's
+/// height take to glide on a flip.
+const DECK_GAP: f32 = 4.0;
+const DECK_AROUND: f32 = 3.0;
+const DECK_FADE: f32 = 34.0;
+const DECK_GLIDE: Duration = Duration::from_millis(180);
+/// The widest a commit shows alone.
+const FOCUS_W: f32 = 640.0;
+
+/// A deck's glide on a flip: from which pick to which, and its frame's
+/// height from what to what, each since when.
+pub(super) struct Glide {
+    from: f32,
+    to: usize,
+    start: Instant,
+    h_from: f32,
+    h_to: f32,
+    h_start: Instant,
+}
+
+impl Glide {
+    /// Where along the stack the deck stands at `now`, and whether it moves.
+    fn pick(&self, now: Instant) -> (f32, bool) {
+        let (e, moving) = ease(self.start, now);
+        (self.from + (self.to as f32 - self.from) * e, moving)
+    }
+
+    /// How tall the frame is at `now`, and whether it changes.
+    fn height(&self, now: Instant) -> (f32, bool) {
+        let (e, moving) = ease(self.h_start, now);
+        (self.h_from + (self.h_to - self.h_from) * e, moving)
+    }
+}
+
+/// How far a deck's glide set off at `start` is at `now`, eased.
+fn ease(start: Instant, now: Instant) -> (f32, bool) {
+    let l =
+        (now.saturating_duration_since(start).as_secs_f32() / DECK_GLIDE.as_secs_f32()).min(1.0);
+    (l * l * (3.0 - 2.0 * l), l < 1.0)
 }
 
 /// How long a card takes to expand over its row, or shrink back.

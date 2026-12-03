@@ -345,6 +345,12 @@ pub struct Timelines {
     /// An open stack shows as a deck around the commit picked, else as a
     /// plain list.
     chrono_deck: bool,
+    /// A deck's room, by its stack's lead; each commit's whole card's
+    /// height in it, by id; its glides; the commit shown alone, if any.
+    chrono_body: HashMap<String, f32>,
+    chrono_heights: HashMap<String, f32>,
+    chrono_glides: std::cell::RefCell<HashMap<String, chrono::Glide>>,
+    chrono_focus: Option<String>,
     /// The slots of the open rows at each level, and what they were made
     /// from.
     chrono_layouts: chrono::Layouts,
@@ -428,6 +434,10 @@ impl Timelines {
             chrono_flip: 0.0,
             chrono_stacks: HashMap::new(),
             chrono_deck: true,
+            chrono_body: HashMap::new(),
+            chrono_heights: HashMap::new(),
+            chrono_glides: Default::default(),
+            chrono_focus: None,
             chrono_layouts: Default::default(),
         }
     }
