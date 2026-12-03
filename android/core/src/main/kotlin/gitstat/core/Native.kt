@@ -1,0 +1,15 @@
+package gitstat.core
+
+/**
+ * The shared Rust core (`core/` at the repo's root), loaded as `android/native`'s library: on
+ * the phone from the app, in tests from the repo's `build/target`.
+ */
+object Native {
+    init {
+        System.loadLibrary("gitstat_native")
+    }
+
+    /** The tree layout of `gitstat_core::phone::layout_json`: JSON in, JSON out. */
+    @JvmStatic
+    external fun layout(input: String): String
+}

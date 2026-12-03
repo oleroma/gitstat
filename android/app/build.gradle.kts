@@ -21,7 +21,11 @@ android {
         targetSdk = 35
         versionCode = buildNumber
         versionName = appVersion
+        // The phones it runs on; the native library is built for these alone.
+        ndk { abiFilters += "arm64-v8a" }
     }
+
+    sourceSets["main"].jniLibs.srcDir(rootDir.parentFile.resolve("build/android/jniLibs"))
 
     // One key for every build, PC or CI, so Obtainium can update the app from any of them.
     // It only signs this sideloaded app; it guards nothing else.
@@ -58,6 +62,25 @@ android {
 }
 
 kotlin { compilerOptions { jvmTarget.set(JvmTarget.JVM_17) } }
+
+// The shared Rust core's native library for the phone (android/native), built with cargo-ndk
+// into build/android/jniLibs. The NDK is ANDROID_NDK_HOME's, else the newest in the SDK's ndk/.
+val repoRoot = rootDir.parentFile
+val jniOut = repoRoot.resolve("build/android/jniLibs")
+val buildNativeAndroid by tasks.registering(Exec::class) {
+    workingDir = repoRoot
+    environment("CARGO_TARGET_DIR", repoRoot.resolve("build/target").absolutePath)
+    if (System.getenv("ANDROID_NDK_HOME") == null) {
+        val sdk = System.getenv("ANDROID_HOME") ?: System.getenv("ANDROID_SDK_ROOT")
+        sdk?.let { File(it, "ndk").listFiles()?.filter { f -> f.isDirectory }?.maxByOrNull { f -> f.name } }
+            ?.let { environment("ANDROID_NDK_HOME", it.absolutePath) }
+    }
+    commandLine(
+        "cargo", "ndk", "-t", "arm64-v8a", "--platform", "26", "-o", jniOut.absolutePath,
+        "build", "--locked", "-p", "gitstat-native", "--release",
+    )
+}
+tasks.named("preBuild") { dependsOn(buildNativeAndroid) }
 
 dependencies {
     implementation(project(":core"))

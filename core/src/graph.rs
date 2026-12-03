@@ -18,7 +18,7 @@
 //! and lanes are positions that the view maps to the strip (rows run right
 //! to left) or the column (rows run down), or anything in between.
 
-use crate::history::{Commit, Ref, Refs};
+use crate::commits::{Commit, Ref, Refs};
 use std::collections::{HashMap, HashSet};
 
 /// A row and lane. Fractional when a noodle bends between lanes.
@@ -598,7 +598,7 @@ mod tests {
     /// the same way. `GITSTAT_BLESS=1` writes what this layout gives as each case's `expect`.
     #[test]
     fn lays_out_the_shared_spec_cases() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("spec/tree");
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../spec/tree");
         let bless = std::env::var_os("GITSTAT_BLESS").is_some();
         let mut cases: Vec<_> = std::fs::read_dir(&dir).expect("spec/tree").flatten().map(|e| e.path()).collect();
         cases.sort();

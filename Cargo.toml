@@ -1,3 +1,8 @@
+[workspace]
+members = [".", "core", "android/native"]
+# Plain `cargo test` and `cargo clippy` cover the shared core too.
+default-members = [".", "core"]
+
 [package]
 name = "gitstat"
 version = "0.3.0"
@@ -7,6 +12,7 @@ license = "MIT"
 publish = false
 
 [dependencies]
+gitstat-core = { path = "core" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # 8.x silently drops a watch when the ReadDirectoryChangesW buffer overflows;

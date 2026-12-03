@@ -637,10 +637,15 @@ folder-icon tests. They also run on Linux, where only `--once` is available.
 - `src/repo_menu.rs` is a repo's right-click menu, run on a thread of its
   own; `src/notify.rs` works out and shows the notifications;
   `src/settings.rs` is the settings window.
+- `core/` is the crate the PC and the phone share: the tree layout
+  (`graph.rs`) and its commits and refs; `phone.rs` is the phone's JSON way
+  in, which `android/native` wraps for JNI (`gitstat.core.Native`). The
+  phone's app builds that library with cargo-ndk (arm64), and its `:core`
+  tests build it for the machine they run on.
 - `spec/` holds the cases the PC and the phone must agree on (tree layout,
   status text), tested on both sides; see `spec/README.md`.
 - `android/core` is the phone app's GitHub reader, model and trees (`Tree.kt`
-  ports `src/graph.rs`); `android/app` is its screens, widget and background
+  lays them out through the shared core); `android/app` is its screens, widget and background
   refresh.
 - `src/config.rs` reads and writes `config.json`. `src/autostart.rs` adds or
   removes gitstat under
