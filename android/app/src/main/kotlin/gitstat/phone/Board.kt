@@ -24,7 +24,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -193,35 +192,15 @@ private fun RepoPage(
     // The header opens the repo's health in place of its tree, as on the PC; again, or back, shuts it.
     var health by remember(repo.slug) { mutableStateOf(false) }
     androidx.activity.compose.BackHandler(enabled = health) { health = false }
-    // The repo's info sits above its header: the page rests with it scrolled out of sight
-    // and, pulled down past the top, snaps with it in full view.
-    val scroll = rememberScrollState()
-    var infoH by remember { mutableIntStateOf(0) }
-    var ready by remember { mutableStateOf(false) }
-    LaunchedEffect(infoH) {
-        if (infoH > 0 && !ready) {
-            scroll.scrollTo(infoH)
-            ready = true
-        }
-    }
-    val fling = peekFling(scroll, rest = infoH, info = 0, historyBelow = false)
-    BoxWithConstraints(Modifier.fillMaxSize()) {
-    // At least a screen below the info, so a short tree still rests with the info hidden.
-    val page = maxHeight
+    // The header stays put over the page; under it the tree, or the health, scrolls on its own.
+    val treeScroll = rememberScrollState()
+    val healthScroll = rememberScrollState()
     Column(
         Modifier.fillMaxSize().padding(horizontal = 8.dp)
             .background(c.surface, RoundedCornerShape(12.dp))
             .border(1.dp, c.border, RoundedCornerShape(12.dp))
-            .clip(RoundedCornerShape(12.dp))
-            // Hidden until it rests below the info, so the info never flashes up.
-            .graphicsLayer { alpha = if (ready) 1f else 0f }
-            .verticalScroll(scroll, flingBehavior = fling),
+            .clip(RoundedCornerShape(12.dp)),
     ) {
-        Column(Modifier.fillMaxWidth().onSizeChanged { infoH = it.height }) {
-            RepoFacts(repo, login, compact = false, modifier = Modifier.fillMaxWidth().padding(14.dp))
-            Box(Modifier.fillMaxWidth().height(1.dp).background(c.border))
-        }
-        Column(Modifier.fillMaxWidth().heightIn(min = page)) {
         Column(
             Modifier.fillMaxWidth().clickable { health = !health }.padding(horizontal = 14.dp, vertical = 8.dp),
         ) {
@@ -253,16 +232,16 @@ private fun RepoPage(
             )
         }
         Box(Modifier.fillMaxWidth().height(1.dp).background(c.border))
-        if (health) {
-            HealthView(repo, Modifier.fillMaxWidth())
-        } else if (repo.commits.isEmpty()) {
-            Text("No commits read yet. Pull down to refresh.", color = c.muted, fontSize = 13.sp, modifier = Modifier.padding(14.dp))
-        } else {
-            TreeCanvas(repo, tree, rows)
+        Column(Modifier.fillMaxWidth().weight(1f).verticalScroll(if (health) healthScroll else treeScroll)) {
+            if (health) {
+                HealthView(repo, Modifier.fillMaxWidth())
+            } else if (repo.commits.isEmpty()) {
+                Text("No commits read yet. Pull down to refresh.", color = c.muted, fontSize = 13.sp, modifier = Modifier.padding(14.dp))
+            } else {
+                TreeCanvas(repo, tree, rows)
+            }
+            Spacer(Modifier.height(24.dp))
         }
-        Spacer(Modifier.height(24.dp))
-        }
-    }
     }
 }
 

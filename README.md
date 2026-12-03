@@ -523,7 +523,7 @@ aren't on the default branch yet, and green when everything is merged.
 
 - **The app** shows one repo per screen with its tree filling the width:
   swipe sideways for the next repo (red ones first) and scroll down through
-  its history. Tapping the header shows the repo's health in place of its
+  its history under its header, which stays in view. Tapping the header shows the repo's health in place of its
   tree, as on the PC: open pull requests, branches by fate, the last 30
   days' commits and how the default branch stands (tap again, or back, for
   the tree). Each commit's row shows the first line of its message;
