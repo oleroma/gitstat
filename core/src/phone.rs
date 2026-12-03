@@ -98,6 +98,57 @@ pub fn status_json(input: &str) -> Result<String, String> {
     Ok(json!({ "label": state.label(), "synced": state.is_synced(), "tone": state.tone().name() }).to_string())
 }
 
+/// A repo's health, as the PC's health view works it out: input `{"now", "complete",
+/// "times": [commit times], "branches": [{"name", "merged", "time", "pr": "open", "draft",
+/// "merged", "closed" or null}]}`, output `{"days": [30, oldest first], "partial", "words",
+/// "merged", "in_review", "hanging": [branch names, in the order shown]}`.
+pub fn health_json(input: &str) -> Result<String, String> {
+    use crate::graph::PrState;
+    use crate::health::{Activity, Branch, summarize};
+    use std::collections::HashMap;
+    let v: Value = serde_json::from_str(input).map_err(|e| e.to_string())?;
+    let now = v["now"].as_i64().ok_or("no now")?;
+    let times = v["times"].as_array().ok_or("no times")?.iter().filter_map(Value::as_i64);
+    let activity = Activity::of(times, now, v["complete"].as_bool().unwrap_or(false));
+    let mut prs = HashMap::new();
+    let branches: Vec<Branch> = v["branches"]
+        .as_array()
+        .ok_or("no branches")?
+        .iter()
+        .map(|b| {
+            let name = b["name"].as_str().unwrap_or_default().to_string();
+            let pr = match b["pr"].as_str() {
+                Some("open") => Some(PrState::Open),
+                Some("draft") => Some(PrState::Draft),
+                Some("merged") => Some(PrState::Merged),
+                Some("closed") => Some(PrState::Closed),
+                _ => None,
+            };
+            if let Some(pr) = pr {
+                prs.insert(name.clone(), pr);
+            }
+            Branch {
+                name,
+                local: false,
+                remote: true,
+                merged: b["merged"].as_bool().unwrap_or(false),
+                time: b["time"].as_i64().unwrap_or(0),
+            }
+        })
+        .collect();
+    let s = summarize(&branches, |name| prs.get(name).copied());
+    let names = |list: &[Branch]| list.iter().map(|b| b.name.clone()).collect::<Vec<_>>();
+    Ok(json!({
+        "days": activity.days.to_vec(),
+        "partial": activity.partial,
+        "words": activity.words(),
+        "merged": names(&s.merged),
+        "in_review": names(&s.in_review),
+        "hanging": names(&s.hanging),
+    })
+    .to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -122,6 +173,23 @@ mod tests {
     fn words_a_clones_state() {
         let out = status_json(r#"{"ahead":2,"behind":1,"dirty":true,"has_upstream":true,"unpushed":[],"stashes":0}"#).unwrap();
         assert_eq!(out, r#"{"label":"⬆2 ⬇1 diverged dirty","synced":false,"tone":"red"}"#);
+    }
+
+    #[test]
+    fn sums_up_a_repos_health() {
+        let out = health_json(
+            r#"{"now":864000,"complete":false,"times":[863990],
+                "branches":[{"name":"a","merged":false,"time":5,"pr":null},
+                            {"name":"b","merged":false,"time":1,"pr":null},
+                            {"name":"c","merged":false,"time":3,"pr":"open"},
+                            {"name":"d","merged":true,"time":2,"pr":null}]}"#,
+        )
+        .unwrap();
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["hanging"], json!(["b", "a"]));
+        assert_eq!(v["in_review"], json!(["c"]));
+        assert_eq!(v["merged"], json!(["d"]));
+        assert_eq!(v["words"], "1 commit in 30 days, on 1 day (of the commits read so far)");
     }
 
     #[test]

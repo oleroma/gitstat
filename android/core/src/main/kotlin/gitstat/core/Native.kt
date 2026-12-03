@@ -16,4 +16,8 @@ object Native {
     /** A clone's state in words, of `gitstat_core::phone::status_json`: JSON in, JSON out. */
     @JvmStatic
     external fun status(input: String): String
+
+    /** A repo's health, of `gitstat_core::phone::health_json`: JSON in, JSON out. */
+    @JvmStatic
+    external fun health(input: String): String
 }

@@ -38,72 +38,8 @@ pub struct Merge {
     pub subject: String,
 }
 
-/// A branch by name: a local branch and its remote-tracking copies
-/// (`feat` and `origin/feat`) count as one.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Branch {
-    /// Without the remote: `feat`.
-    pub name: String,
-    pub local: bool,
-    pub remote: bool,
-    /// Every copy's commits are in the default branch.
-    pub merged: bool,
-    /// The newest copy's commit time, Unix seconds.
-    pub time: i64,
-}
-
-/// Where a branch stands against the default branch.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Fate {
-    /// Its commits are in the default branch, or its GitHub PR was merged
-    /// (which catches squash and rebase merges).
-    Merged,
-    /// Not merged, with an open or a draft PR.
-    InReview,
-    /// Not merged and no open PR: work that didn't make it, or hasn't yet.
-    Hanging,
-}
-
-/// The branches other than the default one, sorted into their fates.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct BranchSummary {
-    pub merged: Vec<Branch>,
-    pub in_review: Vec<Branch>,
-    /// Oldest first: the likeliest to be forgotten.
-    pub hanging: Vec<Branch>,
-}
-
-impl BranchSummary {
-    pub fn total(&self) -> usize {
-        self.merged.len() + self.in_review.len() + self.hanging.len()
-    }
-}
-
-/// Sorts `branches` by fate, with `pr` giving each branch name's PR state.
-pub fn summarize(
-    branches: &[Branch],
-    pr: impl Fn(&str) -> Option<crate::graph::PrState>,
-) -> BranchSummary {
-    use crate::graph::PrState;
-    let mut s = BranchSummary::default();
-    for b in branches {
-        let fate = match pr(&b.name) {
-            _ if b.merged => Fate::Merged,
-            Some(PrState::Merged) => Fate::Merged,
-            Some(PrState::Open | PrState::Draft) => Fate::InReview,
-            Some(PrState::Closed) | None => Fate::Hanging,
-        };
-        match fate {
-            Fate::Merged => s.merged.push(b.clone()),
-            Fate::InReview => s.in_review.push(b.clone()),
-            Fate::Hanging => s.hanging.push(b.clone()),
-        }
-    }
-    s.hanging.sort_by_key(|b| b.time);
-    s.in_review.sort_by_key(|b| std::cmp::Reverse(b.time));
-    s.merged.sort_by_key(|b| std::cmp::Reverse(b.time));
-    s
-}
+#[cfg_attr(not(windows), allow(unused_imports))]
+pub use gitstat_core::health::{Branch, BranchSummary, summarize};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Info {
