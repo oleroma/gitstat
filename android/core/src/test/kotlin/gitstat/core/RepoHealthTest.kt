@@ -35,3 +35,14 @@ class RepoHealthTest {
         assertEquals("2 commits in 30 days, on 2 days", h.activityWords())
     }
 }
+
+class MessageSplitTest {
+    @Test
+    fun longSubjectsStayWhole() {
+        val subject = "Phone stack view: the open card stays put with three commits above and at least three below"
+        val m = "$subject\n\nWhy it moved.\nMore.\n"
+        assertEquals(subject, GitHub.subjectOf(m))
+        assertEquals("Why it moved.\nMore.", GitHub.bodyOf(m))
+        assertEquals("", GitHub.bodyOf("Just a subject"))
+    }
+}
