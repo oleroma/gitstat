@@ -86,7 +86,10 @@ object Hub {
             val before = withContext(Dispatchers.IO) { store.snapshot() }
             offline = false
             val problem = try {
-                val snap = withContext(Dispatchers.IO) { GitHub(GitHub.https(token)).read() }
+                val read = withContext(Dispatchers.IO) { GitHub(GitHub.https(token)).read() }
+                // History read further by scrolling stays, so a refresh doesn't cut trees short again.
+                val was = before?.repos?.associateBy { it.slug }.orEmpty()
+                val snap = read.copy(repos = read.repos.map { GitHub.keepDepth(it, was[it.slug]) })
                 withContext(Dispatchers.IO) { store.save(snap) }
                 _state.update { it.copy(snapshot = snap) }
                 if (store.notify) tell(context, news(before, snap).filter { it.kind.name in store.newsOn })
@@ -123,7 +126,7 @@ object Hub {
         _state.update { it.copy(refreshing = true) }
         try {
             val problem = try {
-                val fresh = withContext(Dispatchers.IO) { GitHub(GitHub.https(token)).readOne(repo) }
+                val fresh = GitHub.keepDepth(withContext(Dispatchers.IO) { GitHub(GitHub.https(token)).readOne(repo) }, repo)
                 val snap = before.copy(repos = before.repos.map { if (it.slug == slug) fresh else it })
                 withContext(Dispatchers.IO) { store.save(snap) }
                 _state.update { it.copy(snapshot = snap) }
@@ -141,6 +144,34 @@ object Hub {
             problem
         } finally {
             _state.update { it.copy(refreshing = false) }
+        }
+    }
+
+    private val reading = java.util.Collections.synchronizedSet(HashSet<String>())
+
+    /**
+     * Reads older history for the repo [slug], as scrolling to the end of its tree asks; quiet,
+     * as a page loading more is. A second ask while one runs is dropped.
+     */
+    suspend fun more(context: Context, slug: String) {
+        if (!reading.add(slug)) return
+        try {
+            lock.withLock {
+                val store = Store(context)
+                val token = store.token ?: return@withLock
+                val before = _state.value.snapshot ?: return@withLock
+                val repo = before.repos.firstOrNull { it.slug == slug } ?: return@withLock
+                if (GitHub.openEnds(repo.commits).isEmpty()) return@withLock
+                val fresh = runCatching {
+                    withContext(Dispatchers.IO) { GitHub(GitHub.https(token)).more(repo) }
+                }.getOrNull() ?: return@withLock
+                if (fresh.commits.size == repo.commits.size) return@withLock
+                val snap = before.copy(repos = before.repos.map { if (it.slug == slug) fresh else it })
+                withContext(Dispatchers.IO) { store.save(snap) }
+                _state.update { it.copy(snapshot = snap) }
+            }
+        } finally {
+            reading.remove(slug)
         }
     }
 

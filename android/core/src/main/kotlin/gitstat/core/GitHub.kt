@@ -85,6 +85,21 @@ class GitHub(private val post: (query: String) -> String) {
     /** Reads [repo] alone again, as a pull in its page asks; throws [GitHubException] when it can't. */
     fun readOne(repo: Repo): Repo = details(listOf(repo.copy(problem = null))).first()
 
+    /**
+     * Reads older history for [repo]'s tree, as scrolling to its end asks: from each commit whose
+     * parent wasn't read yet (the default branch's oldest first), up to [MORE_ROOTS] of them, and
+     * returns [repo] with those commits added. Throws [GitHubException].
+     */
+    fun more(repo: Repo): Repo {
+        val roots = openEnds(repo.commits).take(MORE_ROOTS)
+        if (roots.isEmpty()) return repo
+        val data = ask(moreQuery(repo, roots))
+        val have = repo.commits.mapTo(HashSet()) { it.id }
+        val added = mutableListOf<Commit>()
+        roots.indices.forEach { i -> commitsOf(data.obj("repository").obj("h$i").obj("history"), have, added) }
+        return if (added.isEmpty()) repo else repo.copy(commits = Tree.order(repo.commits + added))
+    }
+
     /** A commit's whole message and size, read when it's tapped. Throws [GitHubException]. */
     fun commit(repo: Repo, id: String): CommitDetail {
         val data = ask(commitQuery(repo, id))
@@ -121,6 +136,10 @@ class GitHub(private val post: (query: String) -> String) {
         /** Commits read from the default branch, and from each other branch, for the trees. */
         const val MAIN_DEPTH = 60
         const val BRANCH_DEPTH = 25
+        /** Commits read from the first open end when scrolling asks for more, and from each other one. */
+        const val MORE_DEPTH = 100
+        const val MORE_OTHER_DEPTH = 30
+        const val MORE_ROOTS = 8
         const val MAX_OPEN = 30
         const val MAX_MERGED = 50
         const val MAX_REPO_PAGES = 10
@@ -183,6 +202,62 @@ class GitHub(private val post: (query: String) -> String) {
         private const val MAX_BODY = 4_000
 
         private const val COMMIT = "oid committedDate message author{name} parents(first:3){nodes{oid}}"
+
+        /**
+         * The parents not read yet of [commits] (newest first), oldest first: the oldest is where
+         * the default branch's history stops, the rest where a long branch's does.
+         */
+        fun openEnds(commits: List<Commit>): List<String> {
+            val ids = commits.mapTo(HashSet()) { it.id }
+            val ends = LinkedHashSet<String>()
+            for (c in commits.asReversed()) for (p in c.parents) if (p !in ids) ends += p
+            return ends.toList()
+        }
+
+        fun moreQuery(repo: Repo, roots: List<String>): String = buildString {
+            append("query{repository(owner:${quote(repo.owner)},name:${quote(repo.name)}){")
+            roots.forEachIndexed { i, id ->
+                val depth = if (i == 0) MORE_DEPTH else MORE_OTHER_DEPTH
+                append("h$i:object(oid:${quote(id)}){...on Commit{history(first:$depth){nodes{$COMMIT}}}} ")
+            }
+            append("}}")
+        }
+
+        /** Adds [history]'s commits not in [seen] to [into]. */
+        private fun commitsOf(history: JsonObject, seen: MutableSet<String>, into: MutableList<Commit>) {
+            for (c in history.arr("nodes")) {
+                val n = c as? JsonObject ?: continue
+                val id = n.str("oid") ?: continue
+                if (!seen.add(id)) continue
+                into += Commit(
+                    id = id,
+                    parents = n.obj("parents").arr("nodes").mapNotNull { (it as? JsonObject)?.str("oid") },
+                    time = n.str("committedDate")?.let { seconds(it) } ?: 0,
+                    subject = subjectOf(n.str("message") ?: ""),
+                    author = n.obj("author").str("name") ?: "",
+                    body = bodyOf(n.str("message") ?: ""),
+                )
+            }
+        }
+
+        /**
+         * [fresh] with the older history [old] had read past it kept: the commits [fresh]'s reach
+         * through their parents, so a deleted branch's commits go.
+         */
+        fun keepDepth(fresh: Repo, old: Repo?): Repo {
+            if (old == null || old.commits.size <= fresh.commits.size) return fresh
+            val byId = old.commits.associateBy { it.id }
+            val have = fresh.commits.mapTo(HashSet()) { it.id }
+            val added = mutableListOf<Commit>()
+            val todo = ArrayDeque(fresh.commits.flatMap { it.parents }.filter { it !in have })
+            while (todo.isNotEmpty()) {
+                val c = byId[todo.removeFirst()] ?: continue
+                if (!have.add(c.id)) continue
+                added += c
+                todo.addAll(c.parents)
+            }
+            return if (added.isEmpty()) fresh else fresh.copy(commits = Tree.order(fresh.commits + added))
+        }
 
         fun commitQuery(repo: Repo, id: String): String =
             "query{repository(owner:${quote(repo.owner)},name:${quote(repo.name)})" +
@@ -254,21 +329,7 @@ class GitHub(private val post: (query: String) -> String) {
             val commits = mutableListOf<Commit>()
             val histories = listOf(o.obj("defaultBranchRef").obj("target")) +
                 refs.arr("nodes").mapNotNull { (it as? JsonObject)?.obj("target") }
-            for (t in histories) {
-                for (c in t.obj("history").arr("nodes")) {
-                    val n = c as? JsonObject ?: continue
-                    val id = n.str("oid") ?: continue
-                    if (!seen.add(id)) continue
-                    commits += Commit(
-                        id = id,
-                        parents = n.obj("parents").arr("nodes").mapNotNull { (it as? JsonObject)?.str("oid") },
-                        time = n.str("committedDate")?.let { seconds(it) } ?: 0,
-                        subject = subjectOf(n.str("message") ?: ""),
-                        author = n.obj("author").str("name") ?: "",
-                        body = bodyOf(n.str("message") ?: ""),
-                    )
-                }
-            }
+            for (t in histories) commitsOf(t.obj("history"), seen, commits)
             val iconBlob = o.obj("icon")
             val icon = iconBlob.str("text")?.takeIf {
                 !iconBlob.bool("isBinary") && (iconBlob.int("byteSize") ?: 0) <= MAX_ICON_BYTES

@@ -124,7 +124,7 @@ fun RowsView(
     val c = LocalColors.current
     val scope = rememberCoroutineScope()
     val repos = remember(snap) { snap.sorted() }
-    val trees = remember(snap) { repos.associate { it.slug to it.tree() } }
+    val trees = rememberTrees(repos)
     val prs = remember(snap) { snap.prsInOrder() }
     chrono.repos = repos.associateBy { it.slug }
     ChronoTicker(chrono)
@@ -165,10 +165,23 @@ fun RowsView(
                 val treeW = if (timed) view else maxOf(view, STEP * (tree.rows + 1))
                 val infoW = (w - NAME_W - EDGE).coerceAtLeast(0.dp)
                 val density = LocalDensity.current
-                val rest = with(density) { (treeW - view).roundToPx() }
-                val info = with(density) { (treeW + GAP - EDGE).roundToPx() }
+                // The strip scrolls from its right end, the info panel's: so older history read
+                // onto its left end lengthens it without moving what's on screen. At rest the
+                // name sits at the screen's right edge margin; with the info in view, the icon at its left.
+                val infoPx = with(density) { infoW.roundToPx() }
+                val edgePx = with(density) { EDGE.roundToPx() }
+                val rest = infoPx - edgePx
+                val info = (with(density) { NAME_W.roundToPx() } + infoPx + edgePx - constraints.maxWidth).coerceAtLeast(0)
                 val scroll = remember(rest, info) { ScrollState(rest) }
-                val fling = peekFling(scroll, rest, info, historyBelow = true)
+                val fling = peekFling(scroll, rest, info, historyBelow = false)
+                val context = androidx.compose.ui.platform.LocalContext.current
+                val ahead = with(density) { MORE_AHEAD.roundToPx() }
+                LaunchedEffect(repo.slug, timed) {
+                    if (!timed) {
+                        androidx.compose.runtime.snapshotFlow { scroll.maxValue - scroll.value < ahead }
+                            .collect { near -> if (near) Hub.more(context, repo.slug) }
+                    }
+                }
                 LaunchedEffect(scroll.isScrollInProgress) { if (scroll.isScrollInProgress) onHighlight(repo.slug) }
                 // Opens its chronology: from where the strip rests, as the PC's panel glides home first.
                 val openChrono: (String?) -> Unit = { id ->
@@ -217,7 +230,7 @@ fun RowsView(
                     ChronoStrip(repo, tree, chrono, treeW, w, STEP, STRIP_H, STRIP_LANES, STRIP_LANE, STRIP_DOT, GAP, label)
                 } else {
                     Row(
-                        Modifier.horizontalScroll(scroll, flingBehavior = fling),
+                        Modifier.horizontalScroll(scroll, flingBehavior = fling, reverseScrolling = true),
                         verticalAlignment = Alignment.Top,
                     ) {
                         StripCanvas(repo, tree, treeW) { openChrono(it.commit.id) }

@@ -562,6 +562,10 @@ aren't on the default branch yet, and green when everything is merged.
   again. Hidden repos stay out of the widget too. Each page's header sums the
   repo up as the PC's column header does: its branches merged, in review and
   not merged, each count in its colour.
+- **History**: a tree starts with the last 60 commits of the default
+  branch and 25 of each other branch; scrolling near its end, in either view,
+  reads older history from where each branch stops, so the trees run on as
+  the PC's do. A refresh keeps what was read.
 - **Refresh**: pulling down in the vertical view reads only the repo on
   screen; in the rows view it reads them all, as ↻ at the top does.
 - **Pull requests**: under the rows, every open pull request, as at the

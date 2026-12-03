@@ -75,6 +75,23 @@ import gitstat.core.Snapshot
 import gitstat.core.Tree
 import gitstat.core.tree
 
+/**
+ * Each repo's tree, laid out again only for a repo that changed: reading older history for one
+ * repo then lays out that one alone.
+ */
+@Composable
+internal fun rememberTrees(repos: List<Repo>): Map<String, Tree> {
+    val cache = remember { HashMap<String, Pair<Repo, Tree>>() }
+    return remember(repos) {
+        val trees = repos.associate { r ->
+            val had = cache[r.slug]
+            r.slug to (if (had != null && had.first === r) had.second else r.tree().also { cache[r.slug] = r to it })
+        }
+        cache.keys.retainAll(trees.keys)
+        trees
+    }
+}
+
 /** Rows and lanes of the columns' trees. */
 private val ROW = 32.dp
 private val LANE = 16.dp
@@ -103,7 +120,7 @@ fun Board(
     onCurrent: (String) -> Unit = {},
 ) {
     val repos = remember(snap) { snap.sorted() }
-    val trees = remember(snap) { repos.associate { it.slug to it.tree() } }
+    val trees = rememberTrees(repos)
     val start = remember(snap, focus) { repos.indexOfFirst { it.slug == focus }.coerceAtLeast(0) }
     val pager = rememberPagerState(initialPage = start) { repos.size }
     LaunchedEffect(focus) { if (focus != null) pager.scrollToPage(start) }
@@ -217,6 +234,13 @@ private fun RepoPage(
     // The header stays put over the page; under it the tree, or the health, scrolls on its own.
     val treeScroll = rememberScrollState()
     val healthScroll = rememberScrollState()
+    // Near the end of what was read, older history is read: the tree runs on as you scroll, as the PC's loads on scroll.
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val ahead = with(androidx.compose.ui.platform.LocalDensity.current) { MORE_AHEAD.roundToPx() }
+    LaunchedEffect(repo.slug) {
+        androidx.compose.runtime.snapshotFlow { treeScroll.maxValue - treeScroll.value < ahead }
+            .collect { near -> if (near && !health) Hub.more(context, repo.slug) }
+    }
     // The page on screen tells where the trees stand; the pages beside it, half seen while swiping, stand there too.
     LaunchedEffect(current) {
         if (current) {
@@ -290,6 +314,9 @@ private fun RepoPage(
         }
     }
 }
+
+/** How far from the end of a tree's history its older history starts being read. */
+internal val MORE_AHEAD = 1200.dp
 
 /** How tall an open row's card is at most, as on the PC; past it, it scrolls inside. */
 private val CAP = 216.dp
