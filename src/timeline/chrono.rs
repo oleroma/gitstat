@@ -31,8 +31,8 @@ const ZOOM_GLIDE: Duration = Duration::from_millis(160);
 /// One wheel notch zooms by this much.
 const ZOOM_STEP: f32 = 1.3;
 /// The closest and the farthest the ruler zooms: seconds per px. Closest,
-/// a second is a card wide; past that the strip lays each commit out in
-/// its own slot.
+/// a second is a card wide; side by side (the ruler's toggle) lays each
+/// commit out in its own slot.
 const MIN_SPP: f32 = 1.0 / SLOT;
 const MAX_SPP: f32 = 86_400.0 * 30.0;
 /// Opened alone, a row's newest this many commits fill its strip.
@@ -107,14 +107,17 @@ pub(super) struct Ruler {
     level: Option<Level>,
     /// A change of layout on its way: from which, at what pan.
     shift: Option<Shift>,
+    /// The level side by side lays out at, kept while in time.
+    side: Level,
 }
 
-/// How the strip lays its commits out past the deepest zoom: each commit
-/// in its own slot, a card wide, or each day, week, month or year in one,
+/// How the strip lays its commits out side by side: each commit in its
+/// own slot, a card wide, or each hour, day, week, month or year in one,
 /// its commits stacked there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Level {
     Each,
+    Hour,
     Day,
     Week,
     Month,
@@ -122,8 +125,9 @@ pub enum Level {
 }
 
 impl Level {
-    pub const ALL: [Level; 5] = [
+    pub const ALL: [Level; 6] = [
         Level::Each,
+        Level::Hour,
         Level::Day,
         Level::Week,
         Level::Month,
@@ -133,6 +137,7 @@ impl Level {
     pub fn name(self) -> &'static str {
         match self {
             Level::Each => "each",
+            Level::Hour => "hour",
             Level::Day => "day",
             Level::Week => "week",
             Level::Month => "month",
@@ -142,13 +147,14 @@ impl Level {
 
     /// The next finer level, which a zoom in goes to.
     fn finer(self) -> Option<Level> {
-        match self {
-            Level::Each => None,
-            Level::Day => Some(Level::Each),
-            Level::Week => Some(Level::Day),
-            Level::Month => Some(Level::Week),
-            Level::Year => Some(Level::Month),
-        }
+        let i = Level::ALL.iter().position(|&l| l == self)?;
+        i.checked_sub(1).map(|i| Level::ALL[i])
+    }
+
+    /// The next coarser level, which a zoom out goes to.
+    fn coarser(self) -> Option<Level> {
+        let i = Level::ALL.iter().position(|&l| l == self)?;
+        Level::ALL.get(i + 1).copied()
     }
 
     /// Where the slot holding `time` starts (local time `offset` seconds
@@ -158,6 +164,7 @@ impl Level {
         let days = local.div_euclid(86_400);
         let day = match self {
             Level::Each => return time,
+            Level::Hour => return (local.div_euclid(3_600) * 3_600 - offset) as f64,
             Level::Day => days,
             Level::Week => days - ((weekday(days) + 6) % 7) as i64,
             Level::Month => {
@@ -198,6 +205,11 @@ pub(super) fn slot_words(level: Level, start: f64, offset: i64) -> (String, i64,
             days,
             format!("{} {mon} {d}, {y}", DAYS[weekday(days)]),
         ),
+        Level::Hour => (
+            format!("{:02}:00", secs / 3_600),
+            days,
+            format!("{} {mon} {d}, {y}", DAYS[weekday(days)]),
+        ),
         Level::Day => (
             format!("{} {d}", DAYS[weekday(days)]),
             y * 12 + m,
@@ -221,7 +233,7 @@ struct Shift {
 /// that neighbours never stack.
 pub const SLOT: f32 = CARD_W + CARD_GAP + 2.0;
 
-/// The slots of a strip laid out past the deepest zoom: where each starts,
+/// The slots of a strip laid out side by side: where each starts,
 /// oldest first.
 #[derive(Debug, PartialEq)]
 pub struct Slots {
@@ -264,6 +276,7 @@ impl Default for Ruler {
             pivot: None,
             level: None,
             shift: None,
+            side: Level::Each,
         }
     }
 }
@@ -434,7 +447,7 @@ impl Timelines {
             || self.big_moving(now)
     }
 
-    /// The ruler as it shows now: in slots past the deepest zoom, and on
+    /// The ruler as it shows now: side by side in slots, and on
     /// its way from one layout to another.
     pub(super) fn scale(&self, now: Instant) -> (Scale, bool) {
         let (mut s, moving) = self.ruler.shown(now);
@@ -498,6 +511,9 @@ impl Timelines {
         self.ruler.settle(now);
         let from = (self.ruler.level, self.ruler.pan);
         self.ruler.level = to;
+        if let Some(l) = to {
+            self.ruler.side = l;
+        }
         let mut new = Scale::plain(self.ruler.spp, 0.0, self.ruler.anchor);
         new.slots = to.map(|l| self.slots_for(l));
         self.ruler.pan = (x - new.x(right, time)) as f64;
@@ -515,6 +531,16 @@ impl Timelines {
         self.chrono_more(cx);
         self.unhover();
         cx.notify();
+    }
+
+    /// The strip laid out in time, or side by side, at the level it had
+    /// there: the ruler's toggle, about the middle of the strip.
+    pub(super) fn toggle_side(&mut self, cx: &mut Context<Self>) {
+        let to = match self.ruler.level {
+            Some(_) => None,
+            None => Some(self.ruler.side),
+        };
+        self.set_layout(to, cx);
     }
 
     /// The strip laid out in time, or in slots at `level`, from the ruler's
@@ -579,6 +605,7 @@ impl Timelines {
                     glide: None,
                     pivot: None,
                     level: self.ruler.level,
+                    side: self.ruler.side,
                     shift: None,
                 };
             }
@@ -702,24 +729,25 @@ impl Timelines {
             return;
         }
         if let Some(level) = self.ruler.level {
-            // In slots, zooming in goes finer, down to each commit;
-            // zooming out goes back to time.
-            if notches > 0.0 {
-                if let Some(finer) = level.finer() {
-                    self.lay_out(Some(finer), x, right, cx);
-                }
+            // Side by side, zooming in goes finer, down to each commit, and
+            // zooming out coarser, up to a year: never back to time, which
+            // only the toggle does.
+            let to = if notches > 0.0 {
+                level.finer()
             } else if notches < 0.0 {
-                self.lay_out(None, x, right, cx);
+                level.coarser()
+            } else {
+                None
+            };
+            if let Some(to) = to {
+                self.lay_out(Some(to), x, right, cx);
             }
             return;
         }
         let to = (self.ruler.spp / ZOOM_STEP.powf(notches)).clamp(MIN_SPP, MAX_SPP);
         let to = snap(self.ruler.spp, to, (right - 2.0 * PAD).max(STEP));
         if (to - self.ruler.spp).abs() < f32::EPSILON {
-            // Past the deepest zoom: each commit in its own slot.
-            if notches > 0.0 && self.ruler.spp <= MIN_SPP * 1.001 {
-                self.lay_out(Some(Level::Each), x, right, cx);
-            }
+            // The deepest zoom (a second a card) or the widest: it stays.
             return;
         }
         // The time shown at `x` now stays there, through the glide and
@@ -2233,6 +2261,20 @@ mod tests {
             assert_eq!(days_from_civil(y, m, d), days);
         }
         assert_eq!(civil(0), (1970, 1, 1));
+    }
+
+    #[test]
+    fn levels_step_finer_and_coarser_and_hours_start_on_the_hour() {
+        assert_eq!(Level::Day.finer(), Some(Level::Hour));
+        assert_eq!(Level::Hour.finer(), Some(Level::Each));
+        assert_eq!(Level::Each.finer(), None);
+        assert_eq!(Level::Each.coarser(), Some(Level::Hour));
+        assert_eq!(Level::Year.coarser(), None);
+        let t = (days_from_civil(2025, 12, 3) * 86_400 + 14 * 3_600 + 1_234) as f64;
+        assert_eq!(Level::Hour.start(t, 0), t - 1_234.0);
+        // Half an hour ahead, 14:50 local: its hour began at 13:30 UTC.
+        assert_eq!(Level::Hour.start(t, 1_800), t - 1_234.0 - 1_800.0);
+        assert_eq!(slot_words(Level::Hour, t - 1_234.0, 0).0, "14:00");
     }
 
     #[test]

@@ -1684,6 +1684,7 @@ impl Timelines {
             .collect();
         times.sort_unstable();
         let marks = RulerMarks {
+            side: t.layout().is_some(),
             scale,
             strip: t.chrono_width,
             times,
@@ -1693,40 +1694,57 @@ impl Timelines {
             height,
         };
         // Beside the trees, under what is in view: how they are laid out,
-        // in time or a card for each commit, day, week, month or year.
+        // in time or side by side, and side by side, a card for each
+        // commit, hour, day, week, month or year.
         let layout = t.layout();
         let chips_left = t.chrono_width + 10.0;
+        let chip = |key: &str, words: &'static str, on: bool| {
+            div()
+                .id(gpui::ElementId::Name(format!("chrono-layout-{key}").into()))
+                .cursor_pointer()
+                .text_color(if on { p.text } else { p.muted })
+                .when(on, |d| d.font_weight(gpui::FontWeight::SEMIBOLD))
+                .hover(|d| d.text_color(p.text))
+                .child(words)
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        };
+        // One toggle, either word of it: in time, or side by side.
+        let modes = div().flex().gap(px(5.0)).children(
+            [
+                ("timeline", "timeline", layout.is_none()),
+                ("side", "side by side", layout.is_some()),
+            ]
+            .into_iter()
+            .map(|(key, words, on)| {
+                let toggle = this.clone();
+                chip(key, words, on).on_click(move |_, _, cx| {
+                    toggle.update(cx, |t, cx| t.toggle_side(cx));
+                })
+            }),
+        );
+        let levels = layout.map(|layout| {
+            div()
+                .flex()
+                .gap(px(5.0))
+                .children(chrono::Level::ALL.into_iter().map(|to| {
+                    let pick = this.clone();
+                    chip(to.name(), to.name(), to == layout).on_click(move |_, _, cx| {
+                        pick.update(cx, |t, cx| t.set_layout(Some(to), cx));
+                    })
+                }))
+        });
+        // On top, over the words on what is in view.
         let chips = div()
             .absolute()
             .left(px(chips_left))
-            .top(px(17.0 * open))
+            .top(px(3.0 * open))
             .flex()
-            .gap(px(5.0))
+            .flex_col()
             .text_size(px(10.0))
+            .line_height(px(14.0))
             .opacity(open)
-            .children(
-                std::iter::once(None)
-                    .chain(chrono::Level::ALL.into_iter().map(Some))
-                    .map(|to| {
-                        let on = to == layout;
-                        let pick = this.clone();
-                        div()
-                            .id(gpui::ElementId::Name(
-                                format!("chrono-layout-{}", to.map_or("time", |l| l.name())).into(),
-                            ))
-                            .cursor_pointer()
-                            .text_color(if on { p.text } else { p.muted })
-                            .when(on, |d| d.font_weight(gpui::FontWeight::SEMIBOLD))
-                            .hover(|d| d.text_color(p.text))
-                            .child(to.map_or("time", |l| l.name()))
-                            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-                                cx.stop_propagation()
-                            })
-                            .on_click(move |_, _, cx| {
-                                pick.update(cx, |t, cx| t.set_layout(to, cx));
-                            })
-                    }),
-            );
+            .child(modes)
+            .children(levels);
         let colors = Colors::new(dark, p);
         let (hover, wheel, placed) = (this.clone(), this.clone(), this.clone());
         let painter = canvas(
@@ -2563,8 +2581,9 @@ fn wip_at(
 /// are (its time runs over them, its words over their labels), when the
 /// open rows' commits were made (sorted), the pivot of a zoom from a tree
 /// and how much of it is left, whether the mouse is on it, how open it
-/// is, and its height now.
+/// is, its height now, and whether it lays commits side by side.
 struct RulerMarks {
+    side: bool,
     scale: chrono::Scale,
     strip: f32,
     times: Vec<i64>,
@@ -2578,7 +2597,8 @@ struct RulerMarks {
 /// coarse labels (each sticks at the left while its span is in view) and
 /// a tier of fine ticks, where the open rows' commits fall along its
 /// foot, now, the pivot of a zoom from a tree, and beside it, over the
-/// labels, the span in view, a tick's step, and how many commits it holds.
+/// labels, under the layout's buttons, the span in view, a tick's step,
+/// and how many commits it holds.
 fn chrono_ruler(
     bounds: Bounds<Pixels>,
     m: &RulerMarks,
@@ -2617,7 +2637,7 @@ fn chrono_ruler(
     let to = scale.time(strip, strip);
     let clip = Bounds::new(bounds.origin, size(px(strip), px(h)));
     window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
-        // In time, or in slots past the deepest zoom, or on the way
+        // In time, or side by side in slots, or on the way
         // between: each fades as the other comes.
         let slotted = scale.slotted();
         let all_t = t;
@@ -2838,36 +2858,33 @@ fn chrono_ruler(
         );
         let count = m.times.partition_point(|&c| (c as f64) <= to)
             - m.times.partition_point(|&c| (c as f64) < from);
-        let lines = [
-            (
-                chrono::span_words(from, to, offset),
-                Look::new(11.0, colors.ruler.opacity(t)).bold(),
-            ),
-            (
-                format!(
-                    "{}: {} · {count} commit{}",
-                    if scale.slots.is_some() {
-                        "card"
-                    } else {
-                        "tick"
-                    },
-                    match &scale.slots {
-                        Some(sl) if sl.level == chrono::Level::Each => "each commit".to_string(),
-                        Some(sl) => sl.level.name().to_string(),
-                        None => chrono::unit_words(unit),
-                    },
-                    if count == 1 { "" } else { "s" }
-                ),
+        // Under the layout's buttons, which are on top: in time, the span
+        // and a tick; side by side, under its levels, the span alone.
+        let commits = format!("{count} commit{}", if count == 1 { "" } else { "s" });
+        let span = chrono::span_words(from, to, offset);
+        let lines = if m.side {
+            vec![(
+                31.0,
+                format!("{span} · {commits}"),
                 Look::new(10.5, colors.ruler.opacity(0.85 * t)),
-            ),
-        ];
+            )]
+        } else {
+            vec![
+                (17.0, span, Look::new(11.0, colors.ruler.opacity(t)).bold()),
+                (
+                    31.0,
+                    format!("tick: {} · {commits}", chrono::unit_words(unit)),
+                    Look::new(10.5, colors.ruler.opacity(0.85 * t)),
+                ),
+            ]
+        };
         let max = dev(full - right - 16.0);
-        for (i, (text, look)) in lines.into_iter().enumerate() {
+        for (y, text, look) in lines {
             paint(
                 window,
                 &text.into(),
                 &look,
-                (dev(right + 10.0), dev(top + (3.0 + 28.0 * i as f32) * k)),
+                (dev(right + 10.0), dev(top + y * k)),
                 14.0,
                 Some(max),
                 Align::Left,
