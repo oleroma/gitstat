@@ -66,6 +66,7 @@ next_step() {
     agent-merge:stuck) echo "Show Olex the files, ask what to do, stop." ;;
     *:stuck) echo "Tell Olex what keeps failing, stop." ;;
     *:no-build) echo "Nothing to build or publish in a library repo: run the full checks (agent-check) instead." ;;
+    agent-light:done) echo "Tell Olex in one line which mode the PC builds in now." ;;
     *:use-pc) echo "Hand the feature's PC session the command above (.agents/docs/pc.md)." ;;
     *:pc-offline) echo "Tell Olex the PC is offline and wait for it. Run it with ci or cloud instead only when he says so." ;;
   esac
@@ -451,11 +452,41 @@ TAIL=()
 run_hook() {
   local name="$1" out="$2" rc=0
   shift 2
+  if [ "${MODE:-}" = pc ]; then pc_limits; fi
   bash "$WORKTREE/.agents/hooks/$name" "$@" >"$out" 2>&1 || rc=$?
   cat "$out"
   TAIL=()
   if [ "$rc" != 0 ]; then mapfile -t TAIL < <(echo "Last lines of $name:"; tail -n 30 "$out" | sed 's/^/  /'); fi
   return "$rc"
+}
+
+# A PC build or check never gets in the way of what Olex is doing on the PC. pc_limits runs before
+# each hook there (run_hook): this script, and so the hook and everything it starts, runs at
+# "below normal" priority, and so do the build daemons that outlive a build (Gradle, Kotlin,
+# MSBuild, the C# compiler server), so a game or other work gets the CPU first and an idle PC
+# still builds at full speed. In light mode (LIGHT_FILE, set with agent-light while Olex games or
+# does other heavy work) it runs at "idle" priority on half the cores, with small Gradle and
+# Kotlin heaps: a separate small Gradle daemon, so the normal one is kept for full builds.
+LIGHT_FILE="$(dirname "$MAIN_REPO")/.build-light"
+pc_limits() {
+  [ -z "${PC_LIMITS_SET:-}" ] || return 0
+  PC_LIMITS_SET=1
+  [ -r /proc/$$/winpid ] && command -v powershell.exe >/dev/null 2>&1 || return 0
+  local class=BelowNormal half
+  if [ -f "$LIGHT_FILE" ]; then
+    class=Idle
+    half=$(( $(nproc 2>/dev/null || echo 2) / 2 ))
+    [ "$half" -ge 1 ] || half=1
+    export CARGO_BUILD_JOBS="$half"
+    export GRADLE_OPTS="${GRADLE_OPTS:-} -Dorg.gradle.workers.max=$half -Dorg.gradle.jvmargs=-Xmx1536m -Dkotlin.daemon.jvm.options=-Xmx1g"
+    status "🪶 Light build: idle priority, $half of $(nproc 2>/dev/null || echo '?') cores, small memory. agent-light off for full builds."
+  fi
+  powershell.exe -NoProfile -NonInteractive -Command "
+    (Get-Process -Id $(cat /proc/$$/winpid)).PriorityClass = '$class'
+    Get-CimInstance Win32_Process |
+      Where-Object { \$_.CommandLine -match 'GradleDaemon|KotlinCompileDaemon|VBCSCompiler|/nodeMode:|-nodeMode:' } |
+      ForEach-Object { try { (Get-Process -Id \$_.ProcessId -ErrorAction Stop).PriorityClass = '$class' } catch {} }
+  " >/dev/null 2>&1 || echo "Couldn't lower the build's priority; it runs at normal priority."
 }
 
 # ci_tail <run>: sets TAIL to the last 30 lines up to the first error of each failed job of CI run <run>.
