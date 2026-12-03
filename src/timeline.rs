@@ -362,11 +362,7 @@ pub struct Timelines {
     /// The stacks opened, in order, by axis and key, and the commit each
     /// was opened around: Esc closes the last, and each folds back onto
     /// its commit.
-    stack_trail: Vec<(
-        chrono::Axis,
-        (chrono::Level, i64),
-        Option<(PathBuf, String)>,
-    )>,
+    stack_trail: Vec<StackStep>,
     /// Each deck's glide, by its stack's lead.
     chrono_glides: std::cell::RefCell<HashMap<String, chrono::Glide>>,
     /// The last press on an open row was a drag, not a click.
@@ -404,11 +400,27 @@ pub struct Timelines {
     stack_groups: StackGroups,
     /// The table ruler's coarse lines, run on across every column: read
     /// once a frame, not once a column.
-    table_guides: std::cell::RefCell<Option<(chrono::Scale, f32, f32, Arc<Vec<(f32, f32)>>)>>,
+    table_guides: std::cell::RefCell<Option<TableGuides>>,
     /// When the table's commits were made, sorted, for its ruler, by the
     /// histories they were read from.
-    table_times: std::cell::RefCell<(Vec<(usize, i64)>, Arc<Vec<i64>>)>,
+    table_times: std::cell::RefCell<TableTimes>,
 }
+
+/// A stack opened: its axis, its level and start, and the commit (by
+/// repo and id) it was opened around.
+type StackStep = (
+    chrono::Axis,
+    (chrono::Level, i64),
+    Option<(PathBuf, String)>,
+);
+
+/// The table ruler's coarse lines, with the scale, length and height
+/// they were read for.
+type TableGuides = (chrono::Scale, f32, f32, Arc<Vec<(f32, f32)>>);
+
+/// The table's commit times, sorted, with the histories (length and
+/// newest time each) they were read from.
+type TableTimes = (Vec<(usize, i64)>, Arc<Vec<i64>>);
 
 type StackGroups = std::cell::RefCell<
     HashMap<

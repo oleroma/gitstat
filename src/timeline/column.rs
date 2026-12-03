@@ -1014,6 +1014,7 @@ impl Timelines {
             .into_any_element()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn open_cell(
         &self,
         this: &Entity<Timelines>,
