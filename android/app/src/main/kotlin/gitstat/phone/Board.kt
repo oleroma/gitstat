@@ -380,11 +380,18 @@ private fun TreeCanvas(repo: Repo, tree: Tree, rows: SnapshotStateMap<Int, Boole
                 },
                 pick = { pick(repo, tree, it, inks) },
                 onCommit = { toggle(it.commit.id) },
-                // A hold opens the row with this commit's card whole, past the cap, until the page is left.
+                // A hold opens the row with this commit's card whole, past the cap, until the page is left;
+                // held again, it goes back to the cap.
                 sweeps = false,
                 onHold = { p ->
-                    toggle(p.commit.id, open = true)
-                    whole = p.commit.id
+                    val id = p.commit.id
+                    if (whole == id && opened[id]?.open == true) {
+                        whole = null
+                        opened[id]?.whole = false
+                    } else {
+                        toggle(id, open = true)
+                        whole = id
+                    }
                 },
             ),
     ) {
