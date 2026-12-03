@@ -533,8 +533,10 @@ aren't on the default branch yet, and green when everything is merged.
   and each commit's card hangs under the tree (cards too close together
   stack; a card's tap shows the stack's next commit, its count zooms in).
   ⤢ opens the stack as a deck over the list, the screen's full width:
-  the picked commit in front with its whole card, the rest set back
-  behind it, as on the PC; drag up or down to flip through it, and swipe
+  the picked commit in front with its card, the rest set back behind it,
+  as on the PC. The open card stays in place with three commits above it
+  and at least three below (a long one is cut there); tap it to see the
+  commit on its own, whole. Drag up or down to flip through it, and swipe
   sideways to the row's next card, older to the left. The repo's name rides just past its
   newest commit. Drag sideways to pan, pinch to zoom about the
   point between your fingers, down to a second a card wide. The button

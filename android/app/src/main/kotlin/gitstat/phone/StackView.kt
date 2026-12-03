@@ -1,7 +1,7 @@
 package gitstat.phone
 
 import androidx.activity.compose.BackHandler
-import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
@@ -38,6 +38,16 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.wrapContentHeight
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -67,15 +77,19 @@ import kotlin.math.roundToInt
 /** A folded commit's line in a stack's deck, and the gap between its items. */
 private val LINE = 26.dp
 private val ITEM_GAP = 4.dp
+/** How many commits show at least above and below the open card. */
+private const val AROUND = 3
 /** Px of drag that flip a stack by one commit. */
 private val FLIP = 36.dp
 
 /**
  * The stack view: a card's ⤢ opens its stack over the whole list, the full width of the screen,
- * as a deck like the PC's: the commit picked in front, open to its whole card with its change
- * drawn as blocks and its size beside the stack's biggest; the rest set back behind it, further
- * and fainter the farther they are from it, their lines still readable. Dragging up or down
- * flips through the stack (it never scrolls past the view); swiping sideways goes to the row's
+ * as a deck like the PC's: the commit picked in front, open to its card with its change drawn
+ * as blocks and its size beside the stack's biggest; the rest set back behind it, further and
+ * fainter the farther they are from it, their lines still readable. The open card's top stays
+ * put, three lines above it and at least three below (a long card is cut there, and a tap on it
+ * dives into the commit on its own). Dragging up or down flips through the stack (it never
+ * scrolls past the view); swiping sideways goes to the row's
  * next card, older to the left, as the vertical view pages through repos. ✕, back, or a tap
  * beside it shuts it.
  */
@@ -92,6 +106,10 @@ fun StackView(state: ChronoState, trees: Map<String, Tree>, width: Dp) {
     val dark = isSystemInDarkTheme()
     val inks = remember(dark) { TreeInks(dark) }
     BackHandler(enabled = big.morph.open) { state.shutBig() }
+    // The commit dived into from the open card, and the last one, shown while it fades out.
+    var focus by remember(big.slug, big.start) { mutableStateOf<Int?>(null) }
+    var lastFocus by remember(big.slug, big.start) { mutableStateOf<Int?>(null) }
+    LaunchedEffect(focus) { if (focus != null) lastFocus = focus }
     val level = state.layout
     val offset = localOffset()
     fun title(ids: List<String>): String {
@@ -125,9 +143,15 @@ fun StackView(state: ChronoState, trees: Map<String, Tree>, width: Dp) {
                 "${title(pile.ids)}  ${page + 1}/${big.piles.size}",
                 Modifier.fillMaxSize().padding(vertical = 8.dp)
                     .graphicsLayer { translationY = 12.dp.toPx() * (1 - e) },
+                onFocus = { focus = it },
             )
         }
+        // The commit dived into, over the stack; back returns to the stack first.
+        val shownFocus = focus ?: lastFocus
+        val fe by animateFloatAsState(if (focus != null) 1f else 0f, tween(200, easing = FastOutSlowInEasing), label = "focus")
+        if (shownFocus != null && fe > 0f) FocusView(repo, tree, inks, shownFocus, fe) { focus = null }
     }
+    BackHandler(enabled = focus != null) { focus = null }
 }
 
 @Composable
@@ -140,6 +164,7 @@ private fun StackColumn(
     main: Boolean,
     title: String,
     modifier: Modifier,
+    onFocus: (Int) -> Unit,
 ) {
     val c = LocalColors.current
     val density = LocalDensity.current
@@ -153,12 +178,7 @@ private fun StackColumn(
     val details = rows.map { r -> key(repo.commits[r].id) { Details.of(repo, repo.commits[r].id)?.getOrNull() } }
     val biggest = details.maxOfOrNull { d -> (d?.additions ?: 0) + (d?.deletions ?: 0) } ?: 0
     val line = LINE * maxOf(1f, density.fontScale)
-    // The deck glides to keep the picked commit in sight, a line of the newer ones above it.
-    val scroll = remember(lead) { Animatable(0f) }
     val step = with(density) { (line + ITEM_GAP).toPx() }
-    LaunchedEffect(pick) {
-        scroll.animateTo(maxOf(0f, (pick - 1) * step), tween(180, easing = FastOutSlowInEasing))
-    }
     val flipTo by rememberUpdatedState { k: Int ->
         val to = k.coerceIn(0, n - 1)
         if (to != pick) {
@@ -210,7 +230,7 @@ private fun StackColumn(
             }
             Spacer(Modifier.height(4.dp))
         }
-        Box(
+        BoxWithConstraints(
             Modifier.fillMaxWidth().weight(1f).clipToBounds()
                 .pointerInput(lead) {
                     // Up or down, the deck flips: a commit for each FLIP of drag, older up.
@@ -226,64 +246,155 @@ private fun StackColumn(
                     }
                 },
         ) {
-            Column(
-                Modifier.fillMaxWidth().padding(horizontal = 6.dp)
-                    .offset { IntOffset(0, -scroll.value.roundToInt()) },
-                verticalArrangement = Arrangement.spacedBy(ITEM_GAP),
-            ) {
-                for ((k, row) in rows.withIndex()) {
-                    val commit = repo.commits[row]
+            // The open card's top never moves: three lines above it, and it stops short of the
+            // bottom by three more, so at least three commits show each side of it.
+            val h = constraints.maxHeight.toFloat()
+            val gap = with(density) { ITEM_GAP.toPx() }
+            val top = AROUND * step + gap
+            val cap = (h - top - AROUND * step - gap).coerceAtLeast(2 * step)
+            var measured by remember(lead) { mutableFloatStateOf(cap) }
+            val shown = minOf(measured, cap)
+            fun target(k: Int): Float = when {
+                k < pick -> top - (pick - k) * step
+                k == pick -> top
+                else -> top + shown + gap + (k - pick - 1) * step
+            }
+            // The lines that fit below, and one more each side to glide in and out.
+            val below = ((h - top - shown) / step).toInt() + 1
+            val from = (pick - AROUND - 1).coerceAtLeast(0)
+            val to = (pick + below).coerceAtMost(n - 1)
+            for (k in from..to) {
+                val row = rows[k]
+                val commit = repo.commits[row]
+                key(commit.id) {
+                    val y by animateFloatAsState(target(k), tween(180, easing = FastOutSlowInEasing), label = "deck")
                     val color = Color(inks.node(tree, row))
-                    if (k == pick) {
-                        val d = details[k]
-                        val changed = (d?.additions ?: 0) + (d?.deletions ?: 0)
-                        Column(
-                            Modifier.fillMaxWidth()
-                                .shadow(4.dp, RoundedCornerShape(8.dp))
-                                .background(c.bg, RoundedCornerShape(8.dp))
-                                .border(1.dp, color.copy(alpha = 0.7f), RoundedCornerShape(8.dp))
-                                .padding(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp),
-                        ) {
-                            // How big a change it is, at a glance: blocks, and its size beside the stack's biggest.
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                DiffBlocks(d, 10, 8.dp)
-                                Spacer(Modifier.width(8.dp))
-                                Text(d?.files?.let { "$it file" + if (it == 1) "" else "s" } ?: "", color = c.muted, fontSize = 11.sp)
-                            }
-                            if (n > 1) {
-                                val share = if (biggest > 0) (changed.toFloat() / biggest).coerceIn(0.02f, 1f) else 0.02f
-                                Box(Modifier.fillMaxWidth().height(3.dp).background(c.border, CircleShape)) {
-                                    Box(Modifier.fillMaxWidth(share).height(3.dp).background(color, CircleShape))
+                    Box(
+                        Modifier.zIndex(if (k == pick) 1f else 0f).fillMaxWidth().padding(horizontal = 6.dp)
+                            .offset { IntOffset(0, y.roundToInt()) },
+                    ) {
+                        if (k == pick) {
+                            val d = details[k]
+                            val changed = (d?.additions ?: 0) + (d?.deletions ?: 0)
+                            val shape = RoundedCornerShape(8.dp)
+                            var natural by remember { mutableFloatStateOf(0f) }
+                            val cut = natural > cap + 0.5f
+                            Box(
+                                Modifier.fillMaxWidth()
+                                    .shadow(4.dp, shape)
+                                    .heightIn(max = with(density) { cap.toDp() })
+                                    .background(c.bg, shape)
+                                    .border(1.dp, color.copy(alpha = 0.7f), shape)
+                                    .clip(shape)
+                                    .onSizeChanged { measured = it.height.toFloat() }
+                                    // A tap on it dives into the commit on its own, whole.
+                                    .clickable { onFocus(row) },
+                            ) {
+                                Column(
+                                    Modifier.fillMaxWidth()
+                                        .wrapContentHeight(align = Alignment.Top, unbounded = true)
+                                        .onSizeChanged { natural = it.height.toFloat() }
+                                        .padding(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    // How big a change it is, at a glance: blocks, and its size beside the stack's biggest.
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        DiffBlocks(d, 10, 8.dp)
+                                        Spacer(Modifier.width(8.dp))
+                                        Text(d?.files?.let { "$it file" + if (it == 1) "" else "s" } ?: "", color = c.muted, fontSize = 11.sp)
+                                    }
+                                    if (n > 1) {
+                                        val share = if (biggest > 0) (changed.toFloat() / biggest).coerceIn(0.02f, 1f) else 0.02f
+                                        Box(Modifier.fillMaxWidth().height(3.dp).background(c.border, CircleShape)) {
+                                            Box(Modifier.fillMaxWidth(share).height(3.dp).background(color, CircleShape))
+                                        }
+                                    }
+                                    CommitBody(pick(repo, tree, row, inks), subject = true, small = true)
+                                }
+                                if (cut) {
+                                    // Too long for the deck: it fades out, and a tap shows it whole.
+                                    Box(
+                                        Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(40.dp)
+                                            .background(Brush.verticalGradient(listOf(c.bg.copy(alpha = 0f), c.bg))),
+                                        contentAlignment = Alignment.BottomEnd,
+                                    ) {
+                                        Text("tap for all of it", color = c.muted, fontSize = 11.sp, modifier = Modifier.padding(8.dp))
+                                    }
                                 }
                             }
-                            CommitBody(pick(repo, tree, row, inks), subject = true, small = true)
-                        }
-                    } else {
-                        // Set back behind the front card: further and fainter the farther it is from it.
-                        val far = kotlin.math.abs(k - pick).toFloat()
-                        val inset = (4.dp * far).coerceAtMost(16.dp)
-                        Row(
-                            Modifier.padding(horizontal = inset).fillMaxWidth().height(line)
-                                .graphicsLayer { alpha = (1f - 0.14f * far).coerceAtLeast(0.4f) }
-                                .clip(RoundedCornerShape(6.dp))
-                                .background(c.bg)
-                                .border(1.dp, c.border, RoundedCornerShape(6.dp))
-                                .clickable { flipTo(k) }
-                                .padding(horizontal = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Box(Modifier.size(7.dp).background(color, CircleShape))
-                            Spacer(Modifier.width(6.dp))
-                            Text(commit.subject, color = c.text, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-                            Spacer(Modifier.width(4.dp))
-                            DiffBlocks(details[k], 5, 5.dp)
-                            Spacer(Modifier.width(4.dp))
-                            Text(ago(commit.time * 1000), color = c.muted, fontSize = 11.sp, maxLines = 1)
+                        } else {
+                            // Set back behind the front card: further and fainter the farther it is from it.
+                            val far = kotlin.math.abs(k - pick).toFloat()
+                            val inset = (4.dp * far).coerceAtMost(16.dp)
+                            Row(
+                                Modifier.padding(horizontal = inset).fillMaxWidth().height(line)
+                                    .graphicsLayer { alpha = (1f - 0.14f * far).coerceAtLeast(0.4f) }
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(c.bg)
+                                    .border(1.dp, c.border, RoundedCornerShape(6.dp))
+                                    .clickable { flipTo(k) }
+                                    .padding(horizontal = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Box(Modifier.size(7.dp).background(color, CircleShape))
+                                Spacer(Modifier.width(6.dp))
+                                Text(commit.subject, color = c.text, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                                Spacer(Modifier.width(4.dp))
+                                DiffBlocks(details[k], 5, 5.dp)
+                                Spacer(Modifier.width(4.dp))
+                                Text(ago(commit.time * 1000), color = c.muted, fontSize = 11.sp, maxLines = 1)
+                            }
                         }
                     }
                 }
             }
+        }
+    }
+}
+
+/**
+ * A commit on its own, the stack view's open card dived into: its whole message, size and
+ * links over the whole screen, scrolling when long. Back or ✕ returns to the stack.
+ */
+@Composable
+private fun FocusView(repo: Repo, tree: Tree, inks: TreeInks, row: Int, e: Float, onClose: () -> Unit) {
+    val c = LocalColors.current
+    val commit = repo.commits.getOrNull(row) ?: return
+    val d = key(commit.id) { Details.of(repo, commit.id)?.getOrNull() }
+    val color = Color(inks.node(tree, row))
+    Column(
+        Modifier.fillMaxSize()
+            .graphicsLayer { alpha = e; translationY = 16.dp.toPx() * (1 - e) }
+            .background(c.surface)
+            .pointerInput(Unit) { detectTapGestures { } }
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+    ) {
+        Row(Modifier.fillMaxWidth().height(32.dp).padding(start = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+            Box(Modifier.size(9.dp).background(color, CircleShape))
+            Spacer(Modifier.width(8.dp))
+            Text(repo.name, color = c.muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+            Text(
+                "✕",
+                color = c.muted,
+                fontSize = 15.sp,
+                modifier = Modifier.clip(RoundedCornerShape(4.dp)).clickable { onClose() }.padding(horizontal = 8.dp, vertical = 4.dp),
+            )
+        }
+        Column(
+            Modifier.fillMaxWidth().weight(1f)
+                .clip(RoundedCornerShape(10.dp))
+                .background(c.bg)
+                .border(1.dp, color.copy(alpha = 0.7f), RoundedCornerShape(10.dp))
+                .verticalScroll(rememberScrollState())
+                .padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                DiffBlocks(d, 10, 10.dp)
+                Spacer(Modifier.width(8.dp))
+                Text(d?.files?.let { "$it file" + if (it == 1) "" else "s" } ?: "", color = c.muted, fontSize = 12.sp)
+            }
+            CommitBody(pick(repo, tree, row, inks), subject = true)
         }
     }
 }
