@@ -527,9 +527,10 @@ aren't on the default branch yet, and green when everything is merged.
   tree, as on the PC: open pull requests, branches by fate, the last 30
   days' commits and how the default branch stands (tap again, or back, for
   the tree). Each commit's row shows the first line of its message;
-  tap a row to open it to the whole message, with its id, author, time,
-  size and branches in a card under it, capped as on the PC (it scrolls
-  inside; a long hold opens it whole, until you swipe to another repo);
+  tap a row to open it to a fixed height, as on the PC: the rest of the
+  message runs on in a card under it with its id, author, time, size and
+  branches (it scrolls inside). A long hold opens it to its full height,
+  and it folds back to the fixed height when you swipe to another repo;
   tap it again to close it. As on the PC's table, thin lines part the
   rows, a row opens across every repo (swipe to the next and the same row
   is open there), and every repo's tree scrolls together: each row is as

@@ -318,6 +318,8 @@ private fun TreeCanvas(repo: Repo, tree: Tree, rows: SnapshotStateMap<Int, Boole
     val lanes = tree.width.coerceAtMost(MAX_LANES)
     val treeW: Dp = LANE * lanes + 14.dp
     val mine = table.getValue(repo.slug)
+    // Where each row's first line ends: an open row's card goes on from there.
+    val cut = remember(repo.slug) { mutableStateMapOf<String, Int>() }
     val opened = mine.opened
     // The commit a hold opened whole, past the cap; the page left, it goes back to the cap.
     var whole by remember(repo.slug) { mutableStateOf<String?>(null) }
@@ -355,13 +357,15 @@ private fun TreeCanvas(repo: Repo, tree: Tree, rows: SnapshotStateMap<Int, Boole
         }
     }
     // Each repo's cells follow the shared rows: opening where one is open, shutting where none is.
-    SideEffect {
-        for (i in ids.indices) {
-            val want = rows[i] == true
-            val o = opened[ids[i]]
-            if (want && o == null) opened[ids[i]] = OpenRow().also { it.whole = ids[i] == whole }
-            else if (o != null && o.open != want) o.open = want
-            if (o != null && want && ids[i] == whole && !o.whole) o.whole = true
+    // Watched as state, so a tap opens the row at once, in every repo, not at the next recomposition.
+    LaunchedEffect(ids) {
+        androidx.compose.runtime.snapshotFlow { ids.indices.map { rows[it] == true } to whole }.collect { (want, w) ->
+            for (i in ids.indices) {
+                val o = opened[ids[i]]
+                if (want[i] && o == null) opened[ids[i]] = OpenRow().also { it.whole = ids[i] == w }
+                else if (o != null && o.open != want[i]) o.open = want[i]
+                if (o != null && want[i]) o.whole = ids[i] == w
+            }
         }
     }
 
@@ -475,7 +479,7 @@ private fun TreeCanvas(repo: Repo, tree: Tree, rows: SnapshotStateMap<Int, Boole
                             .onSizeChanged { if (heights[commit.id] != it.height) heights[commit.id] = it.height },
                         verticalAlignment = androidx.compose.ui.Alignment.Top,
                     ) {
-                        // Shut, the message's first line; open, all of it.
+                        // The message's first line; open, the rest of it runs on in the card under it.
                         val all = if (commit.body.isEmpty()) commit.subject else commit.subject + "\n" + commit.body
                         val isOpen = o?.open == true
                         Text(
@@ -483,12 +487,17 @@ private fun TreeCanvas(repo: Repo, tree: Tree, rows: SnapshotStateMap<Int, Boole
                             color = c.text,
                             fontSize = 13.sp,
                             lineHeight = 18.sp,
-                            maxLines = if (isOpen) Int.MAX_VALUE else 1,
-                            overflow = TextOverflow.Ellipsis,
+                            maxLines = 1,
+                            overflow = if (isOpen) TextOverflow.Clip else TextOverflow.Ellipsis,
+                            onTextLayout = { t -> t.getLineEnd(0, visibleEnd = true).let { if (cut[commit.id] != it) cut[commit.id] = it } },
                             modifier = Modifier.weight(1f).padding(vertical = lineGap),
                         )
                     }
-                    if (o != null) OpenCard(repo, tree, i, inks, o, capPx) { opened.remove(commit.id) }
+                    if (o != null) {
+                        val all = if (commit.body.isEmpty()) commit.subject else commit.subject + "\n" + commit.body
+                        val rest = all.substring((cut[commit.id] ?: all.length).coerceIn(0, all.length)).trim()
+                        OpenCard(repo, tree, i, inks, o, capPx, rest) { opened.remove(commit.id) }
+                    }
                 }
             }
         }
@@ -497,7 +506,7 @@ private fun TreeCanvas(repo: Repo, tree: Tree, rows: SnapshotStateMap<Int, Boole
 
 /** The card of an open row, its height gliding to fit it; [onClosed] once it has shut. */
 @Composable
-private fun OpenCard(repo: Repo, tree: Tree, row: Int, inks: TreeInks, o: OpenRow, capPx: Int, onClosed: () -> Unit) {
+private fun OpenCard(repo: Repo, tree: Tree, row: Int, inks: TreeInks, o: OpenRow, capPx: Int, rest: String, onClosed: () -> Unit) {
     val c = LocalColors.current
     val scroll = rememberScrollState()
     val target = when {
@@ -540,13 +549,15 @@ private fun OpenCard(repo: Repo, tree: Tree, row: Int, inks: TreeInks, o: OpenRo
             },
     ) {
         Column(Modifier.verticalScroll(scroll)) {
-            CommitBody(
-                pick(repo, tree, row, inks),
-                subject = false,
-                message = false,
-                modifier = Modifier.fillMaxWidth().onSizeChanged { o.natural = it.height }
-                    .padding(start = 2.dp, end = 12.dp, top = 2.dp, bottom = 10.dp),
-            )
+            // The rest of the message, on from the row's line, then who, when and the rest.
+            Column(
+                Modifier.fillMaxWidth().onSizeChanged { o.natural = it.height }
+                    .padding(start = 2.dp, end = 12.dp, top = 0.dp, bottom = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                if (rest.isNotEmpty()) Text(rest, color = c.text, fontSize = 13.sp, lineHeight = 18.sp)
+                CommitBody(pick(repo, tree, row, inks), subject = false, message = false)
+            }
         }
     }
 }
