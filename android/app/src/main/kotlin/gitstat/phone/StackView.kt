@@ -354,10 +354,11 @@ private fun StackColumn(
 
 /**
  * A commit on its own, the stack view's open card dived into: its whole message, size and
- * links over the whole screen, scrolling when long. Back or ✕ returns to the stack.
+ * links over the whole screen, scrolling when long. Back or ✕ returns to the stack. The widget's
+ * commits open in it too (CommitActivity).
  */
 @Composable
-private fun FocusView(repo: Repo, tree: Tree, inks: TreeInks, row: Int, e: Float, onClose: () -> Unit) {
+fun FocusView(repo: Repo, tree: Tree, inks: TreeInks, row: Int, e: Float, onClose: () -> Unit) {
     val c = LocalColors.current
     val commit = repo.commits.getOrNull(row) ?: return
     val d = key(commit.id) { Details.of(repo, commit.id)?.getOrNull() }

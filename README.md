@@ -546,6 +546,9 @@ aren't on the default branch yet, and green when everything is merged.
   coarser). A tap on its tree closes the row.
 - **The widget** lists a row per repo, red ones first, each with its dot,
   name and tree as a strip, newest commit on the right, as in the tray.
+  A tap on a row shows that repo's tree, vertical as in the app, a
+  commit per row; a commit's tap opens it on its own, and a tap on the
+  repo's icon and name at the top goes back to the rows.
 - **In the background** it refreshes every 15 minutes while online and
   notifies when a repo turns red, naming the branches that aren't merged.
 

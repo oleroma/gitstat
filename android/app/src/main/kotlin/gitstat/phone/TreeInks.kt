@@ -108,3 +108,63 @@ fun stripBitmap(tree: Tree, inks: TreeInks, bg: Int, widthPx: Int, heightPx: Int
     }
     return bmp
 }
+
+/**
+ * Row [row] of [tree] as a vertical slice, for the widget's repo view: its dot on its lane
+ * (lanes left to right) and the lines through its row, each row [heightPx] tall, so slices
+ * stacked one under the other draw the whole tree as the app's vertical view does.
+ */
+fun sliceBitmap(tree: Tree, row: Int, inks: TreeInks, bg: Int, widthPx: Int, heightPx: Int, density: Float): Bitmap {
+    val bmp = Bitmap.createBitmap(widthPx.coerceAtLeast(1), heightPx.coerceAtLeast(1), Bitmap.Config.ARGB_8888)
+    val c = Canvas(bmp)
+    val lanes = tree.width.coerceIn(1, MAX_LANES)
+    val lanePx = 12f * density
+    val x0 = 7f * density
+    val h = heightPx.toFloat()
+    fun x(l: Float) = x0 + l.coerceAtMost((lanes - 1).toFloat()) * lanePx
+    fun y(r: Float) = h / 2 + (r - row) * h
+    val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 1.5f * density
+        strokeCap = Paint.Cap.ROUND
+    }
+    val path = Path()
+    for (e in tree.edges) {
+        paint.color = inks.edge(tree, e)
+        for (s in Tree.segments(e, tree.rows)) {
+            if (maxOf(s.row1, s.row2) < row - 1 || minOf(s.row1, s.row2) > row + 1) continue
+            val ax = x(s.lane1)
+            val ay = y(s.row1)
+            val bx = x(s.lane2)
+            val by = y(s.row2)
+            path.reset()
+            path.moveTo(ax, ay)
+            if (s.curve && ax != bx) {
+                // As in the app: the bend takes the first row, then runs straight down.
+                val bend = minOf(by - ay, h)
+                val ym = ay + bend / 2
+                path.cubicTo(ax, ym, bx, ym, bx, ay + bend)
+                if (ay + bend < by) path.lineTo(bx, by)
+            } else {
+                path.lineTo(bx, by)
+            }
+            c.drawPath(path, paint)
+        }
+    }
+    if (row in 0 until tree.rows) {
+        val n = tree.nodes[row]
+        val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+        val cx = x(n.lane.toFloat())
+        val r = 4f * density
+        fill.color = inks.node(tree, row)
+        c.drawCircle(cx, h / 2, r, fill)
+        if (n.merge) {
+            fill.color = bg
+            c.drawCircle(cx, h / 2, r * 0.45f, fill)
+        }
+    }
+    return bmp
+}
+
+/** How wide [tree]'s slices are, in dp. */
+fun sliceWidthDp(tree: Tree): Float = 14f + 12f * (tree.width.coerceIn(1, MAX_LANES) - 1)
