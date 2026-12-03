@@ -125,9 +125,16 @@ through time together; Ctrl+wheel on a column, or the wheel on the
 ruler, zooms about the mouse, down to a second a row. Commits too close
 together overlap, the newest on top, until you zoom in. At the ruler's
 top, **timeline** and **side by side** switch, as on the panel's
-chronology, to a row for each commit, hour, day, week, month or year;
-the wheel there steps finer or coarser. A click on a row opens that
-commit's card over the rows under it. The button again glides the rows
+chronology. Side by side, each row is one interval (each commit, an
+hour, a day, a month or a year) and each column shows a stack there:
+its newest commit and how many it holds ("40+" while older history is
+still loading). Ctrl+wheel on a stack flips through it. A click on a
+row's words on the ruler, or on a stack, opens it into the stacks
+under it: a year into months, a month into days, a day into hours, an
+hour into its commits. Weeks don't nest. The rows under it glide down
+to make room, and another click closes it again. The wheel on the ruler
+steps finer or coarser. In time, a click on a row opens that commit's
+card over the rows under it. The button again glides the rows
 back. Closing the window turns the table back into rows before the flip,
 and opening it turns it into time again after.
 

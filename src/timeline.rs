@@ -370,6 +370,10 @@ pub struct Timelines {
     table_lit: bool,
     table_at: f32,
     table_pivot: Option<(f64, Instant)>,
+    /// The table's stacks open side by side, by level and start, and a
+    /// count of their changes, for its layouts' keys.
+    table_stacks: HashSet<(chrono::Level, i64)>,
+    table_stacks_gen: u64,
 }
 
 /// A repo's strip in the panel ([`Timelines::strip`]).
@@ -463,6 +467,8 @@ impl Timelines {
             table_lit: false,
             table_at: 0.0,
             table_pivot: None,
+            table_stacks: HashSet::new(),
+            table_stacks_gen: 0,
         }
     }
 

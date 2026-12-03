@@ -220,6 +220,16 @@ impl Timelines {
             // In time a row can't open across the table, whose rows no
             // longer line up: the commit opens alone, as with Ctrl.
             let ctrl = p.ctrl || self.table_on();
+            // Side by side a click on a stack opens it into the stacks
+            // under it, across the table; a commit alone opens its card.
+            if self.table_on()
+                && !p.ctrl
+                && let Some(stack) = self.stack_of(&p.path, row)
+                && chrono::inner(stack.level).is_some()
+            {
+                self.toggle_stack(stack.level, stack.start, cx);
+                return;
+            }
             self.toggle_open(&p.path, row, ctrl, together, cx);
         }
     }
@@ -270,7 +280,7 @@ impl Timelines {
     }
 
     /// Reads the line stats of the rows in view that haven't been read.
-    fn want_stats(&mut self, path: &Path, rows: std::ops::Range<usize>, cx: &mut Context<Self>) {
+    fn want_stats(&mut self, path: &Path, rows: &[usize], cx: &mut Context<Self>) {
         // No clone to ask git; GitHub's line counts aren't read.
         if crate::github::remote_slug(path).is_some() {
             return;
@@ -278,9 +288,9 @@ impl Timelines {
         let Some(g) = self.slots.get(path).and_then(|s| s.graph.as_ref()) else {
             return;
         };
-        let ids: Vec<String> = g.commits
-            [rows.start.min(g.commits.len())..rows.end.min(g.commits.len())]
+        let ids: Vec<String> = rows
             .iter()
+            .filter_map(|&r| g.commits.get(r))
             .map(|c| c.id.clone())
             .filter(|id| !self.stats.contains_key(id) && !self.stats_pending.contains(id))
             .take(STATS_BATCH)
@@ -430,9 +440,20 @@ impl Timelines {
         let web = graph.as_ref().and_then(|g| g.info.web.clone());
         let mut texts: Vec<AnyElement> = Vec::new();
         let ground = (time_e > 0.0).then_some(p.surface);
+        // Side by side, each row of the table is a stack in each column:
+        // the commit on its top shows (the newest, or the one Ctrl+wheel
+        // flipped to) with how many it holds, and the rest lie under it.
+        let stacks = match (&graph, &scale.slots) {
+            (Some(g), Some(slots)) if time_e > 0.0 => Some(t.stack_faces(g, slots)),
+            _ => None,
+        };
+        let faces: Option<Arc<Vec<usize>>> = stacks
+            .as_ref()
+            .map(|st| Arc::new(st.iter().map(|f| f.row).collect()));
         if let Some(g) = &graph {
             let left = geo.text_left();
             let mut cells = Vec::new();
+            let mut tops = Vec::new();
             let first = in_view.start.saturating_sub(1);
             for row in first..in_view.end.min(g.commits.len()) {
                 let pos = geo.pos(row);
@@ -453,15 +474,33 @@ impl Timelines {
                         p,
                         now,
                     )),
-                    None => texts.push(
-                        row_box(geo.y(pos), left, ground)
-                            .children(t.row_parts(g, row, &colors, p, 1.0, None))
-                            .into_any_element(),
-                    ),
+                    None => {
+                        let face = stacks
+                            .as_ref()
+                            .and_then(|st| st.iter().find(|f| f.row == row));
+                        let mut parts = t.row_parts(g, row, &colors, p, 1.0, None);
+                        if let Some(f) = face.filter(|f| f.count > 1) {
+                            let more = if f.whole { "" } else { "+" };
+                            parts.insert(1, pill(format!("{}{more} commits", f.count), p.muted));
+                        }
+                        let b = row_box(geo.y(pos), left, ground)
+                            .when(face.is_some_and(|f| f.count > 1), |d| {
+                                d.children(plates(p.border))
+                            })
+                            .children(parts)
+                            .into_any_element();
+                        if face.is_some() {
+                            tops.push(b);
+                        } else {
+                            texts.push(b);
+                        }
+                    }
                 }
             }
-            // The newest on top.
+            // The newest on top; a stack's top over all of them.
             texts.reverse();
+            tops.reverse();
+            texts.extend(tops);
             if dirty {
                 texts.push(
                     row_box(geo.y(geo.wip_pos), left, ground)
@@ -514,7 +553,13 @@ impl Timelines {
                     let rows = paint_geo.rows_in(bounds.size.height);
                     shown.update(cx, |t, cx| {
                         t.shown(&shown_path, cx);
-                        t.want_stats(&shown_path, rows, cx);
+                        // Side by side only what shows on the stacks' tops
+                        // is read, not all they hold.
+                        let rows: Vec<usize> = match &faces {
+                            Some(f) => f.iter().copied().filter(|r| rows.contains(r)).collect(),
+                            None => rows.collect(),
+                        };
+                        t.want_stats(&shown_path, &rows, cx);
                     });
                 }
                 window.insert_hitbox(bounds, HitboxBehavior::Normal)
@@ -660,6 +705,8 @@ impl Timelines {
                     // Ctrl+wheel zooms about the mouse.
                     if !t.table_on() {
                         t.scroll_column_px(&wheel_path, -y, together, true, cx)
+                    } else if e.modifiers.control && t.layout(Axis::Table).is_some() {
+                        t.flip_stack(&wheel_path, e.position.y, y, cx)
                     } else if e.modifiers.control {
                         t.table_zoom(y / ROW, e.position.y, cx)
                     } else {
@@ -1008,6 +1055,19 @@ fn row_box(y: f32, left: f32, ground: Option<Hsla>) -> gpui::Div {
                     .bg(ground),
             )
         })
+}
+
+/// The plates under a stack's top: the commits under it.
+fn plates(color: Hsla) -> [gpui::Div; 2] {
+    [(2.0, 1.0, 0.7), (5.0, 3.0, 0.45)].map(|(down, inset, alpha)| {
+        div()
+            .absolute()
+            .top(px(ROW - 1.0 + down))
+            .h(px(2.0))
+            .left(px(-4.0 + inset))
+            .right(px(-8.0 + inset))
+            .bg(color.opacity(alpha))
+    })
 }
 
 /// A branch, tag or stash name beside a hash.

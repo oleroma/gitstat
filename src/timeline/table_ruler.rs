@@ -5,8 +5,8 @@
 //! zoom, pan, timeline and side by side levels.
 
 use super::chrono::{
-    self, Axis, Level, Scale, TABLE_HEAD, TABLE_RULER, local_offset, slot_words, table_y, tiers,
-    unit,
+    self, Axis, Scale, SlotRow, Slots, TABLE_HEAD, TABLE_RULER, local_offset, slot_words,
+    table_y, tiers, unit,
 };
 use super::{Colors, Timelines, ink, progress};
 use crate::scene::text::{self, Align, Look};
@@ -19,6 +19,9 @@ use gpui::{
 };
 use std::time::Instant;
 
+/// Px each step deeper into the stacks sets a row's words in.
+const ROW_INDENT: f32 = 9.0;
+
 /// Px between the ruler's fine ticks, at least.
 const TICK_GAP: f32 = 30.0;
 
@@ -30,6 +33,22 @@ pub(super) struct Marks {
     pub coarse: Vec<(f32, String, f32)>,
     pub fine: Vec<(f32, String, f32)>,
     pub weekends: Vec<(f32, f32, f32)>,
+    /// Side by side, the rows of stacks: each one's words beside it.
+    pub rows: Vec<RowMark>,
+}
+
+/// A row of stacks' words on the ruler: where its middle is, how deep
+/// in the stacks over it, whether it opens (and is open), and how
+/// strongly it shows.
+pub(super) struct RowMark {
+    pub y: f32,
+    pub words: String,
+    /// Over the newest row of a day (or month, or year), and over the
+    /// topmost in view, that span's words.
+    pub span: Option<String>,
+    pub depth: f32,
+    pub open: Option<bool>,
+    pub k: f32,
 }
 
 /// The marks of the ruler on `s`, `len` px long, for a table `height` px
@@ -39,6 +58,7 @@ pub(super) fn marks(s: &Scale, len: f32, height: f32, offset: i64) -> Marks {
         coarse: Vec::new(),
         fine: Vec::new(),
         weekends: Vec::new(),
+        rows: Vec::new(),
     };
     if len <= 0.0 {
         return m;
@@ -76,51 +96,103 @@ pub(super) fn marks(s: &Scale, len: f32, height: f32, offset: i64) -> Marks {
         .clone()
         .or_else(|| s.was.as_ref().and_then(|w| w.slots.clone()));
     if let Some(slots) = slots.filter(|_| slotted > 0.0) {
-        // Only the slots near the view are read: their y only ever goes
-        // up the table as they get newer.
-        let st = &slots.starts;
-        let reach = s.slot * 2.0;
-        let lo = partition(st.len(), |i| y_of(st[i]) >= height + reach);
-        let hi = partition(st.len(), |i| y_of(st[i]) > TABLE_HEAD - reach);
-        let mut last_key = None;
-        for &start in &st[lo..hi.max(lo)] {
-            let y = y_of(start);
-            let (words, key, span) = slot_words(slots.level, start, offset);
-            if last_key != Some(key) {
-                // A span starts at its oldest slot, the line under it; the
-                // one the view's foot is in began further down, its line
-                // out of sight and its words held at the foot.
-                let foot = if last_key.is_none() {
-                    height + 1_000.0
-                } else {
-                    y + s.slot / 2.0
-                };
-                last_key = Some(key);
-                if !span.is_empty() {
-                    m.coarse.push((foot, span, slotted));
-                }
-            }
-            m.fine.push((y, words, slotted));
+        if slots.rows.is_empty() {
+            return m;
         }
+        rows(s, len, height, offset, &slots, slotted, &mut m);
     }
     // The oldest first, as in time: the next newer one is above each.
     m.coarse.sort_by(|a, b| b.0.total_cmp(&a.0));
     m
 }
 
-/// How many of `0..n` come before the first for which `pred` fails, as
-/// `pred` holds for a run from 0 and then never again.
-fn partition(n: usize, pred: impl Fn(usize) -> bool) -> usize {
-    let (mut lo, mut hi) = (0, n);
-    while lo < hi {
-        let mid = (lo + hi) / 2;
-        if pred(mid) {
-            lo = mid + 1;
-        } else {
-            hi = mid;
+/// The rows of stacks side by side on `slots`, and those of the layout
+/// it is changing from that it no longer has (going back into the row
+/// that holds them): each one's words. At the top level, where the day
+/// (or month, or year) changes, a coarse mark across, and the span's
+/// words over its newest row, and over the topmost row in view.
+fn rows(
+    s: &Scale,
+    len: f32,
+    height: f32,
+    offset: i64,
+    slots: &Slots,
+    slotted: f32,
+    m: &mut Marks,
+) {
+    let reach = s.slot * 2.0;
+    let seen = |y: f32| (TABLE_HEAD - reach..height + reach).contains(&y);
+    // A stack opening or closing: the rows coming out of it or going back
+    // in, and how far.
+    let toggled = s
+        .was
+        .as_ref()
+        .filter(|w| w.e < 1.0)
+        .and_then(|w| Some((w.slots.as_ref()?, w.e)))
+        .filter(|(was, _)| was.level == slots.level);
+    let mut shown: Vec<(f32, &SlotRow, f32)> = Vec::new();
+    for r in &slots.rows {
+        let y = s.row_y(len, r);
+        if !seen(y) {
+            continue;
+        }
+        // A row's depth eases too, as it comes out of its stack.
+        let depth = match toggled {
+            Some((was, e)) if !was.place.contains_key(&(r.level, r.start.to_bits())) => {
+                (r.depth as f32 - 1.0).max(0.0) + e
+            }
+            _ => r.depth as f32,
+        };
+        shown.push((y, r, depth));
+    }
+    let mut spans: Vec<Option<String>> = vec![None; shown.len()];
+    let mut newer: Option<i64> = None;
+    let mut topmost = true;
+    for (i, &(y, r, _)) in shown.iter().enumerate() {
+        if r.depth != 0 {
+            continue;
+        }
+        let (_, key, span) = slot_words(r.level, r.start, offset);
+        let first = topmost && y >= TABLE_HEAD + s.slot / 2.0 - 1.0;
+        if newer.is_some_and(|k| k != key) {
+            m.coarse.push((y - s.slot / 2.0, String::new(), slotted));
+        }
+        if (newer != Some(key) || first) && !span.is_empty() {
+            spans[i] = Some(span);
+        }
+        topmost &= !first;
+        newer = Some(key);
+    }
+    for (&(y, r, depth), span) in shown.iter().zip(spans) {
+        m.rows.push(RowMark {
+            y,
+            words: slot_words(r.level, r.start, offset).0,
+            span,
+            depth,
+            open: chrono::inner(r.level).map(|_| r.open),
+            k: slotted,
+        });
+    }
+    if let Some((was, e)) = toggled {
+        for r in &was.rows {
+            if slots.place.contains_key(&(r.level, r.start.to_bits())) {
+                continue;
+            }
+            let y = s.row_y(len, r);
+            if seen(y) {
+                m.rows.push(RowMark {
+                    y,
+                    words: slot_words(r.level, r.start, offset).0,
+                    span: None,
+                    depth: (r.depth as f32 - e).max(0.0),
+                    open: chrono::inner(r.level).map(|_| r.open),
+                    k: slotted,
+                });
+            }
         }
     }
-    lo
+    // The deepest first, so each row's words lie over those going into it.
+    m.rows.sort_by(|a, b| b.depth.total_cmp(&a.depth));
 }
 
 impl Timelines {
@@ -186,7 +258,7 @@ impl Timelines {
                 .into_any_element()
         });
         // The levels two to a line.
-        let levels = Level::ALL.chunks(2).map(|pair| {
+        let levels = chrono::TABLE_LEVELS.chunks(2).map(|pair| {
             div()
                 .flex()
                 .gap(px(8.0))
@@ -215,7 +287,7 @@ impl Timelines {
             .child(div().h(px(4.0)))
             .children(levels);
 
-        let (hover, wheel, placed) = (this.clone(), this.clone(), this.clone());
+        let (hover, wheel, placed, click) = (this.clone(), this.clone(), this.clone(), this.clone());
         let painter = canvas(
             move |bounds, window, cx| {
                 // Where the table's time runs, for the wheel to zoom about
@@ -239,6 +311,7 @@ impl Timelines {
                         times: &times,
                         pivot,
                         lit,
+                        surface,
                     },
                     &colors,
                     window,
@@ -286,6 +359,15 @@ impl Timelines {
                     }
                 });
             })
+            .on_mouse_down(gpui::MouseButton::Left, move |e, _, cx| {
+                click.update(cx, |t, cx| {
+                    if let Some(r) = t.stack_at(f32::from(e.position.y))
+                        && chrono::inner(r.level).is_some()
+                    {
+                        t.toggle_stack(r.level, r.start, cx);
+                    }
+                });
+            })
             .child(painter)
             .child(chips)
             .into_any_element();
@@ -302,6 +384,7 @@ struct Ruled<'a> {
     times: &'a [i64],
     pivot: Option<(f64, f32)>,
     lit: bool,
+    surface: Hsla,
 }
 
 /// Paints the ruler in `bounds` (the table's height, its width as far as
@@ -386,6 +469,9 @@ fn paint_ruler(bounds: Bounds<Pixels>, small: &Look, r: Ruled, colors: &Colors, 
                 ink::line(window, (left, y), (right, y), 1.0, line, None);
             }
             // The next newer mark is above it.
+            if words.is_empty() {
+                continue;
+            }
             let above = ys.get(i + 1).copied().unwrap_or(f32::NEG_INFINITY);
             let at = (y - 15.0).min(bottom - 15.0).max(above + 2.0);
             if at < top + TABLE_HEAD - 15.0 || at > bottom || above > bottom {
@@ -437,6 +523,68 @@ fn paint_ruler(bounds: Bounds<Pixels>, small: &Look, r: Ruled, colors: &Colors, 
                 (dev(words_right - w), dev(y - 6.5)),
                 13.0,
                 None,
+                Align::Left,
+            );
+        }
+        // Side by side, each row of stacks' words, set in by how deep it is
+        // in the stacks over it, on a plate of the ruler's ground so that a
+        // row going back into its stack slides under the one holding it.
+        let span_look = Look::new(9.5, colors.ruler).bold();
+        for row in &m.rows {
+            let mid = ink::pos(s, top + row.y, 1.0);
+            if mid < top + TABLE_HEAD - 16.0 || mid > bottom + 16.0 {
+                continue;
+            }
+            let x = left + 8.0 + row.depth * ROW_INDENT;
+            // A span's words over its newest row, the row's own under them.
+            let y = if row.span.is_some() { mid + 3.0 } else { mid };
+            let plate_top = if row.span.is_some() { mid - 15.5 } else { y - 7.5 };
+            window.paint_quad(fill(
+                Bounds::new(
+                    point(px(x - 2.0), px(plate_top)),
+                    size(px(words_right + 6.0 - x), px(y + 7.5 - plate_top)),
+                ),
+                r.surface,
+            ));
+            if let Some(span) = &row.span {
+                let look = Look {
+                    color: colors.ruler.opacity(t * row.k),
+                    ..span_look
+                };
+                text::paint(
+                    window,
+                    &span.clone().into(),
+                    &look,
+                    (dev(x), dev(mid - 15.0)),
+                    11.0,
+                    Some(dev((words_right + 4.0 - x).max(0.0))),
+                    Align::Left,
+                );
+            }
+            let open = row.open == Some(true);
+            let look = Look {
+                color: small.color.opacity((if open { 1.0 } else { 0.85 }) * t * row.k),
+                ..*small
+            };
+            let look = if open { look.bold() } else { look };
+            if let Some(o) = row.open {
+                text::paint(
+                    window,
+                    &(if o { "▾" } else { "▸" }).into(),
+                    &look,
+                    (dev(x), dev(y - 6.5)),
+                    13.0,
+                    None,
+                    Align::Left,
+                );
+            }
+            text::paint(
+                window,
+                &row.words.clone().into(),
+                &look,
+                (dev(x + 10.0), dev(y - 6.5)),
+                13.0,
+                Some(dev((words_right + 4.0 - x - 10.0).max(0.0))),
                 Align::Left,
             );
         }

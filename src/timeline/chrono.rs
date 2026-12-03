@@ -12,6 +12,7 @@ use gpui::{
     ParentElement, Pixels, ScrollWheelEvent, StatefulInteractiveElement, Styled, canvas, div,
     prelude::FluentBuilder, px,
 };
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -105,7 +106,7 @@ impl Chrono {
 }
 
 /// The time ruler every open row shares.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) struct Ruler {
     /// Seconds per logical px.
     spp: f32,
@@ -148,9 +149,9 @@ pub(super) type Layouts =
 
 
 /// A change of layout: from `from` (None: in time) at `pan`, how far.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Shift {
-    from: Option<Level>,
+    from: Option<Arc<Slots>>,
     pan: f64,
     morph: Chrono,
 }
@@ -160,20 +161,124 @@ struct Shift {
 pub const SLOT: f32 = CARD_W + CARD_GAP + 2.0;
 
 /// The slots of a strip laid out side by side: where each starts,
-/// oldest first.
+/// oldest first, and how many slots back from the newest end each is.
+/// The table's are rows of stacks, some open into the stacks of the
+/// level under them ([`SlotRow`]): those hold no commits of their own.
 #[derive(Debug, PartialEq)]
 pub struct Slots {
     pub level: Level,
     pub starts: Vec<f64>,
+    pub at: Vec<f32>,
+    /// The table's rows, newest first, open ones too; empty along the
+    /// panel's strips.
+    pub rows: Vec<SlotRow>,
+    /// The row each start is, in `rows`.
+    pub leaf: Vec<usize>,
+    /// Where each row is in `rows`, by its level and start.
+    pub place: HashMap<(Level, u64), usize>,
+}
+
+/// A row of the table laid out side by side: an interval at its level,
+/// and whether it is open into the intervals under it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SlotRow {
+    pub level: Level,
+    pub start: f64,
+    pub depth: u8,
+    pub open: bool,
 }
 
 impl Slots {
+    /// Slots each a start, oldest first, the newest at the end.
+    pub fn even(level: Level, starts: Vec<f64>) -> Self {
+        let n = starts.len();
+        Self {
+            level,
+            at: (0..n).map(|i| (n - 1 - i) as f32).collect(),
+            starts,
+            rows: Vec::new(),
+            leaf: Vec::new(),
+            place: HashMap::new(),
+        }
+    }
+
+    /// The row the slot `time` falls in starts, in the table's rows.
+    pub fn row_of(&self, time: f64) -> Option<&SlotRow> {
+        if self.starts.is_empty() {
+            return None;
+        }
+        self.leaf
+            .get(self.index(time))
+            .and_then(|&k| self.rows.get(k))
+    }
+
+    /// Where `row` is in `rows`, how many slots back from the newest end;
+    /// else where the slot its start falls in is. A row opening or
+    /// closing, or the level changing, moves each row between the two: a
+    /// row coming out of its stack or going back in moves from or to the
+    /// row that holds it.
+    pub fn place_of(&self, row: &SlotRow) -> f32 {
+        if let Some(&k) = self.place.get(&(row.level, row.start.to_bits())) {
+            return k as f32;
+        }
+        if self.starts.is_empty() {
+            return 0.0;
+        }
+        self.at.get(self.index(row.start)).copied().unwrap_or(0.0)
+    }
+
     /// The slot `time` falls in.
-    fn index(&self, time: f64) -> usize {
+    pub fn index(&self, time: f64) -> usize {
         self.starts
             .partition_point(|&t| t <= time)
             .saturating_sub(1)
     }
+}
+
+/// A stack's top in a column side by side: the commit that shows, how
+/// many the stack holds, and whether that is all of them (else its
+/// interval reaches past the history read so far).
+pub(super) struct Face {
+    pub row: usize,
+    pub count: usize,
+    pub whole: bool,
+}
+
+/// Whether two rows are one interval.
+fn same(a: &SlotRow, b: &SlotRow) -> bool {
+    a.level == b.level && a.start == b.start
+}
+
+/// Whether `row`'s interval holds the moment `time`.
+fn holds(row: &SlotRow, time: f64) -> bool {
+    row.level.start(time, local_offset()) == row.start
+}
+
+/// The level a table's stack opens into: year into months, a month into
+/// days, a day into hours, an hour into its commits. Weeks don't nest.
+pub fn inner(level: Level) -> Option<Level> {
+    match level {
+        Level::Year => Some(Level::Month),
+        Level::Month | Level::Week => Some(Level::Day),
+        Level::Day => Some(Level::Hour),
+        Level::Hour => Some(Level::Each),
+        Level::Each => None,
+    }
+}
+
+/// The table's levels, finest first: the panel's but the week.
+pub const TABLE_LEVELS: [Level; 5] = [
+    Level::Each,
+    Level::Hour,
+    Level::Day,
+    Level::Month,
+    Level::Year,
+];
+
+/// The table's level a step finer (`by` < 0) or coarser than `level`.
+fn table_step(level: Level, by: i32) -> Option<Level> {
+    let i = TABLE_LEVELS.iter().position(|&l| l == level).unwrap_or(2) as i32 + by;
+    TABLE_LEVELS.get(usize::try_from(i).ok()?).copied()
 }
 
 /// The layout a change of layout leaves: its slots (None: in time), its
@@ -209,10 +314,11 @@ impl Default for Ruler {
 }
 
 impl Ruler {
-    /// The table's ruler: a slot a row tall.
+    /// The table's ruler: a slot a row tall, with room under it for the
+    /// plates of a stack.
     pub(super) fn table() -> Self {
         Self {
-            slot: super::column::ROW,
+            slot: super::column::ROW + 8.0,
             ..Self::default()
         }
     }
@@ -266,9 +372,8 @@ impl Scale {
                 // The newest slot's card ends at the strip's end, so no
                 // card is pushed into its neighbour's place.
                 let end = (right - self.slot / 2.0) as f64 + pan;
-                let n = s.starts.len();
-                let i = s.index(time);
-                (end - self.slot as f64 * n.saturating_sub(1 + i) as f64) as f32
+                let back = s.at.get(s.index(time)).copied().unwrap_or(0.0);
+                (end - self.slot as f64 * back as f64) as f32
             }
         }
     }
@@ -294,11 +399,33 @@ impl Scale {
             None => self.anchor - back * self.spp as f64,
             Some(s) if !s.starts.is_empty() => {
                 let back = (right - self.slot / 2.0 - x) as f64 + self.pan;
-                let n = s.starts.len() as f64;
-                let i = ((n - 1.0) - (back / self.slot as f64).round()).clamp(0.0, n - 1.0);
-                s.starts[i as usize]
+                let back = (back / self.slot as f64).round() as f32;
+                // `at` runs down from the oldest: the first at or past it.
+                let i = s.at.partition_point(|&a| a > back).min(s.starts.len() - 1);
+                s.starts[i]
             }
             Some(_) => self.anchor,
+        }
+    }
+
+    /// Where the middle of the table's row of stacks `row` is, px down a
+    /// table whose time runs `len` px: on the way between two layouts,
+    /// between where each puts it (in time, where its interval starts).
+    pub fn row_y(&self, len: f32, row: &SlotRow) -> f32 {
+        let place = |slots: Option<&Slots>, pan: f64| match slots {
+            Some(s) if !s.rows.is_empty() => {
+                let back = s.place_of(row) as f64;
+                (TABLE_HEAD as f64 + (self.slot as f64) * (0.5 + back) - pan) as f32
+            }
+            _ => TABLE_HEAD + len - self.lay(None, pan, len, row.start),
+        };
+        let to = place(self.slots.as_deref(), self.pan);
+        match &self.was {
+            Some(w) if w.e < 1.0 => {
+                let from = place(w.slots.as_deref(), w.pan);
+                from + (to - from) * w.e
+            }
+            _ => to,
         }
     }
 
@@ -381,7 +508,8 @@ impl Timelines {
     }
 
     pub(super) fn chrono_moving(&self, now: Instant) -> bool {
-        let ruler = |r: &Ruler| r.shown(now).1 || r.shift.is_some_and(|s| s.morph.shown(now).1);
+        let ruler =
+            |r: &Ruler| r.shown(now).1 || r.shift.as_ref().is_some_and(|s| s.morph.shown(now).1);
         self.chrono.values().any(|c| c.shown(now).1)
             || ruler(&self.ruler)
             || ruler(&self.table_ruler)
@@ -444,12 +572,12 @@ impl Timelines {
         let (mut s, moving) = r.shown(now);
         s.slots = r.level.map(|l| self.slots_for(a, l));
         let mut shifting = false;
-        if let Some(sh) = r.shift {
+        if let Some(sh) = &r.shift {
             let (e, going) = sh.morph.shown(now);
             shifting = going;
             if e < 1.0 {
                 s.was = Some(Was {
-                    slots: sh.from.map(|l| self.slots_for(a, l)),
+                    slots: sh.from.clone(),
                     pan: sh.pan,
                     e,
                 });
@@ -466,23 +594,63 @@ impl Timelines {
             Axis::Panel => &self.chrono_layouts,
             Axis::Table => &self.table_layouts,
         };
-        let key: Vec<(usize, i64)> = rows
+        let mut key: Vec<(usize, i64)> = rows
             .iter()
             .map(|(_, g)| (g.commits.len(), g.commits.first().map_or(0, |c| c.time)))
             .collect();
+        if a == Axis::Table {
+            // The stacks open change it too.
+            key.push((self.table_stacks_gen as usize, 0));
+        }
         if let Some((k, s)) = layouts.borrow().get(&level)
             && *k == key
         {
             return s.clone();
         }
         let offset = local_offset();
-        let mut starts: Vec<f64> = rows
-            .iter()
-            .flat_map(|(_, g)| (0..g.commits.len()).map(|r| level.start(moment(g, r), offset)))
-            .collect();
-        starts.sort_by(f64::total_cmp);
-        starts.dedup();
-        let s = Arc::new(Slots { level, starts });
+        let s = Arc::new(match a {
+            Axis::Panel => {
+                let mut starts: Vec<f64> = rows
+                    .iter()
+                    .flat_map(|(_, g)| {
+                        (0..g.commits.len()).map(|r| level.start(moment(g, r), offset))
+                    })
+                    .collect();
+                starts.sort_by(f64::total_cmp);
+                starts.dedup();
+                Slots::even(level, starts)
+            }
+            Axis::Table => {
+                let mut moments: Vec<f64> = rows
+                    .iter()
+                    .flat_map(|(_, g)| (0..g.commits.len()).map(|r| moment(g, r)))
+                    .collect();
+                moments.sort_by(|a, b| b.total_cmp(a));
+                let mut out = Vec::new();
+                self.stack_rows(level, &moments, 0, offset, &mut out);
+                // The rows holding commits, oldest first.
+                let mut leaves: Vec<(f64, usize)> = out
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, r)| !r.open)
+                    .map(|(k, r)| (r.start, k))
+                    .collect();
+                leaves.sort_by(|a, b| a.0.total_cmp(&b.0));
+                leaves.dedup_by(|a, b| a.0 == b.0);
+                Slots {
+                    level,
+                    starts: leaves.iter().map(|l| l.0).collect(),
+                    at: leaves.iter().map(|l| l.1 as f32).collect(),
+                    leaf: leaves.iter().map(|l| l.1).collect(),
+                    place: out
+                        .iter()
+                        .enumerate()
+                        .map(|(k, r)| ((r.level, r.start.to_bits()), k))
+                        .collect(),
+                    rows: out,
+                }
+            }
+        });
         layouts.borrow_mut().insert(level, (key, s.clone()));
         s
     }
@@ -504,9 +672,10 @@ impl Timelines {
         let (shown, _) = self.scale_on(a, now);
         let time = shown.time(right, x);
         let slots = to.map(|l| self.slots_for(a, l));
+        let was = shown.slots.clone();
         let r = self.ruler_mut(a);
         r.settle(now);
-        let from = (r.level, r.pan);
+        let from = (was, r.pan);
         r.level = to;
         if let Some(l) = to {
             r.side = l;
@@ -605,7 +774,7 @@ impl Timelines {
                     glide: None,
                     pivot: None,
                     shift: None,
-                    ..self.ruler
+                    ..self.ruler.clone()
                 };
             }
         } else if let Some(top) = self.open_newest() {
@@ -733,21 +902,27 @@ impl Timelines {
             Axis::Panel => self.chrono_width = right,
             Axis::Table => self.table_len = right,
         }
-        let r = *self.ruler_of(a);
+        let r = self.ruler_of(a).clone();
         // Not while the layout changes: one notch, one step.
-        if r.shift.is_some_and(|s| s.morph.shown(now).1) {
+        if r.shift.as_ref().is_some_and(|s| s.morph.shown(now).1) {
             return;
         }
         if let Some(level) = r.level {
             // Side by side, zooming in goes finer, down to each commit, and
             // zooming out coarser, up to a year: never back to time, which
-            // only the toggle does.
-            let to = if notches > 0.0 {
-                level.finer()
+            // only the toggle does. The table's levels have no week.
+            let by = if notches > 0.0 {
+                -1
             } else if notches < 0.0 {
-                level.coarser()
+                1
             } else {
-                None
+                0
+            };
+            let to = match (a, by) {
+                (_, 0) => None,
+                (Axis::Table, by) => table_step(level, by),
+                (Axis::Panel, -1) => level.finer(),
+                (Axis::Panel, _) => level.coarser(),
             };
             if let Some(to) = to {
                 self.lay_out(a, Some(to), x, right, cx);
@@ -1024,7 +1199,7 @@ impl Timelines {
             glide: None,
             pivot: None,
             shift: None,
-            ..*r
+            ..r.clone()
         };
         self.table_pivot = None;
     }
@@ -1072,6 +1247,175 @@ impl Timelines {
         self.table_lit = false;
         self.chrono_more(Axis::Table, cx);
         cx.notify();
+    }
+
+    /// The table's rows of stacks at `level` for `moments` (newest
+    /// first, all in the interval of the row over them), the open ones
+    /// followed by the rows of the level under them.
+    fn stack_rows(
+        &self,
+        level: Level,
+        moments: &[f64],
+        depth: u8,
+        offset: i64,
+        out: &mut Vec<SlotRow>,
+    ) {
+        let mut i = 0;
+        while i < moments.len() {
+            let start = level.start(moments[i], offset);
+            let mut j = i + 1;
+            while j < moments.len() && level.start(moments[j], offset) == start {
+                j += 1;
+            }
+            let open = inner(level).is_some() && self.table_stacks.contains(&(level, start as i64));
+            out.push(SlotRow {
+                level,
+                start,
+                depth,
+                open,
+            });
+            if let (true, Some(under)) = (open, inner(level)) {
+                self.stack_rows(under, &moments[i..j], depth + 1, offset, out);
+            }
+            i = j;
+        }
+    }
+
+    /// The table's row of stacks at `level` starting at `start` opens into
+    /// the stacks under it, or closes: it stays where it is, and the rows
+    /// under it glide to make room, or close up.
+    pub(super) fn toggle_stack(&mut self, level: Level, start: f64, cx: &mut Context<Self>) {
+        let Some(base) = self.table_ruler.level else {
+            return;
+        };
+        if inner(level).is_none() {
+            return;
+        }
+        let now = Instant::now();
+        let (shown, _) = self.scale_on(Axis::Table, now);
+        let Some(old) = shown.slots.clone() else {
+            return;
+        };
+        let key = (level, start as i64);
+        let row = SlotRow {
+            level,
+            start,
+            depth: 0,
+            open: false,
+        };
+        if self.table_stacks.remove(&key) {
+            // What was open inside it closes with it.
+            let rank = |l: Level| TABLE_LEVELS.iter().position(|&x| x == l);
+            self.table_stacks
+                .retain(|&(l, t)| !(rank(l) < rank(level) && holds(&row, t as f64)));
+        } else {
+            self.table_stacks.insert(key);
+        }
+        self.table_stacks_gen += 1;
+        let new = self.slots_for(Axis::Table, base);
+        let slot = self.table_ruler.slot;
+        let r = &mut self.table_ruler;
+        r.settle(now);
+        let pan = r.pan;
+        // The row stays put.
+        if let (Some(a), Some(b)) = (
+            old.rows.iter().position(|x| same(x, &row)),
+            new.rows.iter().position(|x| same(x, &row)),
+        ) {
+            r.pan += (b as f64 - a as f64) * slot as f64;
+        }
+        r.shift = Some(Shift {
+            from: Some(old),
+            pan,
+            morph: Chrono {
+                open: true,
+                from: 0.0,
+                start: now,
+                over: MORPH,
+            },
+        });
+        self.chrono_more(Axis::Table, cx);
+        self.unhover();
+        cx.notify();
+    }
+
+    /// The tops of the stacks `g` makes in a column side by side on
+    /// `slots`: one for each row it has commits in.
+    pub(super) fn stack_faces(&self, g: &RepoGraph, slots: &Slots) -> Vec<Face> {
+        if slots.starts.is_empty() {
+            return Vec::new();
+        }
+        let mut groups: Vec<(usize, Vec<usize>)> = Vec::new();
+        let mut at: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+        for r in 0..g.commits.len() {
+            let i = slots.index(moment(g, r));
+            match at.get(&i) {
+                Some(&k) => groups[k].1.push(r),
+                None => {
+                    at.insert(i, groups.len());
+                    groups.push((i, vec![r]));
+                }
+            }
+        }
+        let oldest = g.commits.iter().map(|c| c.time).min();
+        groups
+            .into_iter()
+            .map(|(i, rows)| {
+                let lead = &g.commits[rows[0]].id;
+                let k = self
+                    .chrono_pick
+                    .get(lead)
+                    .copied()
+                    .unwrap_or(0)
+                    .min(rows.len() - 1);
+                // Whole once its history is read past the row's start.
+                let start = slots.starts.get(i).copied().unwrap_or(f64::MIN);
+                let whole = g.end || oldest.is_some_and(|o| (o as f64) < start);
+                Face {
+                    row: rows[k],
+                    count: rows.len(),
+                    whole,
+                }
+            })
+            .collect()
+    }
+
+    /// Ctrl+wheel on a column side by side: flips the stack at window y
+    /// `y` by `dy` px of wheel, a commit a notch.
+    pub(super) fn flip_stack(&mut self, path: &Path, y: Pixels, dy: f32, cx: &mut Context<Self>) {
+        let (Some(row), Some(level)) = (self.stack_at(f32::from(y)), self.table_ruler.level) else {
+            return;
+        };
+        let Some(g) = self.slots.get(path).and_then(|s| s.graph.clone()) else {
+            return;
+        };
+        let slots = self.slots_for(Axis::Table, level);
+        let rows: Vec<usize> = (0..g.commits.len())
+            .filter(|&r| slots.row_of(moment(&g, r)).is_some_and(|x| same(x, &row)))
+            .collect();
+        if rows.len() < 2 {
+            return;
+        }
+        let lead = g.commits[rows[0]].id.clone();
+        self.flip(&lead, rows.len(), dy, cx);
+    }
+
+    /// The table's row of stacks at window y `y`, side by side.
+    pub(super) fn stack_at(&self, y: f32) -> Option<SlotRow> {
+        let (s, _) = self.scale_on(Axis::Table, Instant::now());
+        let slots = s.slots.as_ref()?;
+        let back = (y - self.table_at - TABLE_HEAD - s.slot / 2.0) as f64 + s.pan;
+        let k = (back / s.slot as f64).round();
+        (k >= 0.0).then(|| slots.rows.get(k as usize).copied()).flatten()
+    }
+
+    /// The table's row of stacks commit `row` of `path` is in, side by
+    /// side.
+    pub(super) fn stack_of(&self, path: &Path, row: usize) -> Option<SlotRow> {
+        let level = self.table_ruler.level?;
+        let g = self.slots.get(path)?.graph.as_deref()?;
+        let slots = self.slots_for(Axis::Table, level);
+        slots.row_of(moment(g, row)).copied()
     }
 
     /// The ruler's strip coordinate at window y `y`, logical px.
@@ -2585,10 +2929,7 @@ mod tests {
             monday + 2.0 * 86_400.0 - 3_600.0
         );
         let mut s = Scale::plain(1.0, 0.0, 30.0);
-        s.slots = Some(Arc::new(Slots {
-            level: Level::Each,
-            starts: vec![10.0, 20.0, 30.0],
-        }));
+        s.slots = Some(Arc::new(Slots::even(Level::Each, vec![10.0, 20.0, 30.0])));
         assert_eq!(s.x(500.0, 30.0), 500.0 - SLOT / 2.0);
         assert_eq!(s.x(500.0, 20.0), 500.0 - SLOT / 2.0 - SLOT);
         assert_eq!(s.x(500.0, 25.0), s.x(500.0, 20.0));
