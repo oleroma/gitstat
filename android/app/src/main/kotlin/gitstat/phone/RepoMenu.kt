@@ -30,7 +30,7 @@ import gitstat.core.Snapshot
  * GitHub, copy its default branch's name or its address, or hide it from every view.
  */
 @Composable
-fun RepoMenu(repo: Repo, onHide: () -> Unit, onClose: () -> Unit) {
+fun RepoMenu(repo: Repo, local: gitstat.core.LocalStatus?, onClone: () -> Unit, onHide: () -> Unit, onClose: () -> Unit) {
     val c = LocalColors.current
     val uri = LocalUriHandler.current
     val clip = LocalClipboardManager.current
@@ -40,7 +40,16 @@ fun RepoMenu(repo: Repo, onHide: () -> Unit, onClose: () -> Unit) {
             Spacer(Modifier.width(10.dp))
             Text(repo.slug, color = c.text, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
         }
+        if (local != null) {
+            Text(
+                "On the phone at ${local.name}: ${local.line()}",
+                color = toneColor(local.tone),
+                fontSize = 13.sp,
+                modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
+            )
+        }
         MenuLine("Open on GitHub") { uri.openUri(repo.url); onClose() }
+        if (local == null) MenuLine("Clone to the phone") { onClone(); onClose() }
         MenuLine("Copy branch name (${repo.defaultBranch})") { clip.setText(AnnotatedString(repo.defaultBranch)); onClose() }
         MenuLine("Copy address") { clip.setText(AnnotatedString(repo.url)); onClose() }
         MenuLine("Hide this repo") { onHide(); onClose() }

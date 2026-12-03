@@ -14,6 +14,8 @@ kotlin { compilerOptions { jvmTarget.set(JvmTarget.JVM_17) } }
 
 dependencies {
     api("org.jetbrains.kotlinx:kotlinx-serialization-json:1.8.1")
+    // Reads and fetches the repos cloned on the phone; 5.13 is the last line built for Java 8, which Android runs.
+    api("org.eclipse.jgit:org.eclipse.jgit:5.13.3.202401111512-r")
     testImplementation(kotlin("test"))
 }
 

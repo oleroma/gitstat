@@ -1,0 +1,315 @@
+package gitstat.core
+
+import kotlinx.serialization.Serializable
+import org.eclipse.jgit.api.Git
+import org.eclipse.jgit.lib.BranchTrackingStatus
+import org.eclipse.jgit.lib.Config
+import org.eclipse.jgit.lib.Constants
+import org.eclipse.jgit.lib.Repository
+import org.eclipse.jgit.lib.RepositoryState
+import org.eclipse.jgit.revwalk.RevCommit
+import org.eclipse.jgit.revwalk.RevSort
+import org.eclipse.jgit.revwalk.RevWalk
+import org.eclipse.jgit.storage.file.FileBasedConfig
+import org.eclipse.jgit.storage.file.FileRepositoryBuilder
+import org.eclipse.jgit.transport.UsernamePasswordCredentialsProvider
+import org.eclipse.jgit.util.FS
+import org.eclipse.jgit.util.SystemReader
+import java.io.File
+
+/**
+ * A repo cloned on the phone, read as the PC reads its own (`src/git.rs` `RepoStatus`): where it
+ * stands against its remote, what's only local, and its state's short text.
+ */
+@Serializable
+data class LocalStatus(
+    /** Its folder, absolute. */
+    val path: String,
+    /** Its name: its path below the watched folder. */
+    val name: String,
+    /** `owner/name` of its GitHub origin, or null when it has none. */
+    val slug: String? = null,
+    val ahead: Int = 0,
+    val behind: Int = 0,
+    val dirty: Boolean = false,
+    val hasUpstream: Boolean = false,
+    val error: String? = null,
+    /** The error came from the fetch: the local state beside it still holds. */
+    val fetchFailed: Boolean = false,
+    /** A rebase, merge, cherry-pick, revert or bisect left half done, such as `rebasing 3/7`. */
+    val operation: String? = null,
+    /** HEAD isn't on a branch: its short commit id. */
+    val detached: String? = null,
+    val branch: String? = null,
+    /** The default branch's own name, when known. */
+    val trunk: String? = null,
+    /** Other local branches with commits no remote has, by name. */
+    val unpushed: List<String> = emptyList(),
+    val stashes: Int = 0,
+    /** The newest commit on any branch, seconds since 1970. */
+    val lastCommit: Long = 0,
+) {
+    val synced: Boolean
+        get() = error == null && hasUpstream && !dirty && ahead == 0 && behind == 0 &&
+            operation == null && unpushed.isEmpty()
+
+    val offTrunk: Boolean
+        get() = detached != null || (branch != null && trunk != null && branch != trunk)
+
+    /** The PC's colours: red needs you (behind, diverged, an error), amber is only local work. */
+    val tone: Tone
+        get() = when {
+            error != null && !fetchFailed -> Tone.RED
+            behind > 0 || fetchFailed -> Tone.RED
+            !synced -> Tone.AMBER
+            else -> Tone.GREEN
+        }
+
+    /** Short text such as `⬆2 ⬇1 diverged dirty` or `✓ current`, word for word the PC's. */
+    val label: String
+        get() {
+            if (error != null && !fetchFailed) return "error: ${error.lineSequence().first()}"
+            val parts = mutableListOf<String>()
+            when {
+                operation != null -> parts += operation
+                detached != null -> parts += "detached at $detached"
+                !hasUpstream -> parts += "no upstream"
+            }
+            if (ahead > 0) parts += "⬆$ahead"
+            if (behind > 0) parts += "⬇$behind"
+            if (ahead > 0 && behind > 0) parts += "diverged"
+            if (dirty) parts += "dirty"
+            when (unpushed.size) {
+                0 -> {}
+                1 -> parts += "${unpushed[0]} unpushed"
+                else -> parts += "${unpushed.size} branches unpushed"
+            }
+            if (fetchFailed) parts += "fetch failed"
+            val stashed = if (stashes > 0) "$stashes stashed" else null
+            return if (parts.isEmpty()) {
+                if (stashed != null) "✓ current, $stashed" else "✓ current"
+            } else {
+                (parts + listOfNotNull(stashed)).joinToString(" ")
+            }
+        }
+}
+
+enum class Tone { GREEN, AMBER, RED }
+
+/** Finds, reads, fetches and clones the repos on the phone. */
+object Local {
+    /** How deep [find] looks, as the PC's default. */
+    const val DEPTH = 3
+    /** The most commits a clone's tree reads: its whole history, short of a huge repo's. */
+    const val MAX_HISTORY = 20_000
+
+    /** Folders never walked into, as the PC's walk. */
+    private val SKIP = setOf(
+        "node_modules", "target", "build", "dist", "out", ".venv", "venv", "__pycache__", "vendor", "bin", "obj",
+    )
+
+    /**
+     * Keeps JGit from running a `git` program to find system config, which a phone doesn't
+     * have, and keeps its own config in [home]. Call once before anything else here.
+     */
+    fun setUp(home: File) {
+        home.mkdirs()
+        val base = SystemReader.getInstance()
+        SystemReader.setInstance(object : SystemReader() {
+            override fun getHostname(): String = base.hostname
+            override fun getenv(variable: String?): String? = base.getenv(variable)
+            override fun getProperty(key: String?): String? =
+                if (key == "user.home") home.absolutePath else base.getProperty(key)
+            override fun openUserConfig(parent: Config?, fs: FS?): FileBasedConfig =
+                FileBasedConfig(parent, File(home, ".gitconfig"), fs)
+            override fun openSystemConfig(parent: Config?, fs: FS?): FileBasedConfig = Empty(parent, fs)
+            override fun openJGitConfig(parent: Config?, fs: FS?): FileBasedConfig =
+                FileBasedConfig(parent, File(home, "jgit.config"), fs)
+            override fun getCurrentTime(): Long = base.currentTime
+            override fun getTimezone(time: Long): Int = base.getTimezone(time)
+        })
+    }
+
+    private class Empty(parent: Config?, fs: FS?) : FileBasedConfig(parent, null, fs) {
+        override fun load() {}
+        override fun isOutdated(): Boolean = false
+    }
+
+    /** Every repo under [root], at most [depth] folders down; a repo's own folders aren't walked. */
+    fun find(root: File, depth: Int = DEPTH): List<File> {
+        val found = mutableListOf<File>()
+        fun walk(dir: File, left: Int) {
+            if (File(dir, ".git").exists()) {
+                found += dir
+                return
+            }
+            if (left == 0) return
+            dir.listFiles()?.filter { it.isDirectory && !it.name.startsWith('.') && it.name.lowercase() !in SKIP }
+                ?.sortedBy { it.name.lowercase() }
+                ?.forEach { walk(it, left - 1) }
+        }
+        walk(root, depth)
+        return found
+    }
+
+    /** [repo]'s name below [root], with `/` between folders. */
+    fun nameOf(root: File, repo: File): String =
+        repo.absoluteFile.relativeToOrNull(root.absoluteFile)?.invariantSeparatorsPath?.ifEmpty { repo.name } ?: repo.name
+
+    /** `owner/name` of a GitHub address, in any of its forms, or null. */
+    fun slugOf(url: String?): String? {
+        val m = Regex("""github\.com[:/]+([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(\.git)?/?$""").find(url?.trim() ?: return null)
+            ?: return null
+        return "${m.groupValues[1]}/${m.groupValues[2]}"
+    }
+
+    private fun credentials(token: String?) = token?.let { UsernamePasswordCredentialsProvider("x-access-token", it) }
+
+    /**
+     * Reads [dir] (a repo under [root]): fetched first from its origin when [token] is given,
+     * as the PC fetches before it reads. Never throws: what fails is the status's error.
+     */
+    fun check(root: File, dir: File, token: String?, fetch: Boolean = token != null): LocalStatus {
+        val name = nameOf(root, dir)
+        return try {
+            Git.open(dir).use { git ->
+                val repo = git.repository
+                val slug = slugOf(repo.config.getString("remote", "origin", "url"))
+                var fetchError: String? = null
+                if (fetch && repo.config.getSubsections("remote").contains("origin")) {
+                    try {
+                        git.fetch().setRemote("origin").setCredentialsProvider(credentials(token)).setTimeout(60).call()
+                    } catch (e: Exception) {
+                        fetchError = e.message ?: e.javaClass.simpleName
+                    }
+                }
+                read(git, dir.absolutePath, name, slug).let {
+                    if (fetchError != null) it.copy(error = fetchError, fetchFailed = true) else it
+                }
+            }
+        } catch (e: Exception) {
+            LocalStatus(path = dir.absolutePath, name = name, error = e.message ?: e.javaClass.simpleName)
+        }
+    }
+
+    private fun read(git: Git, path: String, name: String, slug: String?): LocalStatus {
+        val repo = git.repository
+        val full = repo.fullBranch
+        val onBranch = full?.startsWith(Constants.R_HEADS) == true
+        val branch = if (onBranch) Repository.shortenRefName(full) else null
+        val head = repo.resolve(Constants.HEAD)
+        val detached = if (!onBranch && head != null) head.abbreviate(7).name() else null
+        val tracking = branch?.let { BranchTrackingStatus.of(repo, it) }
+        val dirty = head != null && !git.status().call().isClean
+        val remotes = repo.refDatabase.getRefsByPrefix(Constants.R_REMOTES)
+        val unpushed = repo.refDatabase.getRefsByPrefix(Constants.R_HEADS)
+            .map { Repository.shortenRefName(it.name) }
+            .filter { it != branch && unpushed(repo, it, remotes.map { r -> r.objectId }) }
+        return LocalStatus(
+            path = path,
+            name = name,
+            slug = slug,
+            ahead = tracking?.aheadCount ?: 0,
+            behind = tracking?.behindCount ?: 0,
+            dirty = dirty,
+            hasUpstream = tracking != null,
+            operation = operation(repo),
+            detached = detached,
+            branch = branch,
+            trunk = trunk(repo),
+            unpushed = unpushed,
+            stashes = runCatching { git.stashList().call().size }.getOrDefault(0),
+            lastCommit = newest(repo),
+        )
+    }
+
+    /**
+     * A branch other than the checked-out one holds commits no remote has: ahead of its
+     * upstream, or never pushed. One whose upstream is gone, as after a merged pull request,
+     * doesn't count.
+     */
+    private fun unpushed(repo: Repository, branch: String, remotes: List<org.eclipse.jgit.lib.ObjectId?>): Boolean {
+        val tracking = BranchTrackingStatus.of(repo, branch)
+        if (tracking != null) return tracking.aheadCount > 0
+        if (repo.config.getString("branch", branch, "merge") != null) return false
+        val tip = repo.resolve(Constants.R_HEADS + branch) ?: return false
+        RevWalk(repo).use { walk ->
+            walk.markStart(walk.parseCommit(tip))
+            for (id in remotes) if (id != null) runCatching { walk.markUninteresting(walk.parseCommit(id)) }
+            return walk.next() != null
+        }
+    }
+
+    private fun operation(repo: Repository): String? = when (repo.repositoryState) {
+        RepositoryState.REBASING, RepositoryState.REBASING_REBASING, RepositoryState.REBASING_MERGE,
+        RepositoryState.REBASING_INTERACTIVE, RepositoryState.APPLY -> {
+            val dir = listOf("rebase-merge", "rebase-apply").map { File(repo.directory, it) }.firstOrNull { it.isDirectory }
+            val at = dir?.let { d -> listOf("msgnum", "next").firstNotNullOfOrNull { File(d, it).takeIf { f -> f.isFile }?.readText()?.trim() } }
+            val of = dir?.let { d -> listOf("end", "last").firstNotNullOfOrNull { File(d, it).takeIf { f -> f.isFile }?.readText()?.trim() } }
+            if (at != null && of != null) "rebasing $at/$of" else "rebasing"
+        }
+        RepositoryState.MERGING, RepositoryState.MERGING_RESOLVED -> "merging"
+        RepositoryState.CHERRY_PICKING, RepositoryState.CHERRY_PICKING_RESOLVED -> "cherry-picking"
+        RepositoryState.REVERTING, RepositoryState.REVERTING_RESOLVED -> "reverting"
+        RepositoryState.BISECTING -> "bisecting"
+        else -> null
+    }
+
+    /** The default branch: where origin's HEAD points, else main or master. */
+    private fun trunk(repo: Repository): String? {
+        repo.exactRef("refs/remotes/origin/HEAD")?.takeIf { it.isSymbolic }?.target?.name
+            ?.removePrefix("refs/remotes/origin/")?.let { return it }
+        return listOf("main", "master").firstOrNull { repo.exactRef(Constants.R_HEADS + it) != null }
+    }
+
+    private fun newest(repo: Repository): Long = RevWalk(repo).use { walk ->
+        repo.refDatabase.getRefsByPrefix(Constants.R_REFS).mapNotNull { ref ->
+            runCatching { walk.parseCommit(ref.objectId).commitTime.toLong() }.getOrNull()
+        }.maxOrNull() ?: 0
+    }
+
+    /**
+     * [dir]'s commits for its tree: every branch, local and its origin's, newest first with
+     * children before parents, up to [MAX_HISTORY].
+     */
+    fun history(dir: File): List<Commit> = Git.open(dir).use { git ->
+        val repo = git.repository
+        RevWalk(repo).use { walk ->
+            walk.sort(RevSort.TOPO)
+            walk.sort(RevSort.COMMIT_TIME_DESC, true)
+            val refs = repo.refDatabase.getRefsByPrefix(Constants.R_HEADS) +
+                repo.refDatabase.getRefsByPrefix(Constants.R_REMOTES)
+            for (ref in refs) runCatching { walk.markStart(walk.parseCommit(ref.objectId)) }
+            val out = mutableListOf<Commit>()
+            for (c in walk) {
+                out += commitOf(c)
+                if (out.size >= MAX_HISTORY) break
+            }
+            Tree.order(out)
+        }
+    }
+
+    private fun commitOf(c: RevCommit) = Commit(
+        id = c.name,
+        parents = c.parents.map { it.name },
+        time = c.commitTime.toLong(),
+        subject = GitHub.subjectOf(c.fullMessage),
+        author = c.authorIdent?.name ?: "",
+        body = GitHub.bodyOf(c.fullMessage),
+    )
+
+    /** Clones [url] into [dir] with its whole history; throws when it can't. */
+    fun clone(url: String, dir: File, token: String?) {
+        Git.cloneRepository()
+            .setURI(url)
+            .setDirectory(dir)
+            .setCredentialsProvider(credentials(token))
+            .setCloneAllBranches(true)
+            .setTimeout(120)
+            .call()
+            .use { git ->
+                // Shared storage keeps no file modes: without this every file would read as changed.
+                git.repository.config.apply { setBoolean("core", null, "filemode", false); save() }
+            }
+    }
+}

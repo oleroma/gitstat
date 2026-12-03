@@ -214,9 +214,18 @@ fun RowsView(
                         )
                     }
                     val n = repo.hanging.size
+                    // Cloned on the phone, its local state, as the PC's panel shows; else its branches.
+                    val (local, cloning) = rememberLocal(repo.slug)
                     Text(
-                        if (repo.problem != null) "couldn't read" else if (n > 0) "$n not merged" else "all merged",
-                        color = if (n > 0) c.red else c.muted,
+                        when {
+                            cloning -> "cloning…"
+                            local != null -> local.line()
+                            repo.problem != null -> "couldn't read"
+                            n > 0 -> "$n not merged"
+                            else -> "all merged"
+                        },
+                        color = if (local != null && !cloning) toneColor(local.tone) else if (n > 0) c.red else c.muted,
+                        overflow = TextOverflow.Ellipsis,
                         fontSize = 11.sp,
                         maxLines = 1,
                         // Under the name, past the icon.

@@ -566,6 +566,14 @@ aren't on the default branch yet, and green when everything is merged.
   branch and 25 of each other branch; scrolling near its end, in either view,
   reads older history from where each branch stops, so the trees run on as
   the PC's do. A refresh keeps what was read.
+- **Local repos**: ⋮ > Local repos… picks a folder of shared storage
+  (`/storage/emulated/0/dev` at first; it needs All files access), and
+  gitstat reads every git repo in it as the PC reads its own folder, with
+  JGit: the same status text (`⬆2 ⬇1 diverged dirty`, `✓ current`, …) in the
+  same colours, under each page's header and beside each row's name. A
+  refresh fetches them first. A repo's menu clones it there with its whole
+  history, and a cloned repo's tree is read from the clone, every commit at
+  once; the widget keeps drawing what GitHub sent.
 - **Refresh**: pulling down in the vertical view reads only the repo on
   screen; in the rows view it reads them all, as ↻ at the top does.
 - **Pull requests**: under the rows, every open pull request, as at the

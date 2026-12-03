@@ -6,6 +6,8 @@ import android.security.keystore.KeyProperties
 import android.util.Base64
 import androidx.core.content.edit
 import gitstat.core.Snapshot
+import kotlinx.serialization.decodeFromString
+import kotlinx.serialization.encodeToString
 import java.io.File
 import java.security.KeyStore
 import javax.crypto.Cipher
@@ -22,6 +24,7 @@ class Store(context: Context) {
     private val app = context.applicationContext
     private val prefs = app.getSharedPreferences("gitstat", Context.MODE_PRIVATE)
     private val snapshotFile = File(app.filesDir, "snapshot.json")
+    private val localFile = File(app.filesDir, "local.json")
 
     var token: String?
         get() = prefs.getString(KEY_TOKEN, null)?.let { Vault.open(it) }
@@ -57,6 +60,24 @@ class Store(context: Context) {
         get() = prefs.getStringSet(KEY_TODO_HIDDEN, null)?.toSet() ?: emptySet()
         set(value) = prefs.edit { putStringSet(KEY_TODO_HIDDEN, value) }
 
+    /** The folder whose repos the phone watches, as the PC's `path`. */
+    var localRoot: String
+        get() = prefs.getString(KEY_LOCAL_ROOT, null) ?: DEFAULT_LOCAL_ROOT
+        set(value) = prefs.edit { putString(KEY_LOCAL_ROOT, value.trim().trimEnd('/')) }
+
+    /** The repos on the phone as last read. */
+    fun local(): List<gitstat.core.LocalStatus> = try {
+        if (localFile.exists()) LOCAL_JSON.decodeFromString(localFile.readText()) else emptyList()
+    } catch (e: Exception) {
+        emptyList()
+    }
+
+    fun saveLocal(statuses: List<gitstat.core.LocalStatus>) {
+        val tmp = File(app.filesDir, "local.json.tmp")
+        tmp.writeText(LOCAL_JSON.encodeToString(statuses))
+        tmp.renameTo(localFile)
+    }
+
     /** Why the last refresh failed, or null when it worked. */
     var problem: String?
         get() = prefs.getString(KEY_PROBLEM, null)
@@ -88,6 +109,9 @@ class Store(context: Context) {
         const val KEY_NEWS = "news"
         const val KEY_HIDDEN = "hidden"
         const val KEY_TODO_HIDDEN = "todo_hidden"
+        const val KEY_LOCAL_ROOT = "local_root"
+        const val DEFAULT_LOCAL_ROOT = "/storage/emulated/0/dev"
+        val LOCAL_JSON = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
     }
 }
 

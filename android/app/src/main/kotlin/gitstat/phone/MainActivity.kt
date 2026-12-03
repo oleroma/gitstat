@@ -169,6 +169,7 @@ private fun RepoScreen(state: UiState) {
     var menu by remember { mutableStateOf(false) }
     var newsDialog by remember { mutableStateOf(false) }
     var hiddenDialog by remember { mutableStateOf(false) }
+    var localDialog by remember { mutableStateOf(false) }
     var filter by rememberSaveable { mutableStateOf("") }
     var sheet by remember { mutableStateOf<String?>(null) }
     var health by remember { mutableStateOf(false) }
@@ -193,7 +194,7 @@ private fun RepoScreen(state: UiState) {
             askNotify.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
         val read = state.snapshot?.readAt ?: 0
-        if (System.currentTimeMillis() - read > 60_000) Hub.refresh(context)
+        if (System.currentTimeMillis() - read > 60_000) Hub.refresh(context) else Hub.loadLocal(context)
     }
 
     val menuButton: @Composable () -> Unit = {
@@ -209,6 +210,10 @@ private fun RepoScreen(state: UiState) {
                     onClick = { menu = false; hiddenDialog = true },
                 )
                 DropdownMenuItem(
+                    text = { Text("Local repos…") },
+                    onClick = { menu = false; localDialog = true },
+                )
+                DropdownMenuItem(
                     text = { Text("Sign out") },
                     onClick = { menu = false; scope.launch { Hub.signOut(context) } },
                 )
@@ -216,6 +221,7 @@ private fun RepoScreen(state: UiState) {
         }
     }
 
+    if (localDialog) LocalReposDialog(state) { localDialog = false }
     if (hiddenDialog) {
         HiddenDialog(state.hidden, onShow = { Hub.setHidden(context, state.hidden - it) }, onClose = { hiddenDialog = false })
     }
@@ -324,7 +330,18 @@ private fun RepoScreen(state: UiState) {
     val repo = snap?.repos?.firstOrNull { it.slug == sheet }
     if (snap != null && repo != null) {
         ModalBottomSheet(onDismissRequest = { sheet = null }, containerColor = c.surface) {
-            RepoMenu(repo, onHide = { Hub.setHidden(context, state.hidden + repo.slug) }, onClose = { sheet = null })
+            RepoMenu(
+                repo,
+                local = state.local.firstOrNull { it.slug.equals(repo.slug, ignoreCase = true) },
+                onClone = {
+                    scope.launch {
+                        val problem = Hub.clone(context, repo)
+                        android.widget.Toast.makeText(context, problem ?: "Cloned ${repo.name}", android.widget.Toast.LENGTH_LONG).show()
+                    }
+                },
+                onHide = { Hub.setHidden(context, state.hidden + repo.slug) },
+                onClose = { sheet = null },
+            )
         }
     }
     if (snap != null && health) {

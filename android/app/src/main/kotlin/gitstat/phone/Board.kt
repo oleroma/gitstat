@@ -35,6 +35,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.SideEffect
@@ -90,6 +91,18 @@ internal fun rememberTrees(repos: List<Repo>): Map<String, Tree> {
         cache.keys.retainAll(trees.keys)
         trees
     }
+}
+
+/** [slug]'s clone on the phone, and whether it's being cloned; recomposes only when those change. */
+@Composable
+internal fun rememberLocal(slug: String): Pair<gitstat.core.LocalStatus?, Boolean> {
+    val ui = Hub.state.collectAsState()
+    val local by remember(slug) {
+        androidx.compose.runtime.derivedStateOf {
+            ui.value.local.firstOrNull { it.slug.equals(slug, ignoreCase = true) } to (ui.value.cloning == slug)
+        }
+    }
+    return local
 }
 
 /** Rows and lanes of the columns' trees. */
@@ -300,6 +313,13 @@ private fun RepoPage(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
+            // Its clone on the phone, if any: the PC's status text, in its colour.
+            val (local, cloning) = rememberLocal(repo.slug)
+            if (cloning) {
+                Text("Cloning…", color = c.muted, fontSize = 13.sp, maxLines = 1)
+            } else if (local != null) {
+                Text(local.line(), color = toneColor(local.tone), fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
         }
         Box(Modifier.fillMaxWidth().height(1.dp).background(c.border))
         Column(Modifier.fillMaxWidth().weight(1f).verticalScroll(if (health) healthScroll else treeScroll)) {
