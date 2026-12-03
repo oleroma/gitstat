@@ -9,8 +9,8 @@ use super::{Colors, RepoGraph, Timelines};
 use crate::history::{self, FileStat};
 use crate::view::Palette;
 use gpui::{
-    AnyElement, App, Context, ElementId, Entity, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, ScrollWheelEvent, StatefulInteractiveElement, Styled, canvas, div,
+    AnyElement, App, AppContext, Context, ElementId, Entity, InteractiveElement, IntoElement,
+    MouseButton, ParentElement, ScrollWheelEvent, StatefulInteractiveElement, Styled, canvas, div,
     prelude::FluentBuilder, px,
 };
 use std::path::{Path, PathBuf};
