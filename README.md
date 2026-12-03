@@ -60,8 +60,8 @@ the taskbar. Unsynced repos come first, worst first; the synced ones are
 folded into one "✓ N synced" row that expands on click. A repo that needs
 something has an edge in its status colour, and the header sums them up: a
 thin bar and counts of synced (✓), local-work (●) and needs-a-look (!)
-repos. Click a repo to open it in the status window, scrolled to its column
-(or its folder, with the window turned off). ↻ fetches every repo now, ⧉
+repos. Double-click a repo's name to open its row into its chronology, and
+again to close it; right-click it for its menu. ↻ fetches every repo now, ⧉
 turns the panel into the status window and ⚙ opens the settings. The panel
 closes when you click elsewhere, press Esc or click the tray icon again.
 

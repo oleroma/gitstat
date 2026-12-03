@@ -1369,10 +1369,8 @@ impl Timelines {
                     shown.update(cx, |t, cx| {
                         t.shown(&shown_path, cx);
                         // The cards follow the strip as the panel's width
-                        // changes.
-                        if open_t > 0.0 {
-                            t.chrono_width = f32::from(bounds.size.width);
-                        }
+                        // changes; its title opens rows at that width too.
+                        t.chrono_width = f32::from(bounds.size.width);
                         if !wanted.is_empty() {
                             t.want_cards(&shown_path, &wanted, cx);
                         }
@@ -1727,35 +1725,19 @@ impl Timelines {
                         cx.stop_propagation();
                         crate::repo_menu::show(&status, window, cx);
                     })
-                    // Its chronology open, a double click closes it.
+                    // A double click opens or closes its chronology; the
+                    // big window opens from the panel's own button only.
                     .on_mouse_down(gpui::MouseButton::Left, {
-                        let (closer, path) = (this_for_label.clone(), open_path.clone());
+                        let path = open_path.clone();
                         move |e, _, cx| {
                             if e.click_count < 2 {
                                 return;
                             }
-                            closer.update(cx, |t, cx| {
-                                if t.chrono_open(&path) {
-                                    let width = t.chrono_width;
-                                    t.chrono_press = None;
-                                    t.toggle_chrono(&path, width, cx);
-                                }
+                            this_for_label.update(cx, |t, cx| {
+                                let width = t.chrono_width;
+                                t.chrono_press = None;
+                                t.toggle_chrono(&path, width, cx);
                             });
-                        }
-                    })
-                    // Big mode, scrolled to this repo's column; the folder
-                    // when the window is turned off. Not while its
-                    // chronology is open, whose title takes double clicks.
-                    .on_click(move |_, window, cx| {
-                        if this_for_label.read(cx).chrono_open(&open_path) {
-                            return;
-                        }
-                        let big = this_for_label.read(cx).state.read(cx).config.window;
-                        if big {
-                            crate::flip::open_window(window, Some(open_path.clone()), cx);
-                        } else {
-                            crate::panel::dismiss(window, cx);
-                            crate::view::open_repo(&open_path, cx);
                         }
                     })
             })
