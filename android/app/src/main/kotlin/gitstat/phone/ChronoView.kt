@@ -55,6 +55,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.input.pointer.util.VelocityTracker
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextMeasurer
 import androidx.compose.ui.text.TextStyle
@@ -98,13 +99,16 @@ private val CARD_GAP = 8.dp
 private val STEM = 16.dp
 /** Under the cards. */
 private val MARGIN = 10.dp
-/** An open stack's height. */
-private val BIG_H = 340.dp
 /** Stems drawn into one stack, at most. */
 private const val STEMS = 8
 /** The ruler's height, and its row of layouts under it. */
 private val RULER = 46.dp
 private val LAYOUTS = 34.dp
+private val INFO = 22.dp
+
+/** A card's width, for the stack view's columns. */
+@Composable
+fun cardWidth(): Dp = CARD_W * cardScale()
 
 /** Card sizes grow with the font, a little. */
 @Composable
@@ -212,7 +216,6 @@ private class Geo(
     val gap: Float,
     val stem: Float,
     val below: Float,
-    val bigH: Float,
 ) {
     /** The newest dot's distance from the right end. */
     val pad get() = step / 2
@@ -230,7 +233,20 @@ private class Laid(val group: Group, val shown: Int)
  * the way it opened.
  */
 @Composable
-fun ChronoStrip(repo: Repo, tree: Tree, state: ChronoState, width: Dp, step: Dp, bandH: Dp, lanes: Int, lane: Dp, dot: Dp) {
+fun ChronoStrip(
+    repo: Repo,
+    tree: Tree,
+    state: ChronoState,
+    width: Dp,
+    full: Dp,
+    step: Dp,
+    bandH: Dp,
+    lanes: Int,
+    lane: Dp,
+    dot: Dp,
+    gap: Dp,
+    label: @Composable () -> Unit,
+) {
     val c = LocalColors.current
     val dark = androidx.compose.foundation.isSystemInDarkTheme()
     val inks = remember(dark) { TreeInks(dark) }
@@ -253,10 +269,11 @@ fun ChronoStrip(repo: Repo, tree: Tree, state: ChronoState, width: Dp, step: Dp,
             gap = CARD_GAP.toPx(),
             stem = STEM.toPx(),
             below = below,
-            bigH = (BIG_H * k).toPx(),
         )
     }
     val right = px.right
+    // What shows: the whole row's width, past the strip's end where the name goes.
+    val view = with(density) { full.toPx() }
     fun rowX(r: Float): Float {
         val even = right - px.pad - r * px.step
         if (e <= 0f) return even
@@ -272,21 +289,21 @@ fun ChronoStrip(repo: Repo, tree: Tree, state: ChronoState, width: Dp, step: Dp,
     val xs = FloatArray(tree.rows) { rowX(it.toFloat()) }
     val cards = Cards(px.cardW, px.gap, px.plate * PLATES, 10f * density.density)
     val dots = xs.withIndex().map { it.index to it.value }
-    val laid = (if (scale.slots != null) slotGroups(dots, right, cards) else groups(dots, right, cards)).map { g ->
+    val laid = (if (scale.slots != null) slotGroups(dots, view, cards) else groups(dots, view, cards)).map { g ->
         val lead = repo.commits[g.rows[0]].id
         val chosen = g.rows.indexOfFirst { repo.commits[it].id == state.chosen }
         Laid(g, (state.picks[lead] ?: chosen.takeIf { it >= 0 } ?: 0).coerceIn(0, g.rows.size - 1))
     }
     val big = state.big?.takeIf { it.slug == repo.slug }
     val be = big?.morph?.shown(now)?.first ?: 0f
-    val height = px.band + e * px.below + be * (px.bigH - px.cardH)
+    val height = px.band + e * px.below
     val top = px.band + px.stem
     val shownRows = laid.map { it.group.rows[it.shown] }.toSet()
     val tapXs by rememberUpdatedState(xs)
     val tapLaid by rememberUpdatedState(laid)
 
     Box(
-        Modifier.width(width)
+        Modifier.width(full)
             .height(with(density) { height.toDp() })
             .clipToBounds()
             .chronoGestures(state)
@@ -323,7 +340,7 @@ fun ChronoStrip(repo: Repo, tree: Tree, state: ChronoState, width: Dp, step: Dp,
                 for (s in Tree.segments(edge, tree.rows)) {
                     val a = Offset(x(s.row1), y(s.lane1))
                     val b = Offset(x(s.row2), y(s.lane2))
-                    if (a.x < -px.step && b.x < -px.step || a.x > right + px.step && b.x > right + px.step) continue
+                    if (a.x < -px.step && b.x < -px.step || a.x > view + px.step && b.x > view + px.step) continue
                     if (s.curve && a.y != b.y) {
                         val xm = (a.x + b.x) / 2
                         drawPath(Path().apply { moveTo(a.x, a.y); cubicTo(xm, a.y, xm, b.y, b.x, b.y) }, color, style = stroke)
@@ -336,7 +353,7 @@ fun ChronoStrip(repo: Repo, tree: Tree, state: ChronoState, width: Dp, step: Dp,
             if (e > 0f) {
                 for (l in laid) {
                     val g = l.group
-                    val alpha = e * (if (big != null && big.ids.firstOrNull() != repo.commits[g.rows[0]].id) 1f - be else 1f)
+                    val alpha = e * (if (big != null && big.main.ids.firstOrNull() != repo.commits[g.rows[0]].id) 1f - be else 1f)
                     val to = Offset(g.attach, top)
                     for (row in g.rows.take(STEMS)) {
                         val from = Offset(xs[row], y(tree.nodes[row].lane.toFloat()) + dot.toPx() + 1f)
@@ -350,7 +367,7 @@ fun ChronoStrip(repo: Repo, tree: Tree, state: ChronoState, width: Dp, step: Dp,
             val r = dot.toPx()
             for (row in 0 until tree.rows) {
                 val at = Offset(xs[row], y(tree.nodes[row].lane.toFloat()))
-                if (at.x < -r * 3 || at.x > right + r * 3) continue
+                if (at.x < -r * 3 || at.x > view + r * 3) continue
                 val ink = Color(inks.node(tree, row))
                 // The dot whose card shows: larger, in a pale ring of its colour, apart from the tree.
                 val lift = if (row in shownRows) e else 0f
@@ -359,29 +376,36 @@ fun ChronoStrip(repo: Repo, tree: Tree, state: ChronoState, width: Dp, step: Dp,
                 if (tree.nodes[row].merge) drawCircle(c.bg, r * 0.45f, at)
             }
         }
+        // The name, just past the newest commit: it pans and zooms with it.
+        val nameX = (xs.firstOrNull() ?: (right - px.pad)) + px.pad + with(density) { gap.toPx() }
+        Box(Modifier.offset { IntOffset(nameX.roundToInt(), 0) }) { label() }
         if (e > 0f) {
+            // Grouped by day, week, month or year, a stack opens with its neighbours in view beside it.
+            val grouped = scale.slots != null && scale.slots?.level != Level.EACH
+            val stacks = laid.filter { it.group.rows.size > 1 && it.group.left < view && it.group.left + px.cardW > 0f }
+                .map { Pile(it.group.rows.map { r -> repo.commits[r].id }, it.group.left) }
             for (l in laid) {
                 val g = l.group
+                if (g.left >= view || g.left + px.cardW <= 0f) continue
                 val lead = repo.commits[g.rows[0]].id
-                val isBig = big != null && big.ids.firstOrNull() == lead
-                if (!isBig && (g.left >= right || g.left + px.cardW <= 0f)) continue
-                val alpha = e * (if (big != null && !isBig) 1f - be else 1f)
-                val ee = if (isBig) be else 0f
-                val left = (if (isBig) big!!.left else g.left) * (1 - ee)
-                val w = px.cardW + (right - px.plate * PLATES - px.cardW) * ee
-                val h = px.cardH + (px.bigH - px.cardH) * ee
+                val alpha = e * (if (big != null) 1f - be else 1f)
                 ChronoCard(
-                    repo, tree, inks, state, l, isBig, ee,
-                    Modifier.offset { IntOffset(left.roundToInt(), top.roundToInt()) }
+                    repo, tree, inks, state, l,
+                    Modifier.offset { IntOffset(g.left.roundToInt(), top.roundToInt()) }
                         .graphicsLayer { this.alpha = alpha },
-                    with(density) { w.toDp() }, with(density) { h.toDp() },
-                ) { n -> state.zoom(n, g.attach) }
+                    with(density) { px.cardW.toDp() }, with(density) { px.cardH.toDp() },
+                    zoom = { n -> state.zoom(n, g.attach) },
+                    open = {
+                        val main = Pile(g.rows.map { r -> repo.commits[r].id }, g.left)
+                        state.toggleBig(repo.slug, main, if (grouped) stacks.filter { it.ids[0] != lead } else emptyList())
+                    },
+                )
             }
         }
     }
 }
 
-/** One card under an open row: the commit its stack shows, its count and ⤢ in the corner; opened over the row, the whole stack. */
+/** One card under an open row: the commit its stack shows, its count and ⤢ in the corner. */
 @Composable
 private fun ChronoCard(
     repo: Repo,
@@ -389,12 +413,11 @@ private fun ChronoCard(
     inks: TreeInks,
     state: ChronoState,
     l: Laid,
-    isBig: Boolean,
-    ee: Float,
     modifier: Modifier,
     w: Dp,
     h: Dp,
     zoom: (Double) -> Unit,
+    open: () -> Unit,
 ) {
     val c = LocalColors.current
     val g = l.group
@@ -409,11 +432,10 @@ private fun ChronoCard(
                     .background(c.surface, shape).border(1.dp, c.border, shape),
             )
         }
-        val scroll = rememberScrollState()
         val bg = c.bg
         Box(
-            Modifier.size(w, h).clip(shape).background(c.bg).border(1.dp, if (isBig) c.muted else c.border, shape)
-                .clickable(enabled = !isBig && n > 1) {
+            Modifier.size(w, h).clip(shape).background(c.bg).border(1.dp, c.border, shape)
+                .clickable(enabled = n > 1) {
                     // Flips to the stack's next commit, round to the newest again.
                     val k = (l.shown + 1) % n
                     state.pick(lead, k, repo.commits[g.rows[k]].id)
@@ -421,38 +443,27 @@ private fun ChronoCard(
         ) {
             Column(
                 Modifier.padding(start = 8.dp, end = 26.dp, top = 8.dp, bottom = 8.dp)
-                    .then(if (isBig) Modifier.verticalScroll(scroll) else Modifier)
                     .drawWithContent {
                         drawContent()
                         // Fades where the message runs on past the card.
-                        if (!isBig) {
-                            val f = 20.dp.toPx()
-                            drawRect(Brush.verticalGradient(listOf(bg.copy(alpha = 0f), bg), startY = size.height - f, endY = size.height), Offset(0f, size.height - f), Size(size.width, f))
-                        }
+                        val f = 20.dp.toPx()
+                        drawRect(Brush.verticalGradient(listOf(bg.copy(alpha = 0f), bg), startY = size.height - f, endY = size.height), Offset(0f, size.height - f), Size(size.width, f))
                     },
             ) {
-                if (isBig && ee > 0f) {
-                    StackList(repo, tree, inks, state, l, lead)
-                } else {
-                    CommitBody(pick(repo, tree, g.rows[l.shown], inks), subject = true, small = true)
-                }
+                CommitBody(pick(repo, tree, g.rows[l.shown], inks), subject = true, small = true)
             }
             Column(
                 Modifier.align(Alignment.TopEnd).padding(4.dp),
                 horizontalAlignment = Alignment.End,
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
-                if (n > 1 || isBig) {
+                if (n > 1) {
                     Text(
-                        if (isBig) "✕" else "⤢",
+                        "⤢",
                         color = c.muted,
                         fontSize = 14.sp,
-                        modifier = Modifier.clip(RoundedCornerShape(4.dp))
-                            .clickable { state.toggleBig(repo.slug, g.rows.map { repo.commits[it].id }, g.left) }
-                            .padding(horizontal = 4.dp),
+                        modifier = Modifier.clip(RoundedCornerShape(4.dp)).clickable(onClick = open).padding(horizontal = 4.dp),
                     )
-                }
-                if (n > 1 && !isBig) {
                     // Its place in the stack; tapped, it zooms in on the stack.
                     Text(
                         "${l.shown + 1}/$n",
@@ -464,42 +475,6 @@ private fun ChronoCard(
                             .padding(horizontal = 4.dp),
                     )
                 }
-            }
-        }
-    }
-}
-
-/** An opened stack: its commits newest first, the one it shows open in full, the rest a line each; a tap on one opens it. */
-@Composable
-private fun StackList(repo: Repo, tree: Tree, inks: TreeInks, state: ChronoState, l: Laid, lead: String) {
-    val c = LocalColors.current
-    val rows = l.group.rows
-    Text(
-        "${rows.size} commits · " + spanWords(
-            repo.commits[rows.last()].time.toDouble(),
-            repo.commits[rows.first()].time.toDouble(),
-            localOffset(),
-        ),
-        color = c.muted,
-        fontSize = 12.sp,
-        modifier = Modifier.padding(bottom = 6.dp),
-    )
-    for ((k, row) in rows.withIndex()) {
-        val commit = repo.commits[row]
-        if (k == l.shown) {
-            Box(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
-                CommitBody(pick(repo, tree, row, inks), subject = true, small = true)
-            }
-        } else {
-            Row(
-                Modifier.fillMaxWidth().clickable { state.pick(lead, k, commit.id) }.padding(vertical = 5.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(commit.id.take(7), color = Color(inks.node(tree, row)), fontFamily = FontFamily.Monospace, fontSize = 12.sp)
-                Spacer(Modifier.width(6.dp))
-                Text(commit.subject, color = c.text, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-                Spacer(Modifier.width(6.dp))
-                Text(ago(commit.time * 1000), color = c.muted, fontSize = 11.sp, maxLines = 1)
             }
         }
     }
@@ -522,13 +497,27 @@ fun RulerBar(state: ChronoState, strip: Dp) {
     val times = state.rows.filter { it.value.open }.keys.mapNotNull { state.repos[it] }
         .flatMap { r -> r.commits.map { it.time } }.sorted()
     val scale = state.scale(state.frame)
-    val h = (RULER + LAYOUTS) * t
+    val h = (RULER + INFO + LAYOUTS) * t
     Column(Modifier.fillMaxWidth().height(h).clipToBounds().background(c.bg).graphicsLayer { alpha = t }) {
         Canvas(Modifier.fillMaxWidth().height(RULER).chronoGestures(state)) {
             ruler(this, measurer, scale, times, strip.toPx(), c)
         }
-        // The layouts, about the middle of the strip.
         val stripPx = with(density) { strip.toPx() }
+        // What is in view: its span, a tick's step, and how many commits it holds.
+        val fullPx = with(density) { LocalConfiguration.current.screenWidthDp.dp.toPx() }
+        val from = scale.time(stripPx, 0f)
+        val to = scale.time(stripPx, fullPx)
+        val count = times.count { it >= from - 0.5 && it <= to + 0.5 }
+        val what = when (val sl = scale.slots) {
+            null -> "tick: " + TickUnit.of(scale.spp, with(density) { 64.dp.toPx() }).words()
+            else -> "card: " + if (sl.level == Level.EACH) "each commit" else sl.level.label
+        }
+        Row(Modifier.fillMaxWidth().height(INFO).padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(spanWords(from, to, localOffset()), color = c.text, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+            Spacer(Modifier.width(10.dp))
+            Text("$what · $count commit" + if (count == 1) "" else "s", color = c.muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        // The layouts, about the middle of the strip.
         Row(
             Modifier.fillMaxWidth().height(LAYOUTS).padding(horizontal = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -560,7 +549,7 @@ private fun ruler(d: DrawScope, measurer: TextMeasurer, scale: gitstat.core.Scal
     val offset = localOffset()
     val unit = TickUnit.of(scale.spp, 64.dp.toPx())
     val from = scale.time(strip, 0f)
-    val to = scale.time(strip, strip)
+    val to = scale.time(strip, full)
     fun xOf(time: Double) = scale.x(strip, time)
     val small = TextStyle(color = ink.copy(alpha = 0.85f), fontSize = 10.5.sp)
     val big = TextStyle(color = ink, fontSize = 11.sp, fontWeight = FontWeight.Bold)
@@ -570,7 +559,7 @@ private fun ruler(d: DrawScope, measurer: TextMeasurer, scale: gitstat.core.Scal
             constraints = if (max.isFinite()) Constraints(maxWidth = max.toInt()) else Constraints())
         drawText(l, topLeft = Offset(x, y))
     }
-    clipRectSafe(strip, h) {
+    clipRectSafe(full, h) {
         val slotted = scale.slotted()
         val tt = 1f - slotted
         if (tt > 0f) {
@@ -581,7 +570,7 @@ private fun ruler(d: DrawScope, measurer: TextMeasurer, scale: gitstat.core.Scal
                 for (day in first..minOf(last, first + 400)) {
                     if (weekday(day) != 0 && weekday(day) != 6) continue
                     val a = maxOf(xOf((day * 86_400 - offset).toDouble()), 0f)
-                    val b = minOf(xOf(((day + 1) * 86_400 - offset).toDouble()), strip)
+                    val b = minOf(xOf(((day + 1) * 86_400 - offset).toDouble()), full)
                     if (b > a) drawRect(ink.copy(alpha = 0.07f * tt), Offset(a, 0f), Size(b - a, h))
                 }
             }
@@ -590,16 +579,16 @@ private fun ruler(d: DrawScope, measurer: TextMeasurer, scale: gitstat.core.Scal
             val xs = coarse.map { xOf(it.first.toDouble()) }
             for ((i, tick) in coarse.withIndex()) {
                 val x = xs[i]
-                if (x in 0f..strip) drawLine(ink.copy(alpha = 0.22f * tt), Offset(x, 0f), Offset(x, h), 1f)
+                if (x in 0f..full) drawLine(ink.copy(alpha = 0.22f * tt), Offset(x, 0f), Offset(x, h), 1f)
                 val next = xs.getOrElse(i + 1) { Float.POSITIVE_INFINITY }
                 val at = minOf(maxOf(x + 4.dp.toPx(), 4.dp.toPx()), next - 4.dp.toPx() - 90.dp.toPx())
-                if (at > strip || next < 0f) continue
+                if (at > full || next < 0f) continue
                 text(tick.second, big.copy(color = ink.copy(alpha = tt)), at, 2.dp.toPx())
             }
             val foot = 30.dp.toPx()
             for ((time, label) in fine) {
                 val x = xOf(time.toDouble())
-                if (x < -60.dp.toPx() || x > strip) continue
+                if (x < -60.dp.toPx() || x > full) continue
                 drawLine(ink.copy(alpha = 0.5f * tt), Offset(x, foot - 4.dp.toPx()), Offset(x, foot), 1f)
                 text(label, small.copy(color = ink.copy(alpha = 0.85f * tt)), x + 3.dp.toPx(), 15.dp.toPx())
             }
@@ -613,7 +602,7 @@ private fun ruler(d: DrawScope, measurer: TextMeasurer, scale: gitstat.core.Scal
             val foot = 30.dp.toPx()
             for (start in slots.starts) {
                 val x = xOf(start)
-                if (x < -scale.slot || x > strip + scale.slot) continue
+                if (x < -scale.slot || x > full + scale.slot) continue
                 val (words, key, span) = slotWords(slots.level, start, offset)
                 if (lastKey != key) {
                     spans += (if (lastKey == null) -half else x - half) to span
@@ -625,7 +614,7 @@ private fun ruler(d: DrawScope, measurer: TextMeasurer, scale: gitstat.core.Scal
             for ((i, sp) in spans.withIndex()) {
                 if (sp.second.isEmpty()) continue
                 val next = spans.getOrNull(i + 1)?.first ?: Float.POSITIVE_INFINITY
-                if (next < 0f || sp.first > strip) continue
+                if (next < 0f || sp.first > full) continue
                 if (sp.first >= 0f) drawLine(ink.copy(alpha = 0.22f * slotted), Offset(sp.first, 0f), Offset(sp.first, h), 1f)
                 val at = minOf(maxOf(sp.first + 4.dp.toPx(), 4.dp.toPx()), next - 4.dp.toPx() - 120.dp.toPx())
                 text(sp.second, big.copy(color = ink.copy(alpha = slotted)), at, 2.dp.toPx())
@@ -633,12 +622,12 @@ private fun ruler(d: DrawScope, measurer: TextMeasurer, scale: gitstat.core.Scal
         }
         // Where the commits fall: how many in each few px, as bars along its foot.
         val bin = 3.dp.toPx()
-        val n = ceil(strip / bin).toInt().coerceAtLeast(1)
+        val n = ceil(full / bin).toInt().coerceAtLeast(1)
         val counts = IntArray(n)
         for (time in times) {
             if (time < from - 1 || time > to + 1) continue
             val x = xOf(time.toDouble())
-            if (x >= 0f && x < strip) counts[(x / bin).toInt().coerceAtMost(n - 1)]++
+            if (x >= 0f && x < full) counts[(x / bin).toInt().coerceAtMost(n - 1)]++
         }
         val most = (counts.maxOrNull() ?: 0).coerceAtLeast(1)
         val band = 11.dp.toPx()
@@ -650,21 +639,9 @@ private fun ruler(d: DrawScope, measurer: TextMeasurer, scale: gitstat.core.Scal
         }
         // Now, when it is in view.
         val x = xOf(System.currentTimeMillis() / 1000.0)
-        if (x in 0f..strip) drawLine(Color(0xFF4493F8).copy(alpha = 0.7f), Offset(x, 0f), Offset(x, h), 1.5f)
+        if (x in 0f..full) drawLine(Color(0xFF4493F8).copy(alpha = 0.7f), Offset(x, 0f), Offset(x, h), 1.5f)
     }
     drawLine(ink.copy(alpha = 0.2f), Offset(0f, h - 0.5f), Offset(full, h - 0.5f), 1f)
-    // Over the names: what is in view.
-    if (full - strip > 40.dp.toPx()) {
-        drawLine(ink.copy(alpha = 0.2f), Offset(strip, 0f), Offset(strip, h), 1f)
-        val count = times.count { it >= from - 0.5 && it <= to + 0.5 }
-        val max = full - strip - 16.dp.toPx()
-        text(spanWords(from, to, offset), big, strip + 8.dp.toPx(), 4.dp.toPx(), max)
-        val what = when (val s = scale.slots) {
-            null -> "tick: " + unit.words()
-            else -> "card: " + if (s.level == Level.EACH) "each commit" else s.level.label
-        }
-        text("$what · $count commit" + if (count == 1) "" else "s", small, strip + 8.dp.toPx(), 22.dp.toPx(), max)
-    }
 }
 
 private inline fun DrawScope.clipRectSafe(w: Float, h: Float, block: DrawScope.() -> Unit) {

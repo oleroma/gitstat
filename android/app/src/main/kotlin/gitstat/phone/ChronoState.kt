@@ -78,8 +78,11 @@ private data class Ruler(
 /** A change of layout: from which (null: in time), at what pan. */
 private data class Shift(val from: Level?, val pan: Double, val morph: Morph)
 
-/** A stack opened over its row: whose row, its commits newest first, its card's left edge as it opened. */
-data class Big(val slug: String, val ids: List<String>, val left: Float, val morph: Morph)
+/** A stack's column in the stack view: its commits newest first, and its card's left edge along the strip. */
+data class Pile(val ids: List<String>, val left: Float)
+
+/** The stack view: whose row, the stack opened and its neighbours open beside it, and its fading in or out. */
+data class Big(val slug: String, val main: Pile, val others: List<Pile>, val morph: Morph)
 
 @Stable
 class ChronoState {
@@ -337,16 +340,22 @@ class ChronoState {
 
     val pan: Double get() = ruler.pan
 
-    /** Opens the stack of [ids] (newest first) whose card's left edge is at [left] over [slug]'s row, or shuts the open one. */
-    fun toggleBig(slug: String, ids: List<String>, left: Float) {
+    /** Opens the stack [main] of [slug]'s row in the stack view, with [others] beside it; or shuts the open one. */
+    fun toggleBig(slug: String, main: Pile, others: List<Pile>) {
         val now = System.nanoTime()
         val b = big
-        big = if (b != null && b.slug == slug && b.ids.firstOrNull() == ids.firstOrNull()) {
-            b.copy(morph = Morph(!b.morph.open, b.morph.linear(now), now, EXPAND_NS))
+        big = if (b != null && b.morph.open) {
+            b.copy(morph = Morph(false, b.morph.linear(now), now, EXPAND_NS))
         } else {
-            Big(slug, ids, left, Morph(true, 0f, now, EXPAND_NS))
+            Big(slug, main, others, Morph(true, b?.morph?.linear(now) ?: 0f, now, EXPAND_NS))
         }
         changed()
+    }
+
+    /** The stack view shuts. */
+    fun shutBig() {
+        val b = big ?: return
+        if (b.morph.open) toggleBig(b.slug, b.main, b.others)
     }
 
     fun bigShut() {

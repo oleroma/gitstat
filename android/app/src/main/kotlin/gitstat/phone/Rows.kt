@@ -178,57 +178,65 @@ fun RowsView(
                         chrono.toggle(repo.slug, open = true)
                     }
                 }
-                Row(
-                    Modifier.horizontalScroll(scroll, flingBehavior = fling),
-                    verticalAlignment = Alignment.Top,
+                // The repo's icon, name and state, beside its newest commit.
+                val label: @Composable () -> Unit = {
+                Column(
+                    Modifier.width(NAME_W)
+                        .height(STRIP_H)
+                        .combinedClickable(onLongClick = { uri.openUri(repo.url) }) { onRepo(repo) }
+                        .padding(vertical = 6.dp),
+                    verticalArrangement = Arrangement.Center,
                 ) {
-                    if (timed) {
-                        ChronoStrip(repo, tree, chrono, treeW, STEP, STRIP_H, STRIP_LANES, STRIP_LANE, STRIP_DOT)
-                    } else {
-                        StripCanvas(repo, tree, treeW) { openChrono(it.commit.id) }
-                    }
-                    Spacer(Modifier.width(GAP))
-                    Column(
-                        Modifier.width(NAME_W)
-                            .height(STRIP_H)
-                            .combinedClickable(onLongClick = { uri.openUri(repo.url) }) { onRepo(repo) }
-                            .padding(vertical = 6.dp),
-                        verticalArrangement = Arrangement.Center,
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            RepoMark(repo, 20.dp)
-                            Spacer(Modifier.width(6.dp))
-                            Text(
-                                repo.name,
-                                color = c.text,
-                                fontSize = 14.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f, fill = false),
-                            )
-                        }
-                        val n = repo.hanging.size
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        RepoMark(repo, 20.dp)
+                        Spacer(Modifier.width(6.dp))
                         Text(
-                            if (repo.problem != null) "couldn't read" else if (n > 0) "$n not merged" else "all merged",
-                            color = if (n > 0) c.red else c.muted,
-                            fontSize = 11.sp,
+                            repo.name,
+                            color = c.text,
+                            fontSize = 14.sp,
                             maxLines = 1,
-                            // Under the name, past the icon.
-                            modifier = Modifier.padding(start = 26.dp),
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
                         )
                     }
-                    RepoFacts(
-                        repo,
-                        snap.login,
-                        compact = true,
-                        // Starts past the screen's edge margin, so none of it shows while the row rests.
-                        modifier = Modifier.width(infoW).padding(start = EDGE + 8.dp, end = EDGE),
+                    val n = repo.hanging.size
+                    Text(
+                        if (repo.problem != null) "couldn't read" else if (n > 0) "$n not merged" else "all merged",
+                        color = if (n > 0) c.red else c.muted,
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                        // Under the name, past the icon.
+                        modifier = Modifier.padding(start = 26.dp),
                     )
+                }
+                }
+                if (timed) {
+                    // Open, the strip runs the whole width and pans in time; the name rides just
+                    // past the newest commit, so it always marks where the timeline begins.
+                    ChronoStrip(repo, tree, chrono, treeW, w, STEP, STRIP_H, STRIP_LANES, STRIP_LANE, STRIP_DOT, GAP, label)
+                } else {
+                    Row(
+                        Modifier.horizontalScroll(scroll, flingBehavior = fling),
+                        verticalAlignment = Alignment.Top,
+                    ) {
+                        StripCanvas(repo, tree, treeW) { openChrono(it.commit.id) }
+                        Spacer(Modifier.width(GAP))
+                        label()
+                        RepoFacts(
+                            repo,
+                            snap.login,
+                            compact = true,
+                            // Starts past the screen's edge margin, so none of it shows while the row rests.
+                            modifier = Modifier.width(infoW).padding(start = EDGE + 8.dp, end = EDGE),
+                        )
+                    }
                 }
             }
             Box(Modifier.fillMaxWidth().padding(end = 12.dp).height(1.dp).background(c.border))
         }
     }
+    // An open stack, over the whole list.
+    StackView(chrono, trees, screenW)
     }
 }
 

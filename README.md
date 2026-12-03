@@ -531,8 +531,12 @@ aren't on the default branch yet, and green when everything is merged.
   strip to open it into its **chronology**: its dots glide to when their
   commits were made, on a time ruler at the top that every open row shares,
   and each commit's card hangs under the tree (cards too close together
-  stack; a card's tap shows the stack's next commit, its count zooms in, ⤢
-  opens the whole stack). Drag sideways to pan, pinch to zoom about the
+  stack; a card's tap shows the stack's next commit, its count zooms in).
+  ⤢ opens the stack as a deck over the list, as on the PC: the picked
+  commit in front with its whole card, the rest set back behind it; drag
+  up or down to flip through it, and grouped by day, week, month or year
+  its neighbours open beside it. The repo's name rides just past its
+  newest commit. Drag sideways to pan, pinch to zoom about the
   point between your fingers. Zoomed in past a second a card wide, each
   commit gets a slot of its own; the ruler's buttons lay the strip out in
   time or a card for each commit, day, week, month or year. A double tap
