@@ -229,9 +229,9 @@ private class Laid(val group: Group, val shown: Int)
  * [repo]'s row opened into its chronology, [width] wide: its tree on top, each dot gliding from
  * its even step to when its commit was made as the row opens; under it, on stems from their
  * dots, the cards of its commits, those too close together stacked behind the newest. A tap on
- * a dot puts its commit on top of its stack, a tap on a card flips to the stack's next commit,
- * a stack's count zooms in on it and its ⤢ opens it over the row. A double tap closes the row
- * the way it opened.
+ * a card flips to the stack's next commit,
+ * a stack's count zooms in on it and its ⤢ opens it as a deck. A tap on the tree closes the
+ * row the way it opened.
  */
 @Composable
 fun ChronoStrip(
@@ -300,8 +300,6 @@ fun ChronoStrip(
     val height = px.band + e * px.below
     val top = px.band + px.stem
     val shownRows = laid.map { it.group.rows[it.shown] }.toSet()
-    val tapXs by rememberUpdatedState(xs)
-    val tapLaid by rememberUpdatedState(laid)
 
     Box(
         Modifier.width(full)
@@ -309,18 +307,8 @@ fun ChronoStrip(
             .clipToBounds()
             .chronoGestures(state)
             .pointerInput(repo.slug) {
-                detectTapGestures(
-                    onDoubleTap = { state.toggle(repo.slug, open = false) },
-                    onTap = { at ->
-                        // On a dot: its commit goes on top of its stack.
-                        if (at.y > px.band) return@detectTapGestures
-                        val xs = tapXs
-                        val r = xs.indices.minByOrNull { abs(xs[it] - at.x) } ?: return@detectTapGestures
-                        if (abs(xs[r] - at.x) > 16.dp.toPx()) return@detectTapGestures
-                        val l = tapLaid.firstOrNull { r in it.group.rows } ?: return@detectTapGestures
-                        state.pick(repo.commits[l.group.rows[0]].id, l.group.rows.indexOf(r), repo.commits[r].id)
-                    },
-                )
+                // A tap on the tree closes the row the way it opened, as a tap on a closed strip opens it.
+                detectTapGestures { at -> if (at.y <= px.band) state.toggle(repo.slug, open = false) }
             },
     ) {
         Canvas(Modifier.fillMaxSize()) {

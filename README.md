@@ -541,7 +541,7 @@ aren't on the default branch yet, and green when everything is merged.
   above the ruler toggles the timeline and **side by side**, where each
   commit gets a slot of its own, or each hour, day, week, month or year
   one card (chosen beside the button; a pinch there goes finer or
-  coarser). A double tap closes the row.
+  coarser). A tap on its tree closes the row.
 - **The widget** lists a row per repo, red ones first, each with its dot,
   name and tree as a strip, newest commit on the right, as in the tray.
 - **In the background** it refreshes every 15 minutes while online and
