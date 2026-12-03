@@ -27,7 +27,8 @@ class GitHub(private val post: (query: String) -> String) {
 
     /** Reads everything; throws [GitHubException] when GitHub can't be read at all. */
     fun read(now: Long = System.currentTimeMillis()): Snapshot {
-        val (login, listed) = listRepos()
+        val (who, listed) = listRepos()
+        val (login, name) = who
         val repos = listed.chunked(BATCH).flatMap { batch ->
             try {
                 details(batch)
@@ -36,17 +37,20 @@ class GitHub(private val post: (query: String) -> String) {
                 batch.map { it.copy(problem = e.message) }
             }
         }
-        return Snapshot(login, now, repos)
+        return Snapshot(login, now, repos, name = name)
     }
 
-    private fun listRepos(): Pair<String, List<Repo>> {
+    /** The account's login and display name, and its repos. */
+    private fun listRepos(): Pair<Pair<String, String>, List<Repo>> {
         val repos = mutableListOf<Repo>()
         var login = ""
+        var name = ""
         var after: String? = null
         for (page in 0 until MAX_REPO_PAGES) {
             val data = ask(reposQuery(after))
             val viewer = data.obj("viewer")
             login = viewer.str("login") ?: login
+            name = viewer.str("name") ?: name
             val list = viewer.obj("repositories")
             for (n in list.arr("nodes")) {
                 val o = n as? JsonObject ?: continue
@@ -66,7 +70,7 @@ class GitHub(private val post: (query: String) -> String) {
             if (!info.bool("hasNextPage")) break
             after = info.str("endCursor") ?: break
         }
-        return login to repos
+        return (login to name) to repos
     }
 
     private fun details(batch: List<Repo>): List<Repo> {
@@ -124,7 +128,7 @@ class GitHub(private val post: (query: String) -> String) {
 
         fun reposQuery(after: String?): String {
             val cursor = if (after == null) "" else ",after:${quote(after)}"
-            return "query{viewer{login repositories(first:100$cursor," +
+            return "query{viewer{login name repositories(first:100$cursor," +
                 "ownerAffiliations:[OWNER,ORGANIZATION_MEMBER],isArchived:false," +
                 "orderBy:{field:PUSHED_AT,direction:DESC})" +
                 "{pageInfo{hasNextPage endCursor} " +

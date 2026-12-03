@@ -15,6 +15,8 @@ import androidx.glance.appwidget.updateAll
 import gitstat.core.CommitDetail
 import gitstat.core.GitHub
 import gitstat.core.GitHubException
+import gitstat.core.News
+import gitstat.core.news
 import gitstat.core.Repo
 import gitstat.core.Snapshot
 import kotlinx.coroutines.CancellationException
@@ -35,6 +37,8 @@ data class UiState(
     val problem: String? = null,
     val notify: Boolean = true,
     val rows: Boolean = false,
+    /** The kinds of news told ([gitstat.core.NewsKind] names). */
+    val newsOn: Set<String> = emptySet(),
 )
 
 /**
@@ -62,6 +66,7 @@ object Hub {
                 problem = store.problem,
                 notify = store.notify,
                 rows = store.rows,
+                newsOn = store.newsOn,
             )
             loaded = true
         }
@@ -80,7 +85,7 @@ object Hub {
                 val snap = withContext(Dispatchers.IO) { GitHub(GitHub.https(token)).read() }
                 withContext(Dispatchers.IO) { store.save(snap) }
                 _state.update { it.copy(snapshot = snap) }
-                if (store.notify) notifyRed(context, snap.newlyRed(before))
+                if (store.notify) tell(context, news(before, snap).filter { it.kind.name in store.newsOn })
                 null
             } catch (e: GitHubException) {
                 offline = e.offline
@@ -120,13 +125,18 @@ object Hub {
 
     suspend fun signOut(context: Context) {
         Store(context).forget()
-        _state.value = UiState(notify = Store(context).notify)
+        _state.value = Store(context).let { UiState(notify = it.notify, newsOn = it.newsOn) }
         runCatching { GitstatWidget().updateAll(context) }
     }
 
     fun setNotify(context: Context, on: Boolean) {
         Store(context).notify = on
         _state.update { it.copy(notify = on) }
+    }
+
+    fun setNews(context: Context, kinds: Set<String>) {
+        Store(context).newsOn = kinds
+        _state.update { it.copy(newsOn = kinds) }
     }
 
     fun setRows(context: Context, on: Boolean) {
@@ -154,8 +164,9 @@ object Hub {
         nm.createNotificationChannel(channel)
     }
 
-    private fun notifyRed(context: Context, repos: List<Repo>) {
-        if (repos.isEmpty()) return
+    /** Tells [items], one notification each, as the PC's notifications do. */
+    private fun tell(context: Context, items: List<News>) {
+        if (items.isEmpty()) return
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
             PackageManager.PERMISSION_GRANTED
@@ -169,19 +180,17 @@ object Hub {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
         val nm = NotificationManagerCompat.from(context)
-        for (repo in repos) {
-            val hanging = repo.hanging
-            val text = hanging.joinToString(", ") { "${it.name} (+${it.notInMain})" }
+        for (item in items) {
             val n = NotificationCompat.Builder(context, CHANNEL)
                 .setSmallIcon(R.drawable.ic_notify)
-                .setContentTitle("${repo.name}: ${branchCount(hanging.size)} not merged")
-                .setContentText(text)
-                .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+                .setContentTitle(item.title)
+                .setContentText(item.text)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(item.text))
                 .setContentIntent(open)
                 .setAutoCancel(true)
                 .build()
             try {
-                nm.notify(repo.slug.hashCode(), n)
+                nm.notify(item.key.hashCode(), n)
             } catch (e: SecurityException) {
                 return
             }

@@ -117,6 +117,8 @@ data class Snapshot(
     /** When it was read, in milliseconds since 1970. */
     val readAt: Long,
     val repos: List<Repo>,
+    /** The account's display name, as commits carry it: its own pushes aren't news. */
+    val name: String = "",
 ) {
     /** Red repos first, then the rest; most recently pushed first within each. */
     fun sorted(): List<Repo> = repos.sortedWith(

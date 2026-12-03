@@ -569,7 +569,10 @@ aren't on the default branch yet, and green when everything is merged.
   app's vertical view. A tap on the repo's icon and name at the top
   shows its health, as the app's header does, and ‹ goes back a step.
 - **In the background** it refreshes every 15 minutes while online and
-  notifies when a repo turns red, naming the branches that aren't merged.
+  notifies, as the PC does, of what ⋮ > Notifications picks: a repo turning
+  red (on by default), a pull request asking your review, one opened, one's
+  checks failing, a new branch, or new commits on any branch (your own don't
+  count). The first read after signing in tells nothing.
 
 ## Build from source
 

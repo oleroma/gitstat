@@ -167,6 +167,7 @@ private fun RepoScreen(state: UiState) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var menu by remember { mutableStateOf(false) }
+    var newsDialog by remember { mutableStateOf(false) }
     var sheet by remember { mutableStateOf<String?>(null) }
     var health by remember { mutableStateOf(false) }
     // The commit under the finger during a sweep.
@@ -198,15 +199,8 @@ private fun RepoScreen(state: UiState) {
             TextButton(onClick = { menu = true }) { Text("⋮", fontSize = 20.sp, color = c.text) }
             DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                 DropdownMenuItem(
-                    text = { Text(if (state.notify) "Turn notifications off" else "Turn notifications on") },
-                    onClick = {
-                        menu = false
-                        val on = !state.notify
-                        Hub.setNotify(context, on)
-                        if (on && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                            askNotify.launch(Manifest.permission.POST_NOTIFICATIONS)
-                        }
-                    },
+                    text = { Text("Notifications…") },
+                    onClick = { menu = false; newsDialog = true },
                 )
                 DropdownMenuItem(
                     text = { Text("Sign out") },
@@ -214,6 +208,21 @@ private fun RepoScreen(state: UiState) {
                 )
             }
         }
+    }
+
+    if (newsDialog) {
+        NewsDialog(
+            on = state.notify,
+            kinds = state.newsOn,
+            onAll = { on ->
+                Hub.setNotify(context, on)
+                if (on && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    askNotify.launch(Manifest.permission.POST_NOTIFICATIONS)
+                }
+            },
+            onKinds = { Hub.setNews(context, it) },
+            onClose = { newsDialog = false },
+        )
     }
 
     // Top right: the switch between one repo per screen and a row per repo, then the menu.

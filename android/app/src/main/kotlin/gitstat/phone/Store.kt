@@ -36,6 +36,12 @@ class Store(context: Context) {
         get() = prefs.getBoolean(KEY_NOTIFY, true)
         set(value) = prefs.edit { putBoolean(KEY_NOTIFY, value) }
 
+    /** Which kinds of news ([gitstat.core.NewsKind] names) are told, as the PC's notification switches. */
+    var newsOn: Set<String>
+        get() = prefs.getStringSet(KEY_NEWS, null)?.toSet()
+            ?: gitstat.core.NewsKind.entries.filter { it.onByDefault }.map { it.name }.toSet()
+        set(value) = prefs.edit { putStringSet(KEY_NEWS, value) }
+
     /** The horizontal view (a row per repo) instead of one repo per screen. */
     var rows: Boolean
         get() = prefs.getBoolean(KEY_ROWS, false)
@@ -74,6 +80,7 @@ class Store(context: Context) {
         const val KEY_NOTIFY = "notify"
         const val KEY_PROBLEM = "problem"
         const val KEY_ROWS = "rows"
+        const val KEY_NEWS = "news"
         const val KEY_TODO_HIDDEN = "todo_hidden"
     }
 }
