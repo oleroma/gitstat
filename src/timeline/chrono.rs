@@ -1310,7 +1310,7 @@ impl Timelines {
             depth: 0,
             open: false,
         };
-        let (stacks, gen) = match a {
+        let (stacks, changes) = match a {
             Axis::Panel => (&mut self.panel_stacks, &mut self.panel_stacks_gen),
             Axis::Table => (&mut self.table_stacks, &mut self.table_stacks_gen),
         };
@@ -1320,7 +1320,7 @@ impl Timelines {
         } else {
             stacks.insert(key);
         }
-        *gen += 1;
+        *changes += 1;
         let new = self.slots_for(a, base);
         let r = self.ruler_mut(a);
         let slot = r.slot;
