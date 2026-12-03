@@ -150,7 +150,9 @@ class GitHub(private val post: (query: String) -> String) {
                 append("compare(headRef:${quote(r.defaultBranch)}){aheadBy behindBy}}} ")
                 append("open:pullRequests(states:OPEN,first:$MAX_OPEN,")
                 append("orderBy:{field:UPDATED_AT,direction:DESC})")
-                append("{nodes{number title url isDraft headRefName isCrossRepository}} ")
+                append("{nodes{number title url isDraft headRefName isCrossRepository updatedAt author{login} ")
+                append("reviewDecision mergeable reviewRequests(first:20){nodes{requestedReviewer{...on User{login}}}} ")
+                append("commits(last:1){nodes{commit{statusCheckRollup{state}}}}}} ")
                 append("merged:pullRequests(states:MERGED,first:$MAX_MERGED,")
                 append("orderBy:{field:UPDATED_AT,direction:DESC})")
                 append("{nodes{headRefName headRefOid isCrossRepository}} ")
@@ -182,13 +184,16 @@ class GitHub(private val post: (query: String) -> String) {
         /** A GraphQL string literal: JSON's escaping is GraphQL's. */
         fun quote(s: String): String = JsonPrimitive(s).toString()
 
+        /** A status rollup's state as [Checks]. */
+        fun checksOf(state: String?): Checks = when (state) {
+            "SUCCESS" -> Checks.PASSING
+            "FAILURE", "ERROR" -> Checks.FAILING
+            "PENDING", "EXPECTED" -> Checks.PENDING
+            else -> Checks.NONE
+        }
+
         fun parseDetails(repo: Repo, o: JsonObject): Repo {
-            val checks = when (o.obj("defaultBranchRef").obj("target").obj("statusCheckRollup").str("state")) {
-                "SUCCESS" -> Checks.PASSING
-                "FAILURE", "ERROR" -> Checks.FAILING
-                "PENDING", "EXPECTED" -> Checks.PENDING
-                else -> Checks.NONE
-            }
+            val checks = checksOf(o.obj("defaultBranchRef").obj("target").obj("statusCheckRollup").str("state"))
             val open = o.obj("open").arr("nodes").mapNotNull { it as? JsonObject }
                 .filter { !it.bool("isCrossRepository") }
                 .mapNotNull { p ->
@@ -198,6 +203,22 @@ class GitHub(private val post: (query: String) -> String) {
                         url = p.str("url") ?: return@mapNotNull null,
                         draft = p.bool("isDraft"),
                         headBranch = p.str("headRefName") ?: "",
+                        author = p.obj("author").str("login") ?: "",
+                        updatedAt = p.str("updatedAt") ?: "",
+                        review = when (p.str("reviewDecision")) {
+                            "APPROVED" -> Review.APPROVED
+                            "CHANGES_REQUESTED" -> Review.CHANGES_REQUESTED
+                            "REVIEW_REQUIRED" -> Review.REQUIRED
+                            else -> Review.NONE
+                        }.name,
+                        reviewers = p.obj("reviewRequests").arr("nodes").mapNotNull {
+                            (it as? JsonObject)?.obj("requestedReviewer")?.str("login")
+                        },
+                        checks = checksOf(
+                            (p.obj("commits").arr("nodes").firstOrNull() as? JsonObject)
+                                ?.obj("commit")?.obj("statusCheckRollup")?.str("state"),
+                        ).name,
+                        conflicts = p.str("mergeable") == "CONFLICTING",
                     )
                 }
             val mergedTips = o.obj("merged").arr("nodes").mapNotNull { it as? JsonObject }
