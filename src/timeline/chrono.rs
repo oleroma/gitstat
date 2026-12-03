@@ -12,7 +12,7 @@ use gpui::{
     ParentElement, Pixels, ScrollWheelEvent, StatefulInteractiveElement, Styled, canvas, div,
     prelude::FluentBuilder, px,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -190,6 +190,7 @@ pub struct SlotRow {
 
 impl Slots {
     /// Slots each a start, oldest first, the newest at the end.
+    #[cfg(test)]
     pub fn even(level: Level, starts: Vec<f64>) -> Self {
         let n = starts.len();
         Self {
@@ -408,16 +409,17 @@ impl Scale {
         }
     }
 
-    /// Where the middle of the table's row of stacks `row` is, px down a
-    /// table whose time runs `len` px: on the way between two layouts,
-    /// between where each puts it (in time, where its interval starts).
-    pub fn row_y(&self, len: f32, row: &SlotRow) -> f32 {
+    /// Where the middle of the row (the panel's slot) of stacks `row` is
+    /// on a strip whose right end is at `right`: on the way between two
+    /// layouts, between where each puts it (in time, where its interval
+    /// starts).
+    pub fn row_x(&self, right: f32, row: &SlotRow) -> f32 {
         let place = |slots: Option<&Slots>, pan: f64| match slots {
             Some(s) if !s.rows.is_empty() => {
                 let back = s.place_of(row) as f64;
-                (TABLE_HEAD as f64 + (self.slot as f64) * (0.5 + back) - pan) as f32
+                ((right - self.slot / 2.0) as f64 + pan - self.slot as f64 * back) as f32
             }
-            _ => TABLE_HEAD + len - self.lay(None, pan, len, row.start),
+            _ => self.lay(None, pan, right, row.start),
         };
         let to = place(self.slots.as_deref(), self.pan);
         match &self.was {
@@ -427,6 +429,11 @@ impl Scale {
             }
             _ => to,
         }
+    }
+
+    /// [`Scale::row_x`] down a table whose time runs `len` px.
+    pub fn row_y(&self, len: f32, row: &SlotRow) -> f32 {
+        TABLE_HEAD + len - self.row_x(len, row)
     }
 
     /// How far it is laid out in slots: 0 in time, 1 in slots.
@@ -598,58 +605,41 @@ impl Timelines {
             .iter()
             .map(|(_, g)| (g.commits.len(), g.commits.first().map_or(0, |c| c.time)))
             .collect();
-        if a == Axis::Table {
-            // The stacks open change it too.
-            key.push((self.table_stacks_gen as usize, 0));
-        }
+        // The stacks open change it too.
+        key.push((self.stacks_of(a).1 as usize, 0));
         if let Some((k, s)) = layouts.borrow().get(&level)
             && *k == key
         {
             return s.clone();
         }
         let offset = local_offset();
-        let s = Arc::new(match a {
-            Axis::Panel => {
-                let mut starts: Vec<f64> = rows
-                    .iter()
-                    .flat_map(|(_, g)| {
-                        (0..g.commits.len()).map(|r| level.start(moment(g, r), offset))
-                    })
-                    .collect();
-                starts.sort_by(f64::total_cmp);
-                starts.dedup();
-                Slots::even(level, starts)
-            }
-            Axis::Table => {
-                let mut moments: Vec<f64> = rows
-                    .iter()
-                    .flat_map(|(_, g)| (0..g.commits.len()).map(|r| moment(g, r)))
-                    .collect();
-                moments.sort_by(|a, b| b.total_cmp(a));
-                let mut out = Vec::new();
-                self.stack_rows(level, &moments, 0, offset, &mut out);
-                // The rows holding commits, oldest first.
-                let mut leaves: Vec<(f64, usize)> = out
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, r)| !r.open)
-                    .map(|(k, r)| (r.start, k))
-                    .collect();
-                leaves.sort_by(|a, b| a.0.total_cmp(&b.0));
-                leaves.dedup_by(|a, b| a.0 == b.0);
-                Slots {
-                    level,
-                    starts: leaves.iter().map(|l| l.0).collect(),
-                    at: leaves.iter().map(|l| l.1 as f32).collect(),
-                    leaf: leaves.iter().map(|l| l.1).collect(),
-                    place: out
-                        .iter()
-                        .enumerate()
-                        .map(|(k, r)| ((r.level, r.start.to_bits()), k))
-                        .collect(),
-                    rows: out,
-                }
-            }
+        let mut moments: Vec<f64> = rows
+            .iter()
+            .flat_map(|(_, g)| (0..g.commits.len()).map(|r| moment(g, r)))
+            .collect();
+        moments.sort_by(|a, b| b.total_cmp(a));
+        let mut out = Vec::new();
+        self.stack_rows(a, level, &moments, 0, offset, &mut out);
+        // The rows holding commits, oldest first.
+        let mut leaves: Vec<(f64, usize)> = out
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| !r.open)
+            .map(|(k, r)| (r.start, k))
+            .collect();
+        leaves.sort_by(|a, b| a.0.total_cmp(&b.0));
+        leaves.dedup_by(|a, b| a.0 == b.0);
+        let s = Arc::new(Slots {
+            level,
+            starts: leaves.iter().map(|l| l.0).collect(),
+            at: leaves.iter().map(|l| l.1 as f32).collect(),
+            leaf: leaves.iter().map(|l| l.1).collect(),
+            place: out
+                .iter()
+                .enumerate()
+                .map(|(k, r)| ((r.level, r.start.to_bits()), k))
+                .collect(),
+            rows: out,
         });
         layouts.borrow_mut().insert(level, (key, s.clone()));
         s
@@ -1252,8 +1242,17 @@ impl Timelines {
     /// The table's rows of stacks at `level` for `moments` (newest
     /// first, all in the interval of the row over them), the open ones
     /// followed by the rows of the level under them.
+    /// The stacks open on axis `a`'s ruler, and a count of their changes.
+    fn stacks_of(&self, a: Axis) -> (&HashSet<(Level, i64)>, u64) {
+        match a {
+            Axis::Panel => (&self.chrono_stacks, self.chrono_stacks_gen),
+            Axis::Table => (&self.table_stacks, self.table_stacks_gen),
+        }
+    }
+
     fn stack_rows(
         &self,
+        a: Axis,
         level: Level,
         moments: &[f64],
         depth: u8,
@@ -1267,7 +1266,8 @@ impl Timelines {
             while j < moments.len() && level.start(moments[j], offset) == start {
                 j += 1;
             }
-            let open = inner(level).is_some() && self.table_stacks.contains(&(level, start as i64));
+            let open =
+                inner(level).is_some() && self.stacks_of(a).0.contains(&(level, start as i64));
             out.push(SlotRow {
                 level,
                 start,
@@ -1275,24 +1275,31 @@ impl Timelines {
                 open,
             });
             if let (true, Some(under)) = (open, inner(level)) {
-                self.stack_rows(under, &moments[i..j], depth + 1, offset, out);
+                self.stack_rows(a, under, &moments[i..j], depth + 1, offset, out);
             }
             i = j;
         }
     }
 
-    /// The table's row of stacks at `level` starting at `start` opens into
-    /// the stacks under it, or closes: it stays where it is, and the rows
-    /// under it glide to make room, or close up.
-    pub(super) fn toggle_stack(&mut self, level: Level, start: f64, cx: &mut Context<Self>) {
-        let Some(base) = self.table_ruler.level else {
+    /// The row (the panel's slot) of stacks at `level` starting at `start`
+    /// on axis `a`'s ruler opens into the stacks under it, or closes: it
+    /// stays where it is, and those past it glide to make room, or close
+    /// up.
+    pub(super) fn toggle_stack(
+        &mut self,
+        a: Axis,
+        level: Level,
+        start: f64,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(base) = self.ruler_of(a).level else {
             return;
         };
         if inner(level).is_none() {
             return;
         }
         let now = Instant::now();
-        let (shown, _) = self.scale_on(Axis::Table, now);
+        let (shown, _) = self.scale_on(a, now);
         let Some(old) = shown.slots.clone() else {
             return;
         };
@@ -1303,26 +1310,28 @@ impl Timelines {
             depth: 0,
             open: false,
         };
-        if self.table_stacks.remove(&key) {
+        let (stacks, gen) = match a {
+            Axis::Panel => (&mut self.chrono_stacks, &mut self.chrono_stacks_gen),
+            Axis::Table => (&mut self.table_stacks, &mut self.table_stacks_gen),
+        };
+        if stacks.remove(&key) {
             // What was open inside it closes with it.
-            let rank = |l: Level| TABLE_LEVELS.iter().position(|&x| x == l);
-            self.table_stacks
-                .retain(|&(l, t)| !(rank(l) < rank(level) && holds(&row, t as f64)));
+            stacks.retain(|&(l, t)| !((l as u8) < (level as u8) && holds(&row, t as f64)));
         } else {
-            self.table_stacks.insert(key);
+            stacks.insert(key);
         }
-        self.table_stacks_gen += 1;
-        let new = self.slots_for(Axis::Table, base);
-        let slot = self.table_ruler.slot;
-        let r = &mut self.table_ruler;
+        *gen += 1;
+        let new = self.slots_for(a, base);
+        let r = self.ruler_mut(a);
+        let slot = r.slot;
         r.settle(now);
         let pan = r.pan;
         // The row stays put.
-        if let (Some(a), Some(b)) = (
-            old.rows.iter().position(|x| same(x, &row)),
-            new.rows.iter().position(|x| same(x, &row)),
+        if let (Some(&i), Some(&j)) = (
+            old.place.get(&(level, start.to_bits())),
+            new.place.get(&(level, start.to_bits())),
         ) {
-            r.pan += (b as f64 - a as f64) * slot as f64;
+            r.pan += (j as f64 - i as f64) * slot as f64;
         }
         r.shift = Some(Shift {
             from: Some(old),
@@ -1334,9 +1343,18 @@ impl Timelines {
                 over: MORPH,
             },
         });
-        self.chrono_more(Axis::Table, cx);
+        self.chrono_more(a, cx);
         self.unhover();
         cx.notify();
+    }
+
+    /// The row of stacks (the panel's slot) at `back` slots from the newest
+    /// end of axis `a`'s ruler, side by side.
+    pub(super) fn stack_back(&self, a: Axis, back: f64) -> Option<SlotRow> {
+        let (s, _) = self.scale_on(a, Instant::now());
+        let slots = s.slots.as_ref()?;
+        let k = back.round();
+        (k >= 0.0).then(|| slots.rows.get(k as usize).copied()).flatten()
     }
 
     /// The tops of the stacks `g` makes in a column side by side on
@@ -1403,10 +1421,16 @@ impl Timelines {
     /// The table's row of stacks at window y `y`, side by side.
     pub(super) fn stack_at(&self, y: f32) -> Option<SlotRow> {
         let (s, _) = self.scale_on(Axis::Table, Instant::now());
-        let slots = s.slots.as_ref()?;
         let back = (y - self.table_at - TABLE_HEAD - s.slot / 2.0) as f64 + s.pan;
-        let k = (back / s.slot as f64).round();
-        (k >= 0.0).then(|| slots.rows.get(k as usize).copied()).flatten()
+        self.stack_back(Axis::Table, back / s.slot as f64)
+    }
+
+    /// The panel's slot of stacks whose words on the ruler are at `x` px
+    /// along its strips, side by side: they start at the slot's middle.
+    pub(super) fn slot_at(&self, x: f32) -> Option<SlotRow> {
+        let (s, _) = self.scale_on(Axis::Panel, Instant::now());
+        let back = (self.chrono_width - s.slot / 2.0 - x) as f64 + s.pan;
+        self.stack_back(Axis::Panel, (back / s.slot as f64).ceil())
     }
 
     /// The table's row of stacks commit `row` of `path` is in, side by
@@ -2741,16 +2765,19 @@ impl Timelines {
         // Grouped by day, week, month or year, its neighbours open with it,
         // each over its own slot, named by it.
         let level = t.ruler.level.filter(|&l| l != Level::Each);
+        let slots = level.map(|l| t.slots_for(Axis::Panel, l));
         let offset = local_offset();
-        let title = |ids: &[String]| match level {
-            Some(level) => {
+        // Named by the slot it is in, however deep in the slots open.
+        let title = |ids: &[String]| match (level, &slots) {
+            (Some(level), Some(slots)) => {
                 let time = ids
                     .first()
                     .and_then(|id| g.commits.iter().position(|c| &c.id == id))
                     .map_or(0.0, |r| moment(&g, r));
+                let level = slots.row_of(time).map_or(level, |r| r.level);
                 slot_words(level, level.start(time, offset), offset).0
             }
-            None => name.clone(),
+            _ => name.clone(),
         };
         let (main, mut moving_cols) = Self::stack_column(
             this,

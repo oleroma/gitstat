@@ -374,6 +374,9 @@ pub struct Timelines {
     /// count of their changes, for its layouts' keys.
     table_stacks: HashSet<(chrono::Level, i64)>,
     table_stacks_gen: u64,
+    /// The panel's open slots of stacks, as the table's.
+    chrono_stacks: HashSet<(chrono::Level, i64)>,
+    chrono_stacks_gen: u64,
 }
 
 /// A repo's strip in the panel ([`Timelines::strip`]).
@@ -469,6 +472,8 @@ impl Timelines {
             table_pivot: None,
             table_stacks: HashSet::new(),
             table_stacks_gen: 0,
+            chrono_stacks: HashSet::new(),
+            chrono_stacks_gen: 0,
         }
     }
 
@@ -1787,7 +1792,7 @@ impl Timelines {
             .child(modes)
             .children(levels);
         let colors = Colors::new(dark, p);
-        let (hover, wheel, placed) = (this.clone(), this.clone(), this.clone());
+        let (hover, wheel, placed, click) = (this.clone(), this.clone(), this.clone(), this.clone());
         let painter = canvas(
             move |bounds, window, cx| {
                 // Where its time runs, for the wheel to zoom about the
@@ -1834,6 +1839,22 @@ impl Timelines {
                         t.pan_by(Axis::Panel, if x != 0.0 { x } else { y }, cx);
                     } else {
                         t.zoom_at(y / (STEP * 3.0), e.position.x, cx);
+                    }
+                });
+            })
+            // Side by side, a click on a slot's words opens it into the
+            // slots under it, or closes it.
+            .on_mouse_down(gpui::MouseButton::Left, move |e, _, cx| {
+                click.update(cx, |t, cx| {
+                    if t.layout(Axis::Panel).is_none() {
+                        return;
+                    }
+                    let x = f32::from(e.position.x) - t.ruler_at.0;
+                    if let Some(r) = t.slot_at(x)
+                        && chrono::inner(r.level).is_some()
+                    {
+                        cx.stop_propagation();
+                        t.toggle_stack(Axis::Panel, r.level, r.start, cx);
                     }
                 });
             })
@@ -2824,31 +2845,91 @@ fn chrono_ruler(
             let half = chrono::SLOT / 2.0;
             let mut spans: Vec<(f32, String)> = Vec::new();
             let mut last_key = None;
-            for &start in &slots.starts {
-                let x = left + scale.x(strip, start);
-                // Only those in view are read: the first one's span holds
-                // at the left whenever it began.
-                if x < left - chrono::SLOT || x > right + chrono::SLOT {
+            // Each slot's words on a plate of the ruler's ground, so that
+            // slots coming out of a stack slide out from under the one
+            // holding them, and go back in under it.
+            let ground = if m.lit {
+                ink::over(colors.ruler.opacity(0.10 * m.t), colors.bg)
+            } else {
+                colors.bg
+            };
+            let toggled = scale
+                .was
+                .as_ref()
+                .filter(|w| w.e < 1.0)
+                .and_then(|w| Some((w.slots.as_ref()?, w.e)))
+                .filter(|(was, _)| was.level == slots.level);
+            let seen = |x: f32| x >= left - chrono::SLOT && x <= right + chrono::SLOT;
+            let mut words: Vec<(f32, f32, &chrono::SlotRow)> = Vec::new();
+            // Oldest first, for the spans. An open slot's own slots are to
+            // its left, in its span.
+            let mut lo = f32::INFINITY;
+            for r in slots.rows.iter().rev() {
+                let x = left + scale.row_x(strip, r);
+                lo = lo.min(x);
+                if !seen(x) {
+                    if r.depth == 0 {
+                        lo = f32::INFINITY;
+                    }
                     continue;
                 }
-                let (words, key, span) = chrono::slot_words(slots.level, start, offset);
-                if last_key != Some(key) {
-                    let at = if last_key.is_none() {
-                        left - half
-                    } else {
-                        x - half
-                    };
-                    last_key = Some(key);
-                    if !span.is_empty() {
-                        spans.push((at, span));
+                let depth = match toggled {
+                    Some((was, e)) if !was.place.contains_key(&(r.level, r.start.to_bits())) => {
+                        (r.depth as f32 - 1.0).max(0.0) + e
+                    }
+                    _ => r.depth as f32,
+                };
+                if r.depth == 0 {
+                    let (_, key, span) = chrono::slot_words(r.level, r.start, offset);
+                    if last_key != Some(key) {
+                        let at = if last_key.is_none() {
+                            left - half
+                        } else {
+                            lo - half
+                        };
+                        last_key = Some(key);
+                        if !span.is_empty() {
+                            spans.push((at, span));
+                        }
+                    }
+                    lo = f32::INFINITY;
+                }
+                words.push((x, depth, r));
+            }
+            if let Some((was, e)) = toggled {
+                for r in &was.rows {
+                    if slots.place.contains_key(&(r.level, r.start.to_bits())) {
+                        continue;
+                    }
+                    let x = left + scale.row_x(strip, r);
+                    if seen(x) {
+                        words.push((x, (r.depth as f32 - e).max(0.0), r));
                     }
                 }
+            }
+            // The deepest first, so each slot's words lie over those going
+            // into it.
+            words.sort_by(|a, b| b.1.total_cmp(&a.1));
+            for (x, _, r) in words {
                 let x = ink::pos(s, x, 1.0);
+                let open = r.open;
+                let look = if open { small.bold() } else { small };
+                let mut text = chrono::slot_words(r.level, r.start, offset).0;
+                if chrono::inner(r.level).is_some() {
+                    text = format!("{} {text}", if open { "▾" } else { "▸" });
+                }
+                window.paint_quad(fill(
+                    Bounds::new(
+                        point(px(x + 1.0), px(top + 15.0 * k)),
+                        size(px(chrono::SLOT - 4.0), px(16.0)),
+                    ),
+                    ground,
+                ));
                 ink::line(window, (x, foot - 5.0), (x, foot), 1.0, tick, None);
                 paint(
                     window,
-                    &words.into(),
-                    &small,
+                    &text.into(),
+                    &look,
                     (dev(x + 3.0), dev(top + 17.0 * k)),
                     13.0,
                     Some(dev(chrono::SLOT - 10.0)),

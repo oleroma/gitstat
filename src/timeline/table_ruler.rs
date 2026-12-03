@@ -364,7 +364,7 @@ impl Timelines {
                     if let Some(r) = t.stack_at(f32::from(e.position.y))
                         && chrono::inner(r.level).is_some()
                     {
-                        t.toggle_stack(r.level, r.start, cx);
+                        t.toggle_stack(Axis::Table, r.level, r.start, cx);
                     }
                 });
             })
