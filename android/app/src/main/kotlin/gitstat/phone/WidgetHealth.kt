@@ -57,10 +57,10 @@ fun HealthWidget(repo: Repo, dark: Boolean) {
     val amber = if (dark) Palette.amberDark else Palette.amberLight
     val border = if (dark) Color(0xFF3A3C42) else Color(0xFFDCDFE5)
     val tones = mapOf(Fate.MERGED to purple, Fate.IN_REVIEW to green, Fate.HANGING to red)
-    val widthDp = (size.width.value - 2 * MARGIN).coerceAtLeast(40f)
+    val widthDp = (size.width.value - 2 * WIDGET_MARGIN).coerceAtLeast(40f)
     fun open(url: String) = actionStartActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
 
-    LazyColumn(GlanceModifier.fillMaxSize().padding(start = MARGIN.dp, end = MARGIN.dp, top = 4.dp)) {
+    LazyColumn(GlanceModifier.fillMaxSize().padding(start = WIDGET_MARGIN.dp, end = WIDGET_MARGIN.dp, top = 4.dp)) {
         item { Heading("Pull requests") }
         if (h.prs.isEmpty()) item { Line("No open pull requests") }
         for (p in h.prs) {

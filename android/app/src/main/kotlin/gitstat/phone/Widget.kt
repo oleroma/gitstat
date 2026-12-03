@@ -99,7 +99,7 @@ private fun dot(h: Health) = when (h) {
 }
 
 /** The widget's side margin. */
-internal const val MARGIN = 16
+internal const val WIDGET_MARGIN = 16
 private const val ROW_DP = 30
 private const val NAME_DP = 110
 private const val STRIP_DP = 22
@@ -114,7 +114,7 @@ private fun WidgetBody(snap: Snapshot?, signedIn: Boolean, dark: Boolean, prefs:
 
     // A repo's view runs edge to edge, so an open row's ground spans the whole widget; its parts pad themselves.
     val edge = shown != null && signedIn
-    Column(GlanceModifier.fillMaxSize().background(bg).cornerRadius(16.dp).padding(horizontal = if (edge) 0.dp else MARGIN.dp, vertical = 14.dp).clickable(open)) {
+    Column(GlanceModifier.fillMaxSize().background(bg).cornerRadius(16.dp).padding(horizontal = if (edge) 0.dp else WIDGET_MARGIN.dp, vertical = 14.dp).clickable(open)) {
         if (shown != null && signedIn) {
             RepoView(shown, dark, prefs)
             return@Column
@@ -143,7 +143,7 @@ private fun RowsList(snap: Snapshot, dark: Boolean) {
     val density = context.resources.displayMetrics.density
     val inks = TreeInks(dark)
     val bgArgb = if (dark) 0xFF2B2D31.toInt() else 0xFFFFFFFF.toInt()
-    val stripDp = (size.width.value - 2 * MARGIN - NAME_DP - 8 - 16 - 6).coerceAtLeast(20f)
+    val stripDp = (size.width.value - 2 * WIDGET_MARGIN - NAME_DP - 8 - 16 - 6).coerceAtLeast(20f)
     // Strips are drawn at most 2 px per dp: sharp enough, and light on the launcher's memory.
     val scale = minOf(density, 2f)
     LazyColumn(GlanceModifier.fillMaxSize().padding(top = 4.dp)) {
@@ -210,7 +210,7 @@ private fun RepoView(repo: Repo, dark: Boolean, prefs: Preferences) {
     }
     val sliceDp = sliceWidthDp(tree)
     // About how many characters a line of message holds, for "…" (widget text can't ellipsize itself).
-    val perLine = ((LocalSize.current.width.value - 2 * MARGIN - sliceDp - 6) / 7.6f).toInt().coerceAtLeast(10)
+    val perLine = ((LocalSize.current.width.value - 2 * WIDGET_MARGIN - sliceDp - 6) / 7.6f).toInt().coerceAtLeast(10)
     val rows = minOf(repo.commits.size, tree.rows, MAX_COMMITS)
     val opened = prefs[OPEN_COMMITS] ?: emptySet()
     LazyColumn(GlanceModifier.fillMaxSize().padding(top = 2.dp)) {
@@ -220,7 +220,7 @@ private fun RepoView(repo: Repo, dark: Boolean, prefs: Preferences) {
             val toggle = actionRunCallback<ToggleCommit>(actionParametersOf(SlugKey to repo.slug, CommitKey to commit.id))
             // An open row stands out on a darker ground.
             val ground = if (open) GlanceModifier.background(openGround) else GlanceModifier
-            Row(GlanceModifier.fillMaxWidth().then(ground).clickable(toggle, R.drawable.widget_press).padding(horizontal = MARGIN.dp)) {
+            Row(GlanceModifier.fillMaxWidth().then(ground).clickable(toggle, R.drawable.widget_press).padding(horizontal = WIDGET_MARGIN.dp)) {
                 // The tree's slice for this row, and its lines carried on down past its message.
                 Column(GlanceModifier.width(sliceDp.dp).fillMaxHeight()) {
                     val slice = sliceBitmap(tree, r, inks, bgArgb, (sliceDp * scale).toInt(), (COMMIT_DP * scale).toInt(), scale, open = true, openAbove = r > 0)
@@ -297,7 +297,7 @@ private fun stableId(key: String): Long {
 /** The repo view's title row: ‹, then the repo's icon and name and how it stands. */
 @Composable
 private fun RepoHeader(repo: Repo, dark: Boolean, back: androidx.glance.action.Action, title: androidx.glance.action.Action) {
-    Row(GlanceModifier.fillMaxWidth().height(48.dp).padding(horizontal = MARGIN.dp), verticalAlignment = Alignment.CenterVertically) {
+    Row(GlanceModifier.fillMaxWidth().height(48.dp).padding(horizontal = WIDGET_MARGIN.dp), verticalAlignment = Alignment.CenterVertically) {
         Box(
             GlanceModifier.width(40.dp).height(36.dp).cornerRadius(8.dp).background(chip).clickable(back, R.drawable.widget_press),
             contentAlignment = Alignment.Center,
