@@ -546,11 +546,6 @@ aren't on the default branch yet, and green when everything is merged.
   coarser). A tap on its tree closes the row.
 - **The widget** lists a row per repo, red ones first, each with its dot,
   name and tree as a strip, newest commit on the right, as in the tray.
-  A tap on a row opens its timeline side by side, a slot for each
-  commit, hour, day, week, month or year as picked in the widget's
-  settings (⚙, or the launcher's widget settings); every open row lines
-  up on the same slots, and ‹ › page them through time together, since a
-  widget can't be swiped sideways. The title opens the app.
 - **In the background** it refreshes every 15 minutes while online and
   notifies when a repo turns red, naming the branches that aren't merged.
 
