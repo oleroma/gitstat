@@ -812,6 +812,7 @@ impl StatusView {
             WindowAppearance::Dark | WindowAppearance::VibrantDark
         );
         let filter_state = self.state.clone();
+        let esc_timelines = self.timelines.clone();
         let timelines = self.timelines.clone();
         let state = self.state.clone();
         let state = state.read(cx);
@@ -1067,7 +1068,13 @@ impl StatusView {
                     return;
                 }
                 if event.keystroke.key == "escape" {
-                    panel::dismiss(window, cx);
+                    // Esc first closes the chronology's levels, one a press.
+                    let level = esc_timelines
+                        .as_ref()
+                        .is_some_and(|t| t.update(cx, |t, cx| t.escape_panel(cx)));
+                    if !level {
+                        panel::dismiss(window, cx);
+                    }
                 }
             })
             .size_full()

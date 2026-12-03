@@ -353,6 +353,14 @@ pub struct Timelines {
     /// The commit the last stack opened around, and when: its card glows
     /// a moment, so the eye finds it in its finer stack.
     chrono_focus: Option<(String, Instant)>,
+    /// The stacks opened, in order, by axis and key, and the commit each
+    /// was opened around: Esc closes the last, and each folds back onto
+    /// its commit.
+    stack_trail: Vec<(
+        chrono::Axis,
+        (chrono::Level, i64),
+        Option<(PathBuf, String)>,
+    )>,
     /// Each deck's glide, by its stack's lead.
     chrono_glides: std::cell::RefCell<HashMap<String, chrono::Glide>>,
     /// The last press on an open row was a drag, not a click.
@@ -483,6 +491,7 @@ impl Timelines {
             chrono_dragged: false,
             maxed: None,
             chrono_focus: None,
+            stack_trail: Vec::new(),
             files: HashMap::new(),
             files_pending: HashSet::new(),
             chrono_glides: Default::default(),
@@ -1158,6 +1167,22 @@ impl Timelines {
             .ok();
         })
         .detach();
+    }
+
+    /// Esc in the panel: closes its chronology's last level opened, if
+    /// any is open.
+    pub fn escape_panel(&mut self, cx: &mut Context<Self>) -> bool {
+        self.escape_level(chrono::Axis::Panel, cx)
+    }
+
+    /// Esc in the window: closes its table's last level opened, if any is
+    /// open; else the maximised commit.
+    pub fn escape_table(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.maxed.take().is_some() {
+            cx.notify();
+            return true;
+        }
+        self.table_on() && self.escape_level(chrono::Axis::Table, cx)
     }
 
     fn commit_id(&self, path: &Path, row: usize) -> Option<String> {

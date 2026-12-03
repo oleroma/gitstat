@@ -145,7 +145,10 @@ tree: a double click on a stack (or a ruler's words) opens it, a double
 click on an open row's bar or name on the ruler closes it. A stack opens
 around the commit on its top: the finer stack holding it takes its place,
 with that commit still on top and its card glowing a moment, and the rest
-glide out around it. Weeks don't nest. Its rows take its place between
+glide out around it; that commit doesn't move at all. Closing a level (on
+the ruler, or **Esc**, which closes the last level opened, one a press)
+folds it back onto the commit it was opened around, again on top and held
+in place. In the window, Esc first closes a commit opened whole. Weeks don't nest. Its rows take its place between
 its neighbours, with no gap, under a bar on the ruler with its name at
 their head; a click on the bar or the name closes it. Side by side the
 wheel (with Ctrl too, on the ruler) only scrolls; only the level

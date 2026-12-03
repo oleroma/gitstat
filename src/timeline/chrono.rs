@@ -1447,6 +1447,44 @@ impl Timelines {
         self.toggle_stack_at(a, level, start, focus, cx);
     }
 
+    /// Esc: closes the level last opened on axis `a` that is still open,
+    /// folding back onto the commit it was opened around. False when none
+    /// is.
+    pub(super) fn escape_level(&mut self, a: Axis, cx: &mut Context<Self>) -> bool {
+        if self.layout(a).is_none() {
+            return false;
+        }
+        let (s, _) = self.scale_on(a, Instant::now());
+        let Some(slots) = s.slots else {
+            return false;
+        };
+        let open = |key: &(Level, i64)| {
+            slots
+                .place
+                .get(&(key.0, (key.1 as f64).to_bits()))
+                .and_then(|&k| slots.rows.get(k))
+                .is_some_and(|r| r.open)
+        };
+        while let Some(&(axis, key, _)) = self.stack_trail.iter().rev().find(|t| t.0 == a) {
+            if open(&key) {
+                self.toggle_stack_at(a, key.0, key.1 as f64, None, cx);
+                return true;
+            }
+            self.stack_trail.retain(|t| !(t.0 == axis && t.1 == key));
+        }
+        // Else the deepest open row, the newest first.
+        let Some(r) = slots
+            .opened
+            .iter()
+            .map(|&o| slots.rows[o])
+            .max_by_key(|r| r.depth)
+        else {
+            return false;
+        };
+        self.toggle_stack_at(a, r.level, r.start, None, cx);
+        true
+    }
+
     /// How strongly commit `id`'s card glows at `now`: the commit the
     /// last stack opened around, fading over [`FOCUS_GLOW`].
     pub(super) fn focus_glow(&self, id: &str, now: Instant) -> f32 {
@@ -1492,6 +1530,40 @@ impl Timelines {
         else {
             return;
         };
+        // Opened around a commit, it is kept to fold back onto it; closed,
+        // it folds back onto the commit it was opened around, and what
+        // was opened inside it is forgotten.
+        let mut focus = focus;
+        if row.open {
+            if focus.is_none() {
+                focus = self
+                    .stack_trail
+                    .iter()
+                    .rev()
+                    .find(|t| t.0 == a && t.1 == key)
+                    .and_then(|t| {
+                        let (path, id) = t.2.clone()?;
+                        let g = self.slots.get(&path)?.graph.as_deref()?;
+                        let r = g.commits.iter().position(|c| c.id == id)?;
+                        Some((path, id, moment(g, r)))
+                    });
+            }
+            self.stack_trail.retain(|t| {
+                !(t.0 == a
+                    && (t.1 == key || ((t.1.0 as u8) < (level as u8) && holds(&row, t.1.1 as f64))))
+            });
+        } else {
+            self.stack_trail.push((
+                a,
+                key,
+                focus.as_ref().map(|(p, id, _)| (p.clone(), id.clone())),
+            ));
+        }
+        if row.open
+            && let Some((_, id, _)) = &focus
+        {
+            self.chrono_focus = Some((id.clone(), now));
+        }
         let (stacks, changes) = match a {
             Axis::Panel => (&mut self.panel_stacks, &mut self.panel_stacks_gen),
             Axis::Table => (&mut self.table_stacks, &mut self.table_stacks_gen),
@@ -1511,19 +1583,21 @@ impl Timelines {
         let slot = r.slot;
         r.settle(now);
         let pan = r.pan;
-        // The row stays put; opened around the commit on its top, the
-        // finer row that holds it takes its place.
-        let to = focus
-            .as_ref()
-            .filter(|_| !row.open)
-            .and_then(|(_, _, time)| new.row_of(*time).copied())
-            .unwrap_or(row);
+        // The commit it opens around (or folds back onto) stays exactly
+        // where it is: opening, the finer row that holds it takes the
+        // row's place; closing, the row takes the place of the finer one
+        // that held it.
+        let (from, to) = match focus.as_ref().map(|f| f.2) {
+            Some(time) if row.open => (old.row_of(time).copied().unwrap_or(row), row),
+            Some(time) => (row, new.row_of(time).copied().unwrap_or(row)),
+            None => (row, row),
+        };
         if new.place.contains_key(&(to.level, to.start.to_bits())) {
-            let (i, j) = (old.place_of(&row), new.place_of(&to));
+            let (i, j) = (old.place_of(&from), new.place_of(&to));
             r.pan += (j as f64 - i as f64) * slot as f64;
         }
-        // And that commit stays on top of it.
-        if let Some((path, id, _)) = focus.filter(|_| !row.open && to != row)
+        // And that commit is on top of its stack.
+        if let Some((path, id, _)) = focus.filter(|_| from != to)
             && let Some(g) = self.slots.get(&path).and_then(|s| s.graph.clone())
         {
             let rows: Vec<usize> = (0..g.commits.len())

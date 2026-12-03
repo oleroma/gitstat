@@ -1156,6 +1156,7 @@ impl StatusView {
             WindowAppearance::Dark | WindowAppearance::VibrantDark
         );
         let filter_state = self.state.clone();
+        let esc_timelines = self.timelines.clone();
         let scene = self.window_scene(None, window, cx);
         div()
             .id("root")
@@ -1176,8 +1177,14 @@ impl StatusView {
                     cx.stop_propagation();
                     return;
                 }
-                if event.keystroke.key == "escape" && !crate::flip::flip_back(window, cx) {
-                    window.remove_window();
+                if event.keystroke.key == "escape" {
+                    // Esc first closes the table's levels, one a press.
+                    let level = esc_timelines
+                        .as_ref()
+                        .is_some_and(|t| t.update(cx, |t, cx| t.escape_table(cx)));
+                    if !level && !crate::flip::flip_back(window, cx) {
+                        window.remove_window();
+                    }
                 }
             })
             .size_full()
