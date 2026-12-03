@@ -1245,7 +1245,7 @@ impl Timelines {
     /// The stacks open on axis `a`'s ruler, and a count of their changes.
     fn stacks_of(&self, a: Axis) -> (&HashSet<(Level, i64)>, u64) {
         match a {
-            Axis::Panel => (&self.chrono_stacks, self.chrono_stacks_gen),
+            Axis::Panel => (&self.panel_stacks, self.panel_stacks_gen),
             Axis::Table => (&self.table_stacks, self.table_stacks_gen),
         }
     }
@@ -1311,7 +1311,7 @@ impl Timelines {
             open: false,
         };
         let (stacks, gen) = match a {
-            Axis::Panel => (&mut self.chrono_stacks, &mut self.chrono_stacks_gen),
+            Axis::Panel => (&mut self.panel_stacks, &mut self.panel_stacks_gen),
             Axis::Table => (&mut self.table_stacks, &mut self.table_stacks_gen),
         };
         if stacks.remove(&key) {

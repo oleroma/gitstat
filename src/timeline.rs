@@ -375,8 +375,8 @@ pub struct Timelines {
     table_stacks: HashSet<(chrono::Level, i64)>,
     table_stacks_gen: u64,
     /// The panel's open slots of stacks, as the table's.
-    chrono_stacks: HashSet<(chrono::Level, i64)>,
-    chrono_stacks_gen: u64,
+    panel_stacks: HashSet<(chrono::Level, i64)>,
+    panel_stacks_gen: u64,
 }
 
 /// A repo's strip in the panel ([`Timelines::strip`]).
@@ -472,8 +472,8 @@ impl Timelines {
             table_pivot: None,
             table_stacks: HashSet::new(),
             table_stacks_gen: 0,
-            chrono_stacks: HashSet::new(),
-            chrono_stacks_gen: 0,
+            panel_stacks: HashSet::new(),
+            panel_stacks_gen: 0,
         }
     }
 
