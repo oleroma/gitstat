@@ -20,7 +20,7 @@ exec 3>&1 >>"$LOG_FILE" 2>&1
 set -x
 
 FINISHED=0
-# Set by agent-build pc: the file its build window makes when Olex cancels the build there.
+# Set by open_build_window: the file its window makes when Olex cancels the run there.
 CANCEL_FILE=""
 cancelled() { [ -n "$CANCEL_FILE" ] && [ -f "$CANCEL_FILE" ]; }
 
@@ -56,7 +56,7 @@ next_step() {
     *:failed) echo "Read the log, explain to Olex, stop." ;;
     agent-start:other-agent) echo "Another feature holds the repo. If your task changes only files no build uses, run agent-start --continue <name>. Otherwise make no branch or edits: work out the task, ask Olex what you need, then whether to wait for that feature to merge or send the task to its thread." ;;
     *:checks-failed) echo "Fix it, commit (agent-commit), and run the same build or check again." ;;
-    *:cancelled) echo "Olex stopped the build in its window: wait for him." ;;
+    *:cancelled) echo "Olex stopped it in its window: wait for him." ;;
     *:other-build) echo "Tell Olex which build of which feature it would replace. If he says go on, build again with --replace." ;;
     *:workflow-change) echo "Olex tests pipeline changes himself: tell him what changed and how to test it, and don't run it. agent-merge accepts it without a build." ;;
     *:conflicts) echo "Resolve them, then run $SCRIPT_NAME again." ;;
@@ -80,8 +80,8 @@ finish() {
   shift
   if cancelled; then
     word=cancelled
-    set -- "Olex cancelled the build in its window."
-    status "🛑 Build cancelled."
+    set -- "Olex cancelled it in its window."
+    status "🛑 Cancelled."
   fi
   out="result: $word"
   if [ $# -gt 0 ]; then out="$out"$'\n'"$(printf '%s\n' "$@")"; fi
@@ -105,6 +105,7 @@ die() { finish failed "$@"; }
 on_exit() {
   local code=$?
   set +x
+  stop_light_helpers || true
   cleanup || true
   if [ "$FINISHED" = 0 ] && cancelled; then finish cancelled; fi
   if [ "$FINISHED" = 0 ]; then
@@ -466,7 +467,9 @@ run_hook() {
 # MSBuild, the C# compiler server), so a game or other work gets the CPU first and an idle PC
 # still builds at full speed. In light mode (LIGHT_FILE, set with agent-light while Olex games or
 # does other heavy work) it runs at "idle" priority on half the cores, with small Gradle and
-# Kotlin heaps: a separate small Gradle daemon, so the normal one is kept for full builds.
+# Kotlin heaps: a separate small Gradle daemon, so the normal one is kept for full builds. A light
+# run also stops the build daemons it started when it ends (stop_light_helpers), so none hold
+# memory while Olex games; full builds keep theirs running, to stay fast.
 LIGHT_FILE="$(dirname "$MAIN_REPO")/.build-light"
 pc_limits() {
   [ -z "${PC_LIMITS_SET:-}" ] || return 0
@@ -479,7 +482,8 @@ pc_limits() {
     [ "$half" -ge 1 ] || half=1
     export CARGO_BUILD_JOBS="$half"
     export GRADLE_OPTS="${GRADLE_OPTS:-} -Dorg.gradle.workers.max=$half -Dorg.gradle.jvmargs=-Xmx1536m -Dkotlin.daemon.jvm.options=-Xmx1g"
-    status "🪶 Light build: idle priority, $half of $(nproc 2>/dev/null || echo '?') cores, small memory. agent-light off for full builds."
+    status "🪶 Light build: idle priority, $half of $(nproc 2>/dev/null || echo '?') cores, small memory, daemons stopped after. agent-light off for full builds."
+    HELPERS_BEFORE=" $(helper_pids | tr '\n' ' ') "
   fi
   powershell.exe -NoProfile -NonInteractive -Command "
     (Get-Process -Id $(cat /proc/$$/winpid)).PriorityClass = '$class'
@@ -487,6 +491,71 @@ pc_limits() {
       Where-Object { \$_.CommandLine -match 'GradleDaemon|KotlinCompileDaemon|VBCSCompiler|/nodeMode:|-nodeMode:' } |
       ForEach-Object { try { (Get-Process -Id \$_.ProcessId -ErrorAction Stop).PriorityClass = '$class' } catch {} }
   " >/dev/null 2>&1 || echo "Couldn't lower the build's priority; it runs at normal priority."
+}
+
+# open_build_window <what> <output file>: on the PC, opens a Git Bash window in front that shows
+# this run's log and its hook's <output file> live (.agents/build-window), for a build or the full
+# checks (<what>: build or checks). Ctrl+C there makes CANCEL_FILE; watch_cancel then stops the
+# run, so its result is "cancelled". Nothing opens where there's no Git Bash.
+WATCHER=""
+open_build_window() {
+  CANCEL_FILE="$BUILD_DIR/.build-cancel"
+  rm -f "$CANCEL_FILE" "$2"
+  if [ -f /git-bash.exe ] && command -v cygpath >/dev/null 2>&1; then
+    cmd //c start "" "$(cygpath -w /git-bash.exe)" -c \
+      "bash '$(cygpath -m "$AGENTS_DIR/build-window")' '$(cygpath -m "$LOG_FILE")' '$(cygpath -m "$CANCEL_FILE")' '$(cygpath -m "$2")' $$ $1" ||
+      echo "Couldn't open the build window."
+  fi
+  trap 'exit 130' TERM
+  watch_cancel &
+  WATCHER=$!
+}
+stop_window_watch() { if [ -n "$WATCHER" ]; then kill "$WATCHER" 2>/dev/null || true; fi; }
+
+# watch_cancel: runs in the background during a PC run with a window. When Olex cancels there, it
+# ends this script (its TERM trap exits once the running step stops) and kills the running
+# steps with everything they started, so the result is "cancelled".
+watch_cancel() {
+  set +x
+  local me=$BASHPID
+  while [ ! -f "$CANCEL_FILE" ]; do sleep 1; done
+  kill -TERM $$ 2>/dev/null || true
+  stop_children $$ "$me"
+}
+
+# stop_children <pid> <pid to skip>: kills the child processes of <pid> and their trees,
+# Windows programs (Gradle, cargo) included. Cygwin's ps may put a status letter before the PID.
+stop_children() {
+  local pid winpid
+  ps | awk -v p="$1" -v s="$2" 'NR > 1 { o = ($1 ~ /^[0-9]+$/) ? 0 : 1
+      if ($(2 + o) == p && $(1 + o) != s) print $(1 + o), $(4 + o) }' |
+    while read -r pid winpid; do
+      stop_children "$pid" "$2"
+      taskkill //F //T //PID "$winpid" >/dev/null 2>&1 || kill -9 "$pid" 2>/dev/null || true
+    done
+}
+
+# The build daemons, by their command lines: Gradle, Kotlin, the C# compiler server and MSBuild nodes.
+HELPER_MATCH='GradleDaemon|KotlinCompileDaemon|VBCSCompiler|/nodeMode:|-nodeMode:'
+# helper_pids: the Windows PIDs of the build daemons running now, one per line.
+helper_pids() {
+  powershell.exe -NoProfile -NonInteractive -Command \
+    "Get-CimInstance Win32_Process | Where-Object { \$_.CommandLine -match '$HELPER_MATCH' } | ForEach-Object { \$_.ProcessId }" 2>/dev/null |
+    tr -d '\r'
+}
+# stop_light_helpers: at the end of a light run (pc_limits set HELPERS_BEFORE), stops the build
+# daemons that started during it, so they don't hold memory. Daemons that were already running,
+# such as Android Studio's, are left alone.
+HELPERS_BEFORE=""
+stop_light_helpers() {
+  [ -n "$HELPERS_BEFORE" ] || return 0
+  local pid n=0
+  while read -r pid; do
+    [ -n "$pid" ] && [[ "$HELPERS_BEFORE" != *" $pid "* ]] || continue
+    taskkill //F //PID "$pid" >/dev/null 2>&1 && n=$((n + 1))
+  done < <(helper_pids)
+  HELPERS_BEFORE=""
+  echo "Light run: stopped $n build daemons."
 }
 
 # ci_tail <run>: sets TAIL to the last 30 lines up to the first error of each failed job of CI run <run>.

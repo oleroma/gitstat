@@ -54,6 +54,9 @@ const RADIUS: f32 = 8.0;
 /// fonts' symbols is the colour emoji font's, a picture that takes no
 /// colour and can't fade.
 pub(super) const GEAR: &str = "\u{e713}";
+/// The clock with an arrow round it, in the title bar's font: the table
+/// laid out in time.
+const HISTORY: &str = "\u{e81c}";
 
 /// The font the title bar's glyphs come from: Windows 11's, else Windows
 /// 10's.
@@ -93,6 +96,8 @@ struct ColumnPart {
     title: Option<AnyElement>,
     glance: Option<AnyElement>,
     body: Option<AnyElement>,
+    /// How far its body is laid out in time, 0 to 1.
+    time: f32,
 }
 
 /// The big window as one element, as big as its window; or, in a flip,
@@ -107,11 +112,17 @@ pub(super) struct WindowScene {
     subline: SharedString,
     /// The health bar's counts, and whether a check runs.
     health: Option<([usize; 3], bool)>,
+    /// The button that lays the table out in time, and whether it is.
+    chrono: Option<AnyElement>,
+    chrono_on: bool,
     settings: Option<AnyElement>,
     refresh: Option<AnyElement>,
     refresh_words: SharedString,
     checking: bool,
     cells: Vec<CellPart>,
+    /// The time ruler at the table's left: how wide it is now, logical
+    /// px, and what draws it.
+    ruler: (f32, Option<AnyElement>),
     /// What shows in the table's place when there is no table.
     body: Option<AnyElement>,
     prs: Option<AnyElement>,
@@ -223,6 +234,7 @@ impl WindowScene {
             refresh: width(&self.refresh_words, SMALL, window),
             cells: specs,
             scroll: wanted,
+            ruler: self.ruler.0,
             prs: prs.as_ref().map(|(_, tall)| *tall),
             footer: footer.as_ref().map_or(0, |(_, tall)| *tall),
         });
@@ -351,6 +363,21 @@ impl WindowScene {
                 ));
             }
         }
+        if self.chrono_on {
+            parts.push(Part::fill(own.clone(), sh(h.chrono), p.hover).radii([6.0; 4]));
+        }
+        parts.push(
+            Part::words(
+                own.clone(),
+                sh(centred(h.chrono, GLYPH, s)),
+                HISTORY,
+                Look {
+                    family: Some(self.font),
+                    ..Look::new(GLYPH, if self.chrono_on { p.text } else { p.muted })
+                },
+            )
+            .centred(),
+        );
         let dim = |c: Hsla| if self.checking { c.opacity(0.6) } else { c };
         parts.push(Part::fill(own.clone(), sh(h.refresh), dim(p.button)).radii([6.0; 4]));
         parts.push(
@@ -389,7 +416,11 @@ impl WindowScene {
                     let path = &part.repo.path;
                     if let Some(ys) = &part.lines {
                         let tall = c.body.height() as f32 / s;
-                        for y in crate::timeline::row_lines(ys, tall, s) {
+                        // Laid out in time, the body is lifted behind its
+                        // header ([`Self::slots`]).
+                        let lift = (c.body.top - l.table.top) as f32 / s * part.time;
+                        let ys: Vec<f32> = ys.iter().map(|y| y - lift).collect();
+                        for y in crate::timeline::row_lines(&ys, tall, s) {
                             let r = Rect::new(
                                 c.body.left,
                                 c.body.top + y,
@@ -492,8 +523,14 @@ impl WindowScene {
         let (layout, at) = (&laid.layout, laid.at);
         // The top bar's.
         let mut top = Vec::new();
+        if let Some(slot) = self.chrono.take() {
+            top.push(put(slot, layout.header.chrono, at, s, alpha, window, cx));
+        }
         if let Some(slot) = self.settings.take() {
             top.push(put(slot, layout.header.settings, at, s, alpha, window, cx));
+        }
+        if let (Some(slot), Some(r)) = (self.ruler.1.take(), layout.ruler) {
+            top.push(put(slot, r, at, s, alpha, window, cx));
         }
         if let Some(slot) = self.refresh.take() {
             top.push(put(slot, layout.header.refresh, at, s, alpha, window, cx));
@@ -526,6 +563,30 @@ impl WindowScene {
                     }
                     (CellPart::Column(Some(part)), Some(c)) => {
                         if let Some(slot) = part.body.take() {
+                            // Laid out in time, its rows are placed from
+                            // the table's top, where the ruler's time
+                            // starts: the body is lifted that far behind
+                            // its header, which cuts it off, and on the
+                            // way there, as far as it has come.
+                            let slot = if part.time > 0.0 {
+                                let head = (c.body.top - layout.table.top) as f32 / s;
+                                div()
+                                    .relative()
+                                    .size_full()
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .left_0()
+                                            .right_0()
+                                            .bottom_0()
+                                            .top(px(-head * part.time))
+                                            .child(slot),
+                                    )
+                                    .into_any_element()
+                            } else {
+                                slot
+                            };
                             cells.push(put(slot, c.body, at, s, alpha, window, cx));
                         }
                         if let Some(slot) = part.title.take() {
@@ -910,6 +971,21 @@ impl StatusView {
                 .on_click(|_, _, cx| crate::settings::show(cx))
                 .into_any_element()
         });
+        // The table laid out in time: its button, and its ruler (none in
+        // a flip, which starts and ends with it in rows).
+        let chrono_on = timelines
+            .as_ref()
+            .is_some_and(|t| t.read(cx).table_chosen());
+        let chrono_slot = live.then(|| timelines.clone()).flatten().map(|t| {
+            hit("table-time", true, &p)
+                .rounded_md()
+                .on_click(move |_, _, cx| t.update(cx, |t, cx| t.toggle_table(cx)))
+                .into_any_element()
+        });
+        let ruler = match &timelines {
+            Some(t) if live => Timelines::table_ruler(t, &p, dark, cx),
+            _ => (0.0, None),
+        };
         let lighter = gpui::white().opacity(0.1);
         let refresh_slot = live.then(|| {
             div()
@@ -949,7 +1025,7 @@ impl StatusView {
                 let view = match staged {
                     Some((r, _)) => r.width(),
                     None => (f32::from(window.viewport_size().width) * s).round() as i32,
-                };
+                } - place::px(ruler.0, s);
                 let max = (edges.last().copied().unwrap_or(0) - view).max(0);
                 let mut scroll = (-f32::from(table.offset().x) * s).round() as i32;
                 // The asked-for column, wholly in sight.
@@ -989,6 +1065,7 @@ impl StatusView {
                                 title: live.then_some(c.title),
                                 glance: c.glance,
                                 body: Some(c.body),
+                                time: c.time,
                             })
                         })),
                     });
@@ -1045,6 +1122,8 @@ impl StatusView {
             headline_color,
             subline: subline.into(),
             health,
+            chrono: chrono_slot,
+            chrono_on,
             settings,
             refresh: refresh_slot,
             refresh_words: if sweeping {
@@ -1055,6 +1134,7 @@ impl StatusView {
             .into(),
             checking: sweeping,
             cells,
+            ruler,
             body,
             prs: prs_block(state, Mode::Window, &p, cx),
             footer: Some(footer(state, &p)),
@@ -1076,6 +1156,7 @@ impl StatusView {
             WindowAppearance::Dark | WindowAppearance::VibrantDark
         );
         let filter_state = self.state.clone();
+        let esc_timelines = self.timelines.clone();
         let scene = self.window_scene(None, window, cx);
         div()
             .id("root")
@@ -1096,8 +1177,14 @@ impl StatusView {
                     cx.stop_propagation();
                     return;
                 }
-                if event.keystroke.key == "escape" && !crate::flip::flip_back(window, cx) {
-                    window.remove_window();
+                if event.keystroke.key == "escape" {
+                    // Esc first closes the table's levels, one a press.
+                    let level = esc_timelines
+                        .as_ref()
+                        .is_some_and(|t| t.update(cx, |t, cx| t.escape_table(cx)));
+                    if !level && !crate::flip::flip_back(window, cx) {
+                        window.remove_window();
+                    }
                 }
             })
             .size_full()

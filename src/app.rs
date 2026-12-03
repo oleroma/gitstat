@@ -45,6 +45,8 @@ struct Shared {
     icons: folder_icons::Worker,
     /// Reads pull requests from GitHub; never writes anything.
     github: crate::github::Poller,
+    /// The panel's order of repos, as last sent to the monitors.
+    order: Vec<PathBuf>,
     /// The "couldn't save config.json" notice was shown this session.
     save_notice_shown: bool,
     /// The folder-icon consent box is open.
@@ -81,6 +83,7 @@ fn sync_monitors(cx: &mut App) {
     cx.update_global::<Shared, _>(|shared, _| {
         while shared.monitors.len() < want {
             let m = shared.start_monitor(shared.monitors.len(), config.clone());
+            m.send(Command::Order(shared.order.clone()));
             shared.monitors.push(m);
         }
         // Dropping a monitor shuts it down.
@@ -190,6 +193,7 @@ pub fn run(config_file: PathBuf, self_test: Option<PathBuf>) {
             config_file: config_file.clone(),
             icons,
             github,
+            order: Vec::new(),
             save_notice_shown: false,
             consent_pending: false,
             update_error_shown: false,
@@ -388,6 +392,13 @@ fn handle_batch(batch: Vec<Input>, cx: &mut App) -> bool {
     }
     if changed || checked {
         state.update(cx, |_, cx| cx.notify());
+        // Checks and fetches go from the top of the panel down.
+        let order = state.read(cx).panel_order();
+        let shared = cx.global_mut::<Shared>();
+        if shared.order != order {
+            shared.order = order.clone();
+            shared.send_monitors(Command::Order(order));
+        }
     }
     // An icon.svg change alone changes nothing on screen.
     if changed || icons_stale {

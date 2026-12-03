@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # Light builds, for when Olex games or does other heavy work on the PC: every PC build and check,
-# in every repo, runs at idle priority on half the cores with small memory until he turns it off
-# (lib.sh pc_limits). Full builds still run at below normal priority, so the PC stays usable.
+# in every repo, runs at idle priority on half the cores with small memory, and stops its build
+# daemons when it ends, until he turns it off (lib.sh pc_limits). Full builds still run at below
+# normal priority, so the PC stays usable.
 # Usage, on the PC: .agents/agent-light on | off | status
 source "$(dirname "$0")/lib.sh"
 case "${1:-status}" in
-  on) : >"$LIGHT_FILE"; status "🪶 Light builds on: idle priority, half the cores, small memory." ;;
+  on) : >"$LIGHT_FILE"; status "🪶 Light builds on: idle priority, half the cores, small memory, no daemons left running." ;;
   off) rm -f "$LIGHT_FILE"; status "🏎️ Full builds on: below normal priority, every core." ;;
   status) ;;
   *) die "Usage: agent-light on | off | status" ;;

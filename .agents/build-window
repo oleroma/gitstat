@@ -1,19 +1,20 @@
 #!/usr/bin/env bash
-# Runs in the build window that agent-build pc opens on the PC: shows the build's log and the
-# build hook's output live. Ctrl+C here cancels the build (agent-build sees the cancel file and
-# stops its steps). The window closes 10 s after the build ends.
-# Usage: build-window <log file> <cancel file> <build output file> <build PID>
+# Runs in the window that agent-build pc and agent-check pc open on the PC (lib.sh
+# open_build_window): shows the run's log and its hook's output live. Ctrl+C here cancels the run
+# (the script sees the cancel file and stops its steps). The window closes 10 s after it ends.
+# Usage: build-window <log file> <cancel file> <output file> <PID> [build|checks]
 log="$1"
 cancel="$2"
 out="$3"
 pid="$4"
-printf '\e]0;Build: %s\a' "$(basename "$(dirname "$(dirname "$(dirname "$log")")")")"
-echo "Ctrl+C cancels the build."
+what="${5:-build}"
+printf '\e]0;%s: %s\a' "${what^}" "$(basename "$(dirname "$(dirname "$(dirname "$log")")")")"
+echo "Ctrl+C cancels the $what."
 echo
-trap 'touch "$cancel"; echo; echo "Cancelling the build..."' INT
+trap 'touch "$cancel"; echo; echo "Cancelling the $what..."' INT
 tail -q -n +1 -F "$log" "$out" 2>/dev/null &
 tail_pid=$!
-# The build is over once its process is gone.
+# The run is over once its process is gone.
 while kill -0 "$pid" 2>/dev/null; do sleep 1; done
 sleep 1
 kill "$tail_pid" 2>/dev/null

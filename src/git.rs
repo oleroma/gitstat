@@ -85,7 +85,11 @@ impl RepoStatus {
             error: self.error.as_deref(),
             operation: self.operation.as_deref(),
             detached: self.detached.as_deref(),
-            unpushed: self.unpushed_branches.iter().map(|(n, _)| n.as_str()).collect(),
+            unpushed: self
+                .unpushed_branches
+                .iter()
+                .map(|(n, _)| n.as_str())
+                .collect(),
             stashes: self.stashes,
         }
     }
@@ -1183,7 +1187,8 @@ mod tests {
     #[test]
     fn labels_the_shared_spec_cases() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("spec/status/labels.json");
-        let mut cases: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let mut cases: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         let bless = std::env::var_os("GITSTAT_BLESS").is_some();
         for case in cases.as_array_mut().unwrap() {
             let s = &case["status"];
@@ -1202,13 +1207,23 @@ mod tests {
                     .as_array()
                     .unwrap()
                     .iter()
-                    .map(|u| (u[0].as_str().unwrap().to_string(), u[1].as_u64().unwrap() as u32))
+                    .map(|u| {
+                        (
+                            u[0].as_str().unwrap().to_string(),
+                            u[1].as_u64().unwrap() as u32,
+                        )
+                    })
                     .collect(),
                 stashes: n("stashes"),
                 ..RepoStatus::default()
             };
             let tone = crate::icon::FolderState::of(&status).tone();
-            assert_eq!(status.state().tone().name(), tone.name(), "{}", case["about"]);
+            assert_eq!(
+                status.state().tone().name(),
+                tone.name(),
+                "{}",
+                case["about"]
+            );
             let got = serde_json::json!({
                 "label": status.label(),
                 "synced": status.is_synced(),
