@@ -12,9 +12,9 @@
 //! and painted between the picture's fills and its words.
 
 use super::{
-    Palette, StatusView, filter_key, fold, mode_text, prs_block, refresh, remote_problem_row, rim,
-    Chips, rim_width, section_color, section_text, section_tint, status_color, tip, title_bar, titles,
-    tone_counts,
+    Chips, Palette, StatusView, filter_key, fold, mode_text, prs_block, refresh,
+    remote_problem_row, rim, rim_width, section_color, section_text, section_tint, status_color,
+    tip, title_bar, titles, tone_counts,
 };
 use crate::config::Section;
 use crate::git::RepoStatus;
@@ -66,6 +66,10 @@ struct RowPart {
     /// Its tree, and where the mouse finds its label.
     graph: Option<AnyElement>,
     label: Option<AnyElement>,
+    /// Logical px its chronology's ruler takes above its tree, and its
+    /// cards below it.
+    ruler: f32,
+    below: f32,
 }
 
 /// The panel as one element, as big as its window: it draws itself where
@@ -83,7 +87,20 @@ pub(super) struct PanelScene {
     tail: Vec<AnyElement>,
     footer: Option<AnyElement>,
     scroll: ScrollHandle,
+    /// Its inner edge, which a drag resizes it by, and whether that is
+    /// its left one.
+    edge: Option<(AnyElement, bool)>,
+    /// The edge between its trees and its labels, which a drag moves.
+    split: Option<AnyElement>,
+    /// The time ruler under its top bar while rows are open into their
+    /// chronology: how tall, logical px, and what draws it.
+    ruler: (f32, Option<AnyElement>),
+    /// An open stack, over the whole list.
+    stack: Option<AnyElement>,
 }
+
+/// How wide the panel's inner edge is held, logical px.
+const EDGE_GRIP: f32 = 6.0;
 
 /// The panel laid out for this frame.
 pub(super) struct Laid {
@@ -238,6 +255,8 @@ impl PanelScene {
                             checkout: width(&row.checkout, TINY, window),
                             status: width(&row.status, TINY, window),
                             edge: !row.repo.is_synced() && !row.repo.remote_only,
+                            ruler: row.ruler,
+                            below: row.below,
                         })
                         .collect()
                 }),
@@ -265,6 +284,8 @@ impl PanelScene {
             tail: tail_heights,
             footer: footer.as_ref().map(|(_, h)| *h),
             scroll: wanted,
+            label: panel::label_width(cx),
+            ruler: self.ruler.0,
         });
         // Scrolled past its end (rows went, a section folded): back to it.
         if layout.scroll != wanted {
@@ -486,7 +507,7 @@ impl PanelScene {
         let mut out = Vec::new();
         for sec in self.sections.iter().filter(|sec| sec.open) {
             for (part, row) in sec.rows.iter().zip(&mut rows) {
-                let r = row.strip;
+                let r = row.band;
                 out.push((
                     part.repo.path.clone(),
                     part.repo.dirty,
@@ -514,6 +535,35 @@ impl PanelScene {
             if let Some(slot) = button.slot.take() {
                 top.push(put(slot, *r, at, s, alpha, window, cx));
             }
+        }
+        if let Some((slot, left)) = self.edge.take() {
+            let (w, h) = layout.size;
+            let grip = place::px(EDGE_GRIP, s);
+            let r = if left {
+                Rect::new(0, 0, grip, h)
+            } else {
+                Rect::new(w - grip, 0, w, h)
+            };
+            top.push(put(slot, r, at, s, alpha, window, cx));
+        }
+        if let (Some(slot), Some(r)) = (self.ruler.1.take(), layout.ruler) {
+            top.push(put(slot, r, at, s, alpha, window, cx));
+        }
+        if let Some(slot) = self.stack.take() {
+            top.push(put(slot, layout.list, at, s, alpha, window, cx));
+        }
+        if let Some(slot) = self.split.take()
+            && let Some(row) = layout.rows.first()
+        {
+            let grip = place::px(EDGE_GRIP, s);
+            let x = row.label.left;
+            let r = Rect::new(
+                x - grip / 2,
+                layout.list.top,
+                x + grip / 2,
+                layout.list.bottom,
+            );
+            top.push(put(slot, r, at, s, alpha, window, cx));
         }
 
         // The list's, cut to the list: its own hitbox first, so theirs
@@ -883,6 +933,8 @@ impl StatusView {
                                     status: strip.status.into(),
                                     graph: Some(strip.graph),
                                     label: Some(strip.label),
+                                    ruler: strip.ruler,
+                                    below: strip.below,
                                 }
                             }
                             // Before the app is up: the words alone.
@@ -893,6 +945,8 @@ impl StatusView {
                                 status: s.label().into(),
                                 graph: None,
                                 label: None,
+                                ruler: 0.0,
+                                below: 0.0,
                             },
                         }
                     })
@@ -958,6 +1012,37 @@ impl StatusView {
             tail,
             footer: Some(footer(state, &p)),
             scroll: self.list.clone(),
+            edge: (!staged).then(|| {
+                let grip = div()
+                    .id("panel-edge")
+                    .size_full()
+                    .cursor(gpui::CursorStyle::ResizeLeftRight)
+                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                        panel::begin_resize(cx);
+                    })
+                    .into_any_element();
+                (grip, panel::resizes_left(cx))
+            }),
+            ruler: match &timelines {
+                Some(t) if !staged => Timelines::ruler_bar(t, &p, dark, cx),
+                _ => (0.0, None),
+            },
+            stack: match &timelines {
+                Some(t) if !staged => Timelines::stack_view(t, &p, dark, cx),
+                _ => None,
+            },
+            split: (!staged).then(|| {
+                div()
+                    .id("panel-split")
+                    .size_full()
+                    .cursor(gpui::CursorStyle::ResizeLeftRight)
+                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                        panel::begin_split(cx);
+                    })
+                    .into_any_element()
+            }),
         };
         div()
             .id("root")
@@ -972,6 +1057,18 @@ impl StatusView {
                 d
             })
             .track_focus(&self.focus)
+            // The panel's edge, held, follows the mouse anywhere.
+            .on_mouse_move(|_, window, cx| {
+                if panel::resizing(cx) && panel::drag_resize(cx)
+                    || panel::splitting(cx) && panel::drag_split(cx)
+                {
+                    window.refresh();
+                }
+            })
+            .on_mouse_up(gpui::MouseButton::Left, |_, _, cx| {
+                panel::end_resize(cx);
+                panel::end_split(cx);
+            })
             .key_context("StatusView")
             .on_key_down(move |event, window, cx| {
                 if filter_key(&filter_state, event, super::Mode::Panel, window, cx) {
