@@ -548,8 +548,9 @@ impl Timelines {
         // Every tree loads, and reloads after each check, in the
         // background, so the panel and the window open with them all
         // drawn. GitHub-only repos only while their section is open: their
-        // history is fetched from GitHub.
-        let mut wanted: Vec<PathBuf> = s.statuses.iter().map(|s| s.path.clone()).collect();
+        // history is fetched from GitHub. From the top of the panel down,
+        // so what shows first is drawn first.
+        let mut wanted: Vec<PathBuf> = s.panel_order();
         if !s.folded(crate::config::Section::GithubOnly) {
             wanted.extend(s.remote_statuses.iter().map(|s| s.path.clone()));
         }

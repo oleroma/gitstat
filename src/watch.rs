@@ -524,9 +524,16 @@ pub struct Debouncer {
     /// Each repo's common dir, folded: repos sharing one share
     /// `refs/remotes`, and two fetches there race for the ref locks.
     groups: HashMap<PathBuf, String>,
+    /// Each repo's place in the panel, top first (see [`Debouncer::due`]).
+    order: HashMap<PathBuf, usize>,
 }
 
 impl Debouncer {
+    /// The repos in the order the panel lists them.
+    pub fn set_order(&mut self, order: &[PathBuf]) {
+        self.order = order.iter().enumerate().map(|(i, p)| (p.clone(), i)).collect();
+    }
+
     pub fn on_event(&mut self, repo: &Path, class: Class, now: Instant) {
         let quiet = match class {
             Class::GitMeta | Class::RemoteRefs => QUIET_META,
@@ -652,7 +659,12 @@ impl Debouncer {
                 Some((at, path, slot))
             })
             .collect();
-        ready.sort_by_key(|&(at, path, _)| (at, path));
+        // Local checks first, as they need no network and show at once,
+        // then from the top of the panel down.
+        ready.sort_by_key(|&(at, path, slot)| {
+            let rank = self.order.get(path).copied().unwrap_or(usize::MAX);
+            (slot.pending, rank, at, path)
+        });
         let mut picked: Vec<PathBuf> = Vec::new();
         for (_, path, slot) in ready {
             if picked.len() == free_slots {
@@ -1461,6 +1473,26 @@ mod tests {
             d.finished(repo, at);
         }
         due
+    }
+
+    #[test]
+    fn local_checks_first_then_the_panel_order() {
+        let t = Instant::now();
+        let mut d = Debouncer::default();
+        let (a, b, c) = (
+            PathBuf::from("/dev/a"),
+            PathBuf::from("/dev/b"),
+            PathBuf::from("/dev/c"),
+        );
+        d.set_order(&[c.clone(), a.clone(), b.clone()]);
+        d.request(&a, Need::Fetch, t);
+        d.request(&b, Need::Local, t);
+        d.request(&c, Need::Fetch, t);
+        assert_eq!(
+            d.due(t, 2),
+            vec![(b.clone(), Need::Local), (c.clone(), Need::Fetch)]
+        );
+        assert_eq!(d.due(t, 6), vec![(a, Need::Fetch)]);
     }
 
     #[test]

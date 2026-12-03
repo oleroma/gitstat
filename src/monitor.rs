@@ -66,6 +66,9 @@ pub enum Command {
     /// When GitHub last saw a push to each repo with a GitHub `origin`, from
     /// the pull request poll (ISO 8601).
     Pushed(HashMap<PathBuf, String>),
+    /// The repos in the order the panel lists them: checks and fetches
+    /// due together go in this order, so the top of the panel is first.
+    Order(Vec<PathBuf>),
     Shutdown,
 }
 
@@ -241,6 +244,8 @@ struct Scheduler {
     running: usize,
     /// Repos the current fetch sweep still waits for.
     sweep: HashSet<PathBuf>,
+    /// Repos of the sweep waiting on a local check before their fetch.
+    local_first: HashSet<PathBuf>,
     sweeping: bool,
     sweeps: u64,
     /// GitHub's last push time per repo, from the latest poll.
@@ -313,6 +318,7 @@ impl Scheduler {
             unresolved: HashSet::new(),
             running: 0,
             sweep: HashSet::new(),
+            local_first: HashSet::new(),
             sweeping: false,
             sweeps: 0,
             pushed: HashMap::new(),
@@ -378,6 +384,7 @@ impl Scheduler {
                     }
                 }
                 Ok(Msg::Cmd(Command::Pushed(pushed))) => self.on_pushed(pushed, Instant::now()),
+                Ok(Msg::Cmd(Command::Order(order))) => self.debouncer.set_order(&order),
                 Ok(Msg::Cmd(Command::Apply(config))) => {
                     if *config != self.config {
                         self.apply_config(*config, Instant::now());
@@ -598,6 +605,10 @@ impl Scheduler {
         self.statuses.insert(repo.clone(), status.clone());
         let fetched = need == Need::Fetch && !status.fetch_errored;
         self.emit(Update::Status(status, fetched));
+        // Its quick look done, the fetch the sweep holds it for.
+        if need == Need::Local && self.local_first.remove(&repo) && self.sweep.contains(&repo) {
+            self.debouncer.request(&repo, Need::Fetch, now);
+        }
         if need == Need::Fetch && self.sweep.remove(&repo) {
             self.finish_sweep_if_done(now);
         }
@@ -631,7 +642,9 @@ impl Scheduler {
     /// Fetches every repo, except those GitHub has seen no push to since
     /// their last fetch: those get a local check. Every
     /// `FULL_SWEEP_EVERY`th sweep, and Refresh now, fetch them all, which
-    /// also catches other remotes and deleted branches.
+    /// also catches other remotes and deleted branches. A repo with no
+    /// status yet gets a local check first, which needs no network, so
+    /// the panel fills at once; its fetch follows.
     fn fetch_all(&mut self, now: Instant) {
         let full = std::mem::take(&mut self.full_fetch) || self.sweeps % FULL_SWEEP_EVERY == 1;
         for repo in &self.repos {
@@ -645,7 +658,12 @@ impl Scheduler {
                 continue;
             }
             self.sweep.insert(repo.clone());
-            self.debouncer.request(repo, Need::Fetch, now);
+            if self.statuses.contains_key(repo) {
+                self.debouncer.request(repo, Need::Fetch, now);
+            } else {
+                self.local_first.insert(repo.clone());
+                self.debouncer.request(repo, Need::Local, now);
+            }
         }
         self.finish_sweep_if_done(now);
     }
@@ -893,6 +911,7 @@ impl Scheduler {
             self.unresolved.clear();
             self.retries.clear();
             self.sweep.clear();
+            self.local_first.clear();
             self.sweep_walk = None;
             self.external.clear();
             self.watcher = None;
@@ -949,6 +968,7 @@ impl Scheduler {
         self.statuses.retain(|path, _| repos.contains(path));
         self.retries.retain(|path, _| repos.contains(path));
         self.sweep.retain(|path| repos.contains(path));
+        self.local_first.retain(|path| repos.contains(path));
 
         // A linked worktree's dirs take a git call to find, so the ones
         // already found are kept; only new and unresolved repos ask again.
