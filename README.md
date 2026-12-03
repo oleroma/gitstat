@@ -171,7 +171,10 @@ with no gap, between its neighbours. The ruler has a lane for each level, the
 coarsest on top: a slot that opens is a dot with its words, lit under the
 mouse; opened, it stretches into a pill along its lane, named at its left,
 over the slots it opened into, whose dots, darker, lie on the lane under
-it. A pill is a button, lit under the mouse: a press folds it back into its dot. A slot or row holding a single commit doesn't open. The button
+it. A pill is a button, lit under the mouse: a press folds it back into its dot. A slot or row holding a single commit doesn't open. A double click on a
+commit's dot in a row's tree, open or not, opens the row and every slot
+holding that commit, down to the level where it is alone, with it on top,
+lit, under the mouse. The button
 again glides the rows back. Closing the window turns the table back into rows before the flip,
 and opening it turns it into time again after.
 

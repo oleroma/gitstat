@@ -1547,6 +1547,122 @@ impl Timelines {
         }
     }
 
+    /// A double click on commit `row` of `path`'s tree, `x` px along its
+    /// strip: the row opens if it is closed, and side by side every stack
+    /// holding that commit opens, down to the level where it is alone, on
+    /// top of its stack, glowing, where the mouse is. In time, the ruler
+    /// puts it under the mouse.
+    pub(super) fn dive_to(
+        &mut self,
+        path: &Path,
+        row: usize,
+        x: f32,
+        width: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let now = Instant::now();
+        let Some(g) = self.slots.get(path).and_then(|s| s.graph.clone()) else {
+            return;
+        };
+        let Some(c) = g.commits.get(row) else {
+            return;
+        };
+        let (id, time) = (c.id.clone(), moment(&g, row));
+        // Its press ends here, not as a click or a drag.
+        self.chrono_press = None;
+        let (shown, _) = self.scale_on(Axis::Panel, now);
+        let (old, old_pan) = (shown.slots.clone(), self.ruler.pan);
+        if !self.chrono_open(path) {
+            self.toggle_chrono(path, width, cx);
+        } else {
+            self.chrono_width = width;
+        }
+        self.chrono_focus = Some((id.clone(), now));
+        let right = self.length(Axis::Panel);
+        let Some(base) = self.ruler.level else {
+            // In time: the commit comes under the mouse.
+            let r = &mut self.ruler;
+            r.glide_from(now, MORPH);
+            r.pivot = None;
+            r.pan = (x - (right - PAD)) as f64 + (r.anchor - time) / r.spp as f64;
+            let (lo, hi) = self.pan_bounds(Axis::Panel);
+            self.ruler.pan = self.ruler.pan.clamp(lo, hi);
+            self.chrono_more(Axis::Panel, cx);
+            cx.notify();
+            return;
+        };
+        // Each stack holding it opens, from the coarsest down, until it
+        // is alone in its slot.
+        let offset = local_offset();
+        let mut level = base;
+        loop {
+            let slots = self.slots_for(Axis::Panel, base);
+            let start = level.start(time, offset);
+            let Some(r) = slots
+                .place
+                .get(&(level, start.to_bits()))
+                .and_then(|&k| slots.rows.get(k))
+                .copied()
+            else {
+                break;
+            };
+            if !r.opens() {
+                break;
+            }
+            let key = (level, start as i64);
+            if !r.open {
+                if !self.panel_stacks.remove(&key) {
+                    self.panel_stacks.insert(key);
+                }
+                self.panel_stacks_gen += 1;
+            }
+            if !self
+                .stack_trail
+                .iter()
+                .any(|t| t.0 == Axis::Panel && t.1 == key)
+            {
+                self.stack_trail
+                    .push((Axis::Panel, key, Some((path.to_path_buf(), id.clone()))));
+            }
+            match inner(level) {
+                Some(l) => level = l,
+                None => break,
+            }
+        }
+        let new = self.slots_for(Axis::Panel, base);
+        let Some(&to) = new.row_of(time) else {
+            return;
+        };
+        // On top of its stack.
+        let rows: Vec<usize> = (0..g.commits.len())
+            .filter(|&r| holds(&to, moment(&g, r)))
+            .collect();
+        if let (Some(&lead), Some(k)) = (rows.first(), rows.iter().position(|&r| r == row)) {
+            self.chrono_pick.insert(g.commits[lead].id.clone(), k);
+        }
+        // Its slot under the mouse.
+        let r = &mut self.ruler;
+        r.settle(now);
+        let slot = r.slot;
+        r.pivot = None;
+        r.pan = (x - (right - slot / 2.0)) as f64 + slot as f64 * new.place_of(&to) as f64;
+        let (lo, hi) = self.pan_bounds(Axis::Panel);
+        self.ruler.pan = self.ruler.pan.clamp(lo, hi);
+        self.ruler.shift = Some(Shift {
+            from: old,
+            pan: old_pan,
+            morph: Chrono {
+                open: true,
+                from: 0.0,
+                start: now,
+                over: MORPH,
+            },
+        });
+        self.chrono_more(Axis::Panel, cx);
+        self.unhover();
+        cx.notify();
+    }
+
     fn toggle_stack_at(
         &mut self,
         a: Axis,

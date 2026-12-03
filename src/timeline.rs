@@ -1533,7 +1533,18 @@ impl Timelines {
                     {
                         return;
                     }
-                    // A double click opens the row into its chronology; open,
+                    // A double click on a commit's dot opens the row down to
+                    // that commit, alone at its finest level.
+                    if e.click_count >= 2
+                        && !float
+                        && let Some((Dot::Commit(row), _)) = nearest(&dots2, e.position)
+                    {
+                        let (x, width) =
+                            (f32::from(e.position.x) - left, f32::from(bounds.size.width));
+                        e2.update(cx, |t, cx| t.dive_to(&path2, row, x, width, cx));
+                        return;
+                    }
+                    // Elsewhere it opens the row into its chronology; open,
                     // only its title closes it.
                     if e.click_count >= 2 && (float || !is_open) {
                         let width = f32::from(bounds.size.width);
