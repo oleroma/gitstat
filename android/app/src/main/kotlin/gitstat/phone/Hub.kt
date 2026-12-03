@@ -113,6 +113,37 @@ object Hub {
         }
     }
 
+    /** Reads only the repo [slug] again, as a pull down in its page asks. Returns the problem, or null. */
+    suspend fun refreshRepo(context: Context, slug: String): String? = lock.withLock {
+        load(context)
+        val store = Store(context)
+        val token = store.token ?: return@withLock "Not signed in"
+        val before = _state.value.snapshot ?: return@withLock null
+        val repo = before.repos.firstOrNull { it.slug == slug } ?: return@withLock null
+        _state.update { it.copy(refreshing = true) }
+        try {
+            val problem = try {
+                val fresh = withContext(Dispatchers.IO) { GitHub(GitHub.https(token)).readOne(repo) }
+                val snap = before.copy(repos = before.repos.map { if (it.slug == slug) fresh else it })
+                withContext(Dispatchers.IO) { store.save(snap) }
+                _state.update { it.copy(snapshot = snap) }
+                if (store.notify) tell(context, news(before, snap).filter { it.kind.name in store.newsOn })
+                null
+            } catch (e: GitHubException) {
+                if (e.offline) "Offline. ${repo.name} couldn't be read." else e.message ?: "${repo.name} couldn't be read"
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                "Couldn't read ${repo.name}: ${e.message ?: e.javaClass.simpleName}"
+            }
+            _state.update { it.copy(problem = problem) }
+            runCatching { GitstatWidget().updateAll(context) }
+            problem
+        } finally {
+            _state.update { it.copy(refreshing = false) }
+        }
+    }
+
     /** Saves [token] and reads with it; a token GitHub refuses isn't kept. */
     suspend fun signIn(context: Context, token: String): String? {
         load(context)

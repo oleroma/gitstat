@@ -99,6 +99,8 @@ fun Board(
     onTab: (Repo) -> Unit,
     /** A repo's header was held: its menu. */
     onMenu: (Repo) -> Unit = {},
+    /** The repo on screen changed: a pull down reads only that one. */
+    onCurrent: (String) -> Unit = {},
 ) {
     val repos = remember(snap) { snap.sorted() }
     val trees = remember(snap) { repos.associate { it.slug to it.tree() } }
@@ -117,6 +119,7 @@ fun Board(
             .also { live -> table.keys.retainAll(live.keys) }
     }
     // The pill of the repo on screen stays in view as you swipe.
+    LaunchedEffect(pager.currentPage, repos) { repos.getOrNull(pager.currentPage)?.let { onCurrent(it.slug) } }
     LaunchedEffect(pager.currentPage) {
         if (repos.isNotEmpty()) pills.animateScrollToItem((pager.currentPage - 1).coerceAtLeast(0))
     }

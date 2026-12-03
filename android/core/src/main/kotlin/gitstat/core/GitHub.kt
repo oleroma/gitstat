@@ -82,6 +82,9 @@ class GitHub(private val post: (query: String) -> String) {
         }
     }
 
+    /** Reads [repo] alone again, as a pull in its page asks; throws [GitHubException] when it can't. */
+    fun readOne(repo: Repo): Repo = details(listOf(repo.copy(problem = null))).first()
+
     /** A commit's whole message and size, read when it's tapped. Throws [GitHubException]. */
     fun commit(repo: Repo, id: String): CommitDetail {
         val data = ask(commitQuery(repo, id))
@@ -144,7 +147,7 @@ class GitHub(private val post: (query: String) -> String) {
         fun detailsQuery(batch: List<Repo>): String = buildString {
             append("query{")
             batch.forEachIndexed { i, r ->
-                append("r$i:repository(owner:${quote(r.owner)},name:${quote(r.name)}){")
+                append("r$i:repository(owner:${quote(r.owner)},name:${quote(r.name)}){pushedAt ")
                 append("defaultBranchRef{target{oid ...on Commit{statusCheckRollup{state} ")
                 append("history(first:$MAIN_DEPTH){nodes{$COMMIT}}}}} ")
                 append("refs(refPrefix:\"refs/heads/\",first:$MAX_BRANCHES,")
@@ -271,6 +274,7 @@ class GitHub(private val post: (query: String) -> String) {
                 !iconBlob.bool("isBinary") && (iconBlob.int("byteSize") ?: 0) <= MAX_ICON_BYTES
             }
             return repo.copy(
+                pushedAt = o.str("pushedAt") ?: repo.pushedAt,
                 icon = icon,
                 defaultTip = o.obj("defaultBranchRef").obj("target").str("oid") ?: "",
                 commits = Tree.order(commits),

@@ -562,6 +562,8 @@ aren't on the default branch yet, and green when everything is merged.
   again. Hidden repos stay out of the widget too. Each page's header sums the
   repo up as the PC's column header does: its branches merged, in review and
   not merged, each count in its colour.
+- **Refresh**: pulling down in the vertical view reads only the repo on
+  screen; in the rows view it reads them all, as ↻ at the top does.
 - **Pull requests**: under the rows, every open pull request, as at the
   bottom of the PC's panel: those asking your review first, then those with
   failing checks, conflicts or changes asked for, drafts last. Each shows its

@@ -234,9 +234,15 @@ private fun RepoScreen(state: UiState) {
         )
     }
 
-    // Top right: the switch between one repo per screen and a row per repo, then the menu.
+    // The repo on screen in the one-repo-per-screen view: a pull down there reads only it.
+    var onScreen by remember { mutableStateOf<String?>(null) }
+
+    // Top right: read every repo again, the switch between one repo per screen and a row per repo, then the menu.
     val actions: @Composable () -> Unit = {
         Row(verticalAlignment = Alignment.CenterVertically) {
+            TextButton(onClick = { scope.launch { Hub.refresh(context) } }, enabled = !state.refreshing) {
+                Text("↻", fontSize = 20.sp, color = if (state.refreshing) c.muted else c.text)
+            }
             TextButton(onClick = { focus = null; Hub.setRows(context, !state.rows) }) {
                 Text(if (state.rows) "↕" else "↔", fontSize = 20.sp, color = c.text)
             }
@@ -249,7 +255,10 @@ private fun RepoScreen(state: UiState) {
     ) { pad ->
         PullToRefreshBox(
             isRefreshing = state.refreshing,
-            onRefresh = { scope.launch { Hub.refresh(context) } },
+            onRefresh = {
+                val one = onScreen.takeIf { !state.rows && state.snapshot != null }
+                scope.launch { if (one != null) Hub.refreshRepo(context, one) else Hub.refresh(context) }
+            },
             modifier = Modifier.fillMaxSize().padding(pad),
         ) {
             // What the views show: hidden repos left out, and only those the filter matches.
@@ -302,6 +311,7 @@ private fun RepoScreen(state: UiState) {
                     onHealth = { health = true },
                     onTab = { lit = it.slug; jump = true; Hub.setRows(context, true) },
                     onMenu = { sheet = it.slug },
+                    onCurrent = { onScreen = it },
                 )
             }
             }
