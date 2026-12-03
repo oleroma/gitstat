@@ -225,7 +225,7 @@ impl Timelines {
             if self.table_on()
                 && !p.ctrl
                 && let Some(stack) = self.stack_of(&p.path, row)
-                && chrono::inner(stack.level).is_some()
+                && stack.opens()
             {
                 self.toggle_stack(Axis::Table, stack.level, stack.start, cx);
                 return;

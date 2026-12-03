@@ -332,6 +332,9 @@ pub struct Timelines {
     /// and how wide, logical px.
     ruler_lit: bool,
     ruler_at: (f32, f32),
+    /// The panel ruler's top, window px: its first line holds the
+    /// heads of open slots.
+    ruler_top: f32,
     /// The time the last zoom from a tree kept put, and when: marked on
     /// the ruler for a moment.
     ruler_pivot: Option<(f64, Instant)>,
@@ -383,7 +386,13 @@ pub struct Timelines {
 }
 
 type StackGroups = std::cell::RefCell<
-    HashMap<PathBuf, ((usize, usize, i64), Arc<(Vec<(usize, Vec<usize>)>, Option<i64>)>)>,
+    HashMap<
+        PathBuf,
+        (
+            (usize, usize, i64),
+            Arc<(Vec<(usize, Vec<usize>)>, Option<i64>)>,
+        ),
+    >,
 >;
 
 /// A repo's strip in the panel ([`Timelines::strip`]).
@@ -457,6 +466,7 @@ impl Timelines {
             chrono_cards: HashMap::new(),
             ruler_lit: false,
             ruler_at: (0.0, 0.0),
+            ruler_top: 0.0,
             ruler_pivot: None,
             chrono_parked: Vec::new(),
             chrono_pick: HashMap::new(),
@@ -1769,7 +1779,8 @@ impl Timelines {
             .child(modes)
             .children(levels);
         let colors = Colors::new(dark, p);
-        let (hover, wheel, placed, click) = (this.clone(), this.clone(), this.clone(), this.clone());
+        let (hover, wheel, placed, click) =
+            (this.clone(), this.clone(), this.clone(), this.clone());
         let painter = canvas(
             move |bounds, window, cx| {
                 // Where its time runs, for the wheel to zoom about the
@@ -1781,6 +1792,7 @@ impl Timelines {
                         f32::from(bounds.size.width)
                     };
                     t.ruler_at = (f32::from(bounds.left()), strip);
+                    t.ruler_top = f32::from(bounds.top());
                 });
                 window.insert_hitbox(bounds, HitboxBehavior::Normal)
             },
@@ -1820,15 +1832,20 @@ impl Timelines {
                 });
             })
             // Side by side, a click on a slot's words opens it into the
-            // slots under it, or closes it.
+            // slots under it; one on an open slot's name, along the top,
+            // closes it.
             .on_mouse_down(gpui::MouseButton::Left, move |e, _, cx| {
                 click.update(cx, |t, cx| {
                     if t.layout(Axis::Panel).is_none() {
                         return;
                     }
                     let x = f32::from(e.position.x) - t.ruler_at.0;
-                    if let Some(r) = t.slot_at(x)
-                        && chrono::inner(r.level).is_some()
+                    let head = f32::from(e.position.y) - t.ruler_top < 16.0;
+                    if head && let Some(r) = t.band_at(x) {
+                        cx.stop_propagation();
+                        t.toggle_stack(Axis::Panel, r.level, r.start, cx);
+                    } else if let Some(r) = t.slot_at(x)
+                        && r.opens()
                     {
                         cx.stop_propagation();
                         t.toggle_stack(Axis::Panel, r.level, r.start, cx);
@@ -2838,17 +2855,39 @@ fn chrono_ruler(
                 .filter(|(was, _)| was.level == slots.level);
             let seen = |x: f32| x >= left - chrono::SLOT && x <= right + chrono::SLOT;
             let mut words: Vec<(f32, f32, &chrono::SlotRow)> = Vec::new();
-            // Oldest first, for the spans. An open slot's own slots are to
-            // its left, in its span.
-            let mut lo = f32::INFINITY;
+            // An open slot has no place of its own: its slots are side by
+            // side in its stead, under a shade across them, darker the
+            // deeper it is.
+            let mut bands: Vec<(f32, f32, &chrono::SlotRow)> = Vec::new();
+            for &o in &slots.opened {
+                let (r, last) = (&slots.rows[o], slots.last_under(o));
+                let (Some(newest), Some(oldest)) = (slots.rows.get(o + 1), slots.rows.get(last))
+                else {
+                    continue;
+                };
+                let a = left + scale.row_x(strip, oldest) - half;
+                let b = left + scale.row_x(strip, newest) + half;
+                if b < left || a > right {
+                    continue;
+                }
+                window.paint_quad(fill(
+                    Bounds::new(
+                        point(px(a.max(left)), px(top)),
+                        size(px(b.min(right) - a.max(left)), px(h)),
+                    ),
+                    colors.ruler.opacity(0.08 * t),
+                ));
+                bands.push((a, b, r));
+            }
+            // Oldest first, for the spans: where the day (or month, or
+            // year) of the slots' own level changes.
             let near = scale.rows_near(&slots, strip, -chrono::SLOT, strip + chrono::SLOT);
             for r in slots.rows[near].iter().rev() {
+                if r.open {
+                    continue;
+                }
                 let x = left + scale.row_x(strip, r);
-                lo = lo.min(x);
                 if !seen(x) {
-                    if r.depth == 0 {
-                        lo = f32::INFINITY;
-                    }
                     continue;
                 }
                 let depth = match toggled {
@@ -2857,26 +2896,24 @@ fn chrono_ruler(
                     }
                     _ => r.depth as f32,
                 };
-                if r.depth == 0 {
-                    let (_, key, span) = chrono::slot_words(r.level, r.start, offset);
-                    if last_key != Some(key) {
-                        let at = if last_key.is_none() {
-                            left - half
-                        } else {
-                            lo - half
-                        };
-                        last_key = Some(key);
-                        if !span.is_empty() {
-                            spans.push((at, span));
-                        }
+                let top_level = slots.level.start(r.start, offset);
+                let (_, key, span) = chrono::slot_words(slots.level, top_level, offset);
+                if last_key != Some(key) {
+                    let at = if last_key.is_none() {
+                        left - half
+                    } else {
+                        x - half
+                    };
+                    last_key = Some(key);
+                    if !span.is_empty() {
+                        spans.push((at, span));
                     }
-                    lo = f32::INFINITY;
                 }
                 words.push((x, depth, r));
             }
             if let Some((was, e)) = toggled {
                 for r in &was.rows {
-                    if slots.place.contains_key(&(r.level, r.start.to_bits())) {
+                    if r.open || slots.place.contains_key(&(r.level, r.start.to_bits())) {
                         continue;
                     }
                     let x = left + scale.row_x(strip, r);
@@ -2890,11 +2927,10 @@ fn chrono_ruler(
             words.sort_by(|a, b| b.1.total_cmp(&a.1));
             for (x, _, r) in words {
                 let x = ink::pos(s, x, 1.0);
-                let open = r.open;
-                let look = if open { small.bold() } else { small };
+                let look = small;
                 let mut text = chrono::slot_words(r.level, r.start, offset).0;
-                if chrono::inner(r.level).is_some() {
-                    text = format!("{} {text}", if open { "▾" } else { "▸" });
+                if r.opens() {
+                    text = format!("▸ {text}");
                 }
                 window.paint_quad(fill(
                     Bounds::new(
@@ -2931,6 +2967,38 @@ fn chrono_ruler(
                     (dev(at), dev(top + 3.0 * k)),
                     14.0,
                     None,
+                    Align::Left,
+                );
+            }
+            // Over all that, each open slot's name at the head of its
+            // shade, held in view while any of it is: a click there closes
+            // it. The deepest last, on top.
+            bands.sort_by_key(|b| b.2.depth);
+            for (a, b, r) in bands {
+                let at = ink::pos(s, a.max(left), 1.0);
+                let room = b.min(right) - at;
+                if room < 12.0 {
+                    continue;
+                }
+                let text = format!("▾ {}", chrono::slot_words(r.level, r.start, offset).0);
+                let w = crate::scene::text::width(&text, &big, window).min(room - 6.0);
+                window.paint_quad(fill(
+                    Bounds::new(
+                        point(px(at + 1.0), px(top + 1.0)),
+                        size(px(w + 6.0), px(14.0 * k)),
+                    ),
+                    ink::over(
+                        colors.ruler.opacity(0.08 * t * (r.depth as f32 + 1.0)),
+                        ground,
+                    ),
+                ));
+                paint(
+                    window,
+                    &text.into(),
+                    &big,
+                    (dev(at + 4.0), dev(top + 3.0 * k)),
+                    14.0,
+                    Some(dev(room - 6.0)),
                     Align::Left,
                 );
             }

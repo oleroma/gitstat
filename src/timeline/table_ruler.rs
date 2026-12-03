@@ -5,8 +5,8 @@
 //! zoom, pan, timeline and side by side levels.
 
 use super::chrono::{
-    self, Axis, Scale, SlotRow, Slots, TABLE_HEAD, TABLE_RULER, local_offset, slot_words,
-    table_y, tiers, unit,
+    self, Axis, Scale, SlotRow, Slots, TABLE_HEAD, TABLE_RULER, local_offset, slot_words, table_y,
+    tiers, unit,
 };
 use super::{Colors, Timelines, ink, progress};
 use crate::scene::text::{self, Align, Look};
@@ -112,15 +112,7 @@ pub(super) fn marks(s: &Scale, len: f32, height: f32, offset: i64) -> Marks {
 /// that holds them): each one's words. At the top level, where the day
 /// (or month, or year) changes, a coarse mark across, and the span's
 /// words over its newest row, and over the topmost row in view.
-fn rows(
-    s: &Scale,
-    len: f32,
-    height: f32,
-    offset: i64,
-    slots: &Slots,
-    slotted: f32,
-    m: &mut Marks,
-) {
+fn rows(s: &Scale, len: f32, height: f32, offset: i64, slots: &Slots, slotted: f32, m: &mut Marks) {
     let reach = s.slot * 2.0;
     let seen = |y: f32| (TABLE_HEAD - reach..height + reach).contains(&y);
     // A stack opening or closing: the rows coming out of it or going back
@@ -176,7 +168,7 @@ fn rows(
             words: slot_words(r.level, r.start, offset).0,
             span,
             depth,
-            open: chrono::inner(r.level).map(|_| r.open),
+            open: r.opens().then_some(r.open),
             k: slotted,
         });
     }
@@ -192,7 +184,7 @@ fn rows(
                     words: slot_words(r.level, r.start, offset).0,
                     span: None,
                     depth: (r.depth as f32 - e).max(0.0),
-                    open: chrono::inner(r.level).map(|_| r.open),
+                    open: r.opens().then_some(r.open),
                     k: slotted,
                 });
             }
@@ -334,7 +326,8 @@ impl Timelines {
             .child(div().h(px(4.0)))
             .children(levels);
 
-        let (hover, wheel, placed, click) = (this.clone(), this.clone(), this.clone(), this.clone());
+        let (hover, wheel, placed, click) =
+            (this.clone(), this.clone(), this.clone(), this.clone());
         let painter = canvas(
             move |bounds, window, cx| {
                 // Where the table's time runs, for the wheel to zoom about
@@ -409,7 +402,7 @@ impl Timelines {
             .on_mouse_down(gpui::MouseButton::Left, move |e, _, cx| {
                 click.update(cx, |t, cx| {
                     if let Some(r) = t.stack_at(f32::from(e.position.y))
-                        && chrono::inner(r.level).is_some()
+                        && r.opens()
                     {
                         t.toggle_stack(Axis::Table, r.level, r.start, cx);
                     }
@@ -440,7 +433,13 @@ struct Ruled<'a> {
 /// coarse mark a line with its words above it (held at the foot while
 /// its span reaches past it), the fine ticks with their words, where the
 /// commits fall, now, and the time the last zoom kept put.
-fn paint_ruler(bounds: Bounds<Pixels>, small: &Look, r: Ruled, colors: &Colors, window: &mut Window) {
+fn paint_ruler(
+    bounds: Bounds<Pixels>,
+    small: &Look,
+    r: Ruled,
+    colors: &Colors,
+    window: &mut Window,
+) {
     let s = window.scale_factor();
     let dev = |v: f32| (v * s).round() as i32;
     let top = f32::from(bounds.top());
@@ -585,7 +584,11 @@ fn paint_ruler(bounds: Bounds<Pixels>, small: &Look, r: Ruled, colors: &Colors, 
             let x = left + 8.0 + row.depth * ROW_INDENT;
             // A span's words over its newest row, the row's own under them.
             let y = if row.span.is_some() { mid + 3.0 } else { mid };
-            let plate_top = if row.span.is_some() { mid - 15.5 } else { y - 7.5 };
+            let plate_top = if row.span.is_some() {
+                mid - 15.5
+            } else {
+                y - 7.5
+            };
             window.paint_quad(fill(
                 Bounds::new(
                     point(px(x - 2.0), px(plate_top)),
@@ -610,7 +613,9 @@ fn paint_ruler(bounds: Bounds<Pixels>, small: &Look, r: Ruled, colors: &Colors, 
             }
             let open = row.open == Some(true);
             let look = Look {
-                color: small.color.opacity((if open { 1.0 } else { 0.85 }) * t * row.k),
+                color: small
+                    .color
+                    .opacity((if open { 1.0 } else { 0.85 }) * t * row.k),
                 ..*small
             };
             let look = if open { look.bold() } else { look };

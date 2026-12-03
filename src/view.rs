@@ -14,10 +14,9 @@ use crate::win;
 use futures::channel::mpsc::UnboundedSender;
 use gpui::{
     AnyElement, App, AppContext, Bounds, Context, ElementId, Entity, FocusHandle, Global, Hsla,
-    IntoElement,
-    ParentElement, Render, ScrollHandle, SharedString, Styled, Window, WindowAppearance,
-    WindowBounds, WindowHandle, WindowKind, WindowOptions, canvas, div, point, prelude::*, px, rgb,
-    size,
+    IntoElement, ParentElement, Render, ScrollHandle, SharedString, Styled, Window,
+    WindowAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions, canvas, div, point,
+    prelude::*, px, rgb, size,
 };
 use std::path::PathBuf;
 use std::rc::Rc;

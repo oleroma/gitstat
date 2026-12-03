@@ -534,7 +534,11 @@ pub struct Debouncer {
 impl Debouncer {
     /// The repos in the order the panel lists them.
     pub fn set_order(&mut self, order: &[PathBuf]) {
-        self.order = order.iter().enumerate().map(|(i, p)| (p.clone(), i)).collect();
+        self.order = order
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (p.clone(), i))
+            .collect();
     }
 
     pub fn on_event(&mut self, repo: &Path, class: Class, now: Instant) {

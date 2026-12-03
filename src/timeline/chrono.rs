@@ -155,12 +155,10 @@ pub enum Axis {
     Table,
 }
 
-
 /// The slots of the open rows at each level, and what they were made
 /// from.
 pub(super) type Layouts =
     std::cell::RefCell<std::collections::HashMap<Level, (Vec<(usize, i64)>, Arc<Slots>)>>;
-
 
 /// A change of layout: from `from` (None: in time) at `pan`, how far.
 #[derive(Clone)]
@@ -190,16 +188,34 @@ pub struct Slots {
     pub leaf: Vec<usize>,
     /// Where each row is in `rows`, by its level and start.
     pub place: HashMap<(Level, u64), usize>,
+    /// How many slots back from the newest end each row is. The table
+    /// gives an open row a place of its own, its words heading the rows
+    /// under it; along the panel's strips an open slot gives its place up
+    /// to the slots under it, so the cards stay side by side with no gap,
+    /// and stands at its newest one.
+    pub backs: Vec<f32>,
+    /// The open rows, in `rows`.
+    pub opened: Vec<usize>,
 }
 
-/// A row of the table laid out side by side: an interval at its level,
-/// and whether it is open into the intervals under it.
+/// A row of the table (a slot of the panel) laid out side by side: an
+/// interval at its level, how many commits it holds, and whether it is
+/// open into the intervals under it. One holding a single commit never
+/// opens.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SlotRow {
     pub level: Level,
     pub start: f64,
     pub depth: u8,
     pub open: bool,
+    pub count: usize,
+}
+
+impl SlotRow {
+    /// Whether it can open into the intervals under it.
+    pub fn opens(&self) -> bool {
+        inner(self.level).is_some() && (self.open || self.count > 1)
+    }
 }
 
 impl Slots {
@@ -214,6 +230,8 @@ impl Slots {
             rows: Vec::new(),
             leaf: Vec::new(),
             place: HashMap::new(),
+            backs: Vec::new(),
+            opened: Vec::new(),
         }
     }
 
@@ -234,12 +252,38 @@ impl Slots {
     /// row that holds it.
     pub fn place_of(&self, row: &SlotRow) -> f32 {
         if let Some(&k) = self.place.get(&(row.level, row.start.to_bits())) {
-            return k as f32;
+            return self.backs.get(k).copied().unwrap_or(k as f32);
         }
         if self.starts.is_empty() {
             return 0.0;
         }
         self.at.get(self.index(row.start)).copied().unwrap_or(0.0)
+    }
+
+    /// The last row under the open row `k` (itself when it holds none).
+    pub fn last_under(&self, k: usize) -> usize {
+        let depth = self.rows[k].depth;
+        let mut j = k;
+        while self.rows.get(j + 1).is_some_and(|r| r.depth > depth) {
+            j += 1;
+        }
+        j
+    }
+
+    /// The row at `back` slots from the newest end: a slot holding
+    /// commits, or in the table an open row too.
+    pub fn row_at(&self, back: f32) -> Option<&SlotRow> {
+        let mut i = self.backs.partition_point(|&b| b < back - 0.5);
+        while self
+            .rows
+            .get(i)
+            .is_some_and(|r| r.open && self.backs.get(i + 1) == self.backs.get(i))
+        {
+            i += 1;
+        }
+        self.rows
+            .get(i)
+            .filter(|_| (self.backs[i] - back).abs() < 0.5)
     }
 
     /// The slot `time` falls in.
@@ -458,8 +502,10 @@ impl Scale {
         }
         let end = (right - self.slot / 2.0) as f64 + self.pan;
         let slot = self.slot as f64;
-        let a = ((end - hi as f64) / slot).floor().max(0.0) as usize;
-        let b = ((end - lo as f64) / slot).ceil().max(0.0) as usize + 1;
+        let near = ((end - hi as f64) / slot).floor() as f32 - 1.0;
+        let far = ((end - lo as f64) / slot).ceil() as f32 + 1.0;
+        let a = slots.backs.partition_point(|&b| b < near);
+        let b = slots.backs.partition_point(|&b| b <= far);
         a.min(n)..b.min(n)
     }
 
@@ -481,7 +527,6 @@ impl Scale {
     }
 }
 
-
 impl Ruler {
     pub(super) fn shown(&self, now: Instant) -> (Scale, bool) {
         let to = self.at(self.spp, self.pan);
@@ -495,7 +540,8 @@ impl Ruler {
         // Zoomed in steps of a ratio: glides evenly in its log.
         let spp = (spp.ln() + (self.spp.ln() - spp.ln()) * t).exp();
         let anchor = anchor + (self.anchor - anchor) * t as f64;
-        let mut s = Scale::plain(spp, pan + (self.pan - pan) * t as f64, anchor).with_slot(self.slot);
+        let mut s =
+            Scale::plain(spp, pan + (self.pan - pan) * t as f64, anchor).with_slot(self.slot);
         // A zoom: its pivot stays exactly where it is on every frame, not
         // only where the glide ends.
         if let Some(p) = self.pivot {
@@ -660,10 +706,21 @@ impl Timelines {
             .collect();
         leaves.sort_by(|a, b| a.0.total_cmp(&b.0));
         leaves.dedup_by(|a, b| a.0 == b.0);
+        // Along the panel's strips an open slot takes no place of its own.
+        let mut backs = Vec::with_capacity(out.len());
+        let mut back = 0.0;
+        for r in &out {
+            backs.push(back);
+            if !(a == Axis::Panel && r.open) {
+                back += 1.0;
+            }
+        }
         let s = Arc::new(Slots {
             level,
             starts: leaves.iter().map(|l| l.0).collect(),
-            at: leaves.iter().map(|l| l.1 as f32).collect(),
+            at: leaves.iter().map(|l| backs[l.1]).collect(),
+            opened: (0..out.len()).filter(|&k| out[k].open).collect(),
+            backs,
             leaf: leaves.iter().map(|l| l.1).collect(),
             place: out
                 .iter()
@@ -678,14 +735,7 @@ impl Timelines {
 
     /// The layout: in time (None), or in slots at a level; changed about
     /// `x` px along a strip `right` px long, where what shows stays put.
-    fn lay_out(
-        &mut self,
-        a: Axis,
-        to: Option<Level>,
-        x: f32,
-        right: f32,
-        cx: &mut Context<Self>,
-    ) {
+    fn lay_out(&mut self, a: Axis, to: Option<Level>, x: f32, right: f32, cx: &mut Context<Self>) {
         if self.ruler_of(a).level == to {
             return;
         }
@@ -1305,13 +1355,15 @@ impl Timelines {
             while j < moments.len() && level.start(moments[j], offset) == start {
                 j += 1;
             }
-            let open =
-                inner(level).is_some() && self.stacks_of(a).0.contains(&(level, start as i64));
+            let open = inner(level).is_some()
+                && j - i > 1
+                && self.stacks_of(a).0.contains(&(level, start as i64));
             out.push(SlotRow {
                 level,
                 start,
                 depth,
                 open,
+                count: j - i,
             });
             if let (true, Some(under)) = (open, inner(level)) {
                 self.stack_rows(a, under, &moments[i..j], depth + 1, offset, out);
@@ -1343,11 +1395,14 @@ impl Timelines {
             return;
         };
         let key = (level, start as i64);
-        let row = SlotRow {
-            level,
-            start,
-            depth: 0,
-            open: false,
+        let Some(row) = old
+            .place
+            .get(&(level, start.to_bits()))
+            .and_then(|&k| old.rows.get(k))
+            .copied()
+            .filter(SlotRow::opens)
+        else {
+            return;
         };
         let (stacks, changes) = match a {
             Axis::Panel => (&mut self.panel_stacks, &mut self.panel_stacks_gen),
@@ -1366,10 +1421,10 @@ impl Timelines {
         r.settle(now);
         let pan = r.pan;
         // The row stays put.
-        if let (Some(&i), Some(&j)) = (
-            old.place.get(&(level, start.to_bits())),
-            new.place.get(&(level, start.to_bits())),
-        ) {
+        if old.place.contains_key(&(level, start.to_bits()))
+            && new.place.contains_key(&(level, start.to_bits()))
+        {
+            let (i, j) = (old.place_of(&row), new.place_of(&row));
             r.pan += (j as f64 - i as f64) * slot as f64;
         }
         r.shift = Some(Shift {
@@ -1392,8 +1447,7 @@ impl Timelines {
     pub(super) fn stack_back(&self, a: Axis, back: f64) -> Option<SlotRow> {
         let (s, _) = self.scale_on(a, Instant::now());
         let slots = s.slots.as_ref()?;
-        let k = back.round();
-        (k >= 0.0).then(|| slots.rows.get(k as usize).copied()).flatten()
+        slots.row_at(back.round() as f32).copied()
     }
 
     /// The tops of the stacks `g` makes in a column side by side on
@@ -1491,6 +1545,25 @@ impl Timelines {
         let (s, _) = self.scale_on(Axis::Panel, Instant::now());
         let back = (self.chrono_width - s.slot / 2.0 - x) as f64 + s.pan;
         self.stack_back(Axis::Panel, (back / s.slot as f64).ceil())
+    }
+
+    /// The deepest open slot whose shade on the panel's ruler covers
+    /// `x`, from the ruler's left: its head there closes it.
+    pub(super) fn band_at(&self, x: f32) -> Option<SlotRow> {
+        let (s, _) = self.scale_on(Axis::Panel, Instant::now());
+        let slots = s.slots.as_deref()?;
+        let (strip, half) = (self.chrono_width, SLOT / 2.0);
+        slots
+            .opened
+            .iter()
+            .filter_map(|&o| {
+                let newest = slots.rows.get(o + 1)?;
+                let oldest = slots.rows.get(slots.last_under(o))?;
+                let a = s.row_x(strip, oldest) - half;
+                let b = s.row_x(strip, newest) + half;
+                (x >= a && x <= b).then_some(slots.rows[o])
+            })
+            .max_by_key(|r| r.depth)
     }
 
     /// The table's row of stacks commit `row` of `path` is in, side by
@@ -1842,7 +1915,9 @@ impl Timelines {
                                 cx.stop_propagation()
                             })
                             .on_click(move |_, _, cx| {
-                                zoomer.update(cx, |t, cx| t.zoom(Axis::Panel, 3.0, attach, width, cx));
+                                zoomer.update(cx, |t, cx| {
+                                    t.zoom(Axis::Panel, 3.0, attach, width, cx)
+                                });
                             }),
                     )
                 });
@@ -2147,7 +2222,7 @@ impl Timelines {
         let (body, moving) = Self::deck((this, t), (path, &lead), (rows, pick), items, colors, p);
         // Named by its slot; one that opens says so.
         let offset = local_offset();
-        let opens = slot.filter(|r| inner(r.level).is_some());
+        let opens = slot.filter(SlotRow::opens);
         let title = match slot {
             Some(r) => {
                 let (words, _, span) = slot_words(r.level, r.start, offset);
@@ -2176,10 +2251,11 @@ impl Timelines {
                     .text_ellipsis()
                     .child(title),
             )
-            .child(div().flex_none().child(format!(
-                "{n} commit{}",
-                if n == 1 { "" } else { "s" }
-            )))
+            .child(
+                div()
+                    .flex_none()
+                    .child(format!("{n} commit{}", if n == 1 { "" } else { "s" })),
+            )
             .when(opens.is_some(), |d| d.child(div().flex_none().child("▸")));
         let (opener, scroller, flip_lead) = (this.clone(), this.clone(), lead.clone());
         let card = div()
@@ -2303,7 +2379,8 @@ impl Timelines {
             .get(pick)
             .and_then(|&r| Some(colors.node(t.slots.get(path)?.graph.as_ref()?, r)))
             .unwrap_or(p.border);
-        let (measure, measured, reader, read) = (this.clone(), id.clone(), this.clone(), id.clone());
+        let (measure, measured, reader, read) =
+            (this.clone(), id.clone(), this.clone(), id.clone());
         let (wanter, want_path, want_rows) = (this.clone(), path.to_path_buf(), rows.to_vec());
         let frame = card.map(|card| {
             div()
@@ -2440,7 +2517,6 @@ const FLIP_NOTCH: f32 = 20.0;
 /// Px inside a card's edge.
 const CARD_PAD: f32 = 8.0;
 
-
 /// Seconds local time is ahead of UTC now.
 #[cfg(windows)]
 pub(super) fn local_offset() -> i64 {
@@ -2514,5 +2590,4 @@ mod tests {
         assert!((s.time(400.0, x) - 994_000.0).abs() < 1e-3);
         assert!((s.x(400.0, 1_000_000.0) - (400.0 - PAD + 30.0)).abs() < 1e-3);
     }
-
 }

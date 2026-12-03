@@ -431,7 +431,6 @@ mod tests {
         assert_eq!(unit_words(Unit::Days(7)), "week");
     }
 
-
     #[test]
     fn zoom_settles_on_a_day_then_goes_on_past_it() {
         let room = 300.0;
@@ -446,7 +445,6 @@ mod tests {
         assert_eq!(snap(day * 2.0, day * 2.6, room), day * 2.6);
     }
 
-
     #[test]
     fn civil_round_trips() {
         for days in [-1000, 0, 1, 59, 365, 10_957, 20_000, 20_789] {
@@ -455,7 +453,6 @@ mod tests {
         }
         assert_eq!(civil(0), (1970, 1, 1));
     }
-
 
     #[test]
     fn levels_step_finer_and_coarser_and_hours_start_on_the_hour() {
@@ -471,14 +468,12 @@ mod tests {
         assert_eq!(slot_words(Level::Hour, t - 1_234.0, 0).0, "14:00");
     }
 
-
     #[test]
     fn units_grow_with_zoom() {
         assert_eq!(unit(1.0, 60.0), Unit::Minutes(1));
         assert_eq!(unit(60.0, 60.0), Unit::Hours(1));
         assert_eq!(unit(86_400.0, 60.0), Unit::Months(3));
     }
-
 
     #[test]
     fn day_ticks_land_on_local_midnight() {
@@ -487,7 +482,6 @@ mod tests {
         let ticks = ticks(Unit::Days(1), t0 as f64, (t0 + 2 * 86_400) as f64, 3_600);
         assert_eq!(ticks[0], (t0 + 86_400 - 3_600, "Dec 2".to_string()));
     }
-
 
     #[test]
     fn month_ticks_say_the_year_in_january() {

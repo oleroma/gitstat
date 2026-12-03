@@ -976,15 +976,12 @@ impl StatusView {
         let chrono_on = timelines
             .as_ref()
             .is_some_and(|t| t.read(cx).table_chosen());
-        let chrono_slot = live
-            .then(|| timelines.clone())
-            .flatten()
-            .map(|t| {
-                hit("table-time", true, &p)
-                    .rounded_md()
-                    .on_click(move |_, _, cx| t.update(cx, |t, cx| t.toggle_table(cx)))
-                    .into_any_element()
-            });
+        let chrono_slot = live.then(|| timelines.clone()).flatten().map(|t| {
+            hit("table-time", true, &p)
+                .rounded_md()
+                .on_click(move |_, _, cx| t.update(cx, |t, cx| t.toggle_table(cx)))
+                .into_any_element()
+        });
         let ruler = match &timelines {
             Some(t) if live => Timelines::table_ruler(t, &p, dark, cx),
             _ => (0.0, None),
