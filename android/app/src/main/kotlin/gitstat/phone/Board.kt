@@ -299,6 +299,8 @@ internal class OpenRow {
     var natural by mutableIntStateOf(0)
     /** Px the card's details (who, when, size, branches) take. */
     var details by mutableIntStateOf(0)
+    /** Px the rest of the message takes as shown. */
+    var restH by mutableIntStateOf(0)
 }
 
 /**
@@ -510,20 +512,22 @@ private fun TreeCanvas(repo: Repo, tree: Tree, rows: SnapshotStateMap<Int, Boole
 private fun OpenCard(repo: Repo, tree: Tree, row: Int, inks: TreeInks, o: OpenRow, capPx: Int, rest: String, onClosed: () -> Unit) {
     val c = LocalColors.current
     val density = LocalDensity.current
-    val target = when {
-        !o.open -> 0
-        o.whole -> o.natural
-        else -> minOf(o.natural, capPx)
-    }
+    val gapPx = with(density) { 5.dp.roundToPx() }
+    val padPx = with(density) { 10.dp.roundToPx() }
+    // Every open card is the same fixed height, as on the PC, so its details and links sit in the
+    // same place on every row; held open whole, it grows to all of its message.
+    val full = (if (rest.isEmpty()) 0 else o.restH + gapPx) + o.details + padPx
+    val natural = if (o.whole) maxOf(capPx, full) else capPx
+    SideEffect { o.natural = natural }
+    val target = if (o.open) natural else 0
     LaunchedEffect(target, o.open) {
         o.height.animateTo(target.toFloat(), tween(OPEN_MS, easing = FastOutSlowInEasing))
         if (!o.open) onClosed()
     }
-    // At the fixed height nothing scrolls: the details always show whole, and the message gets
-    // the lines left above them, cut with "…"; held open whole, all of it.
+    // Nothing scrolls: at the fixed height the message gets the lines left above the details,
+    // cut with "…"; held open whole, all of it.
     val lines = if (o.whole) Int.MAX_VALUE else with(density) {
-        val room = capPx - o.details - 5.dp.toPx() - 10.dp.toPx()
-        (room / 18.sp.toPx()).toInt().coerceAtLeast(1)
+        ((capPx - o.details - gapPx - padPx) / 18.sp.toPx()).toInt().coerceAtLeast(1)
     }
     Box(
         Modifier.fillMaxWidth()
@@ -535,25 +539,31 @@ private fun OpenCard(repo: Repo, tree: Tree, row: Int, inks: TreeInks, o: OpenRo
             .clipToBounds()
             .graphicsLayer {
                 // The card fades with its height.
-                val full = minOf(o.natural, capPx).coerceAtLeast(1)
-                alpha = (o.height.value / full).coerceIn(0f, 1f)
+                alpha = (o.height.value / capPx.coerceAtLeast(1)).coerceIn(0f, 1f)
             },
     ) {
-        // The rest of the message, on from the row's line, then who, when and the rest.
-        Column(
+        // The rest of the message at the top, on from the row's line; who, when and the links at the bottom.
+        Box(
             Modifier.fillMaxWidth().wrapContentHeight(androidx.compose.ui.Alignment.Top, unbounded = true)
-                .onSizeChanged { o.natural = it.height }
-                .padding(start = 2.dp, end = 12.dp, top = 0.dp, bottom = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(5.dp),
+                .height(with(density) { natural.toDp() })
+                .padding(start = 2.dp, end = 12.dp, bottom = 10.dp),
         ) {
             if (rest.isNotEmpty()) {
-                Text(rest, color = c.text, fontSize = 13.sp, lineHeight = 18.sp, maxLines = lines, overflow = TextOverflow.Ellipsis)
+                Text(
+                    rest,
+                    color = c.text,
+                    fontSize = 13.sp,
+                    lineHeight = 18.sp,
+                    maxLines = lines,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.onSizeChanged { o.restH = it.height },
+                )
             }
             CommitBody(
                 pick(repo, tree, row, inks),
                 subject = false,
                 message = false,
-                modifier = Modifier.onSizeChanged { o.details = it.height },
+                modifier = Modifier.align(androidx.compose.ui.Alignment.BottomStart).onSizeChanged { o.details = it.height },
             )
         }
     }
