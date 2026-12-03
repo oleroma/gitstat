@@ -156,7 +156,7 @@ internal class TreeScroll {
     }
     val isScrollInProgress: Boolean get() = state.isScrollInProgress
 
-    fun setMax(m: Int) {
+    fun limit(m: Int) {
         val v = m.coerceAtLeast(0)
         if (v != max) max = v
         if (exact > v) {
@@ -607,7 +607,7 @@ private fun TreeCanvas(
             .layout { m, cons ->
                 val h = cons.maxHeight
                 if (viewH != h) viewH = h
-                scroll.setMax(tops().top(ids.size) + bottomPad - h)
+                scroll.limit(tops().top(ids.size) + bottomPad - h)
                 val p = m.measure(cons.copy(minHeight = h, maxHeight = h))
                 layout(p.width, h) { p.place(0, 0) }
             }
