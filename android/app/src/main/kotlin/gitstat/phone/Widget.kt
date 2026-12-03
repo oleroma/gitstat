@@ -98,6 +98,8 @@ private fun dot(h: Health) = when (h) {
     Health.UNKNOWN -> muted
 }
 
+/** The widget's side margin. */
+internal const val MARGIN = 16
 private const val ROW_DP = 30
 private const val NAME_DP = 110
 private const val STRIP_DP = 22
@@ -112,13 +114,13 @@ private fun WidgetBody(snap: Snapshot?, signedIn: Boolean, dark: Boolean, prefs:
 
     // A repo's view runs edge to edge, so an open row's ground spans the whole widget; its parts pad themselves.
     val edge = shown != null && signedIn
-    Column(GlanceModifier.fillMaxSize().background(bg).cornerRadius(16.dp).padding(horizontal = if (edge) 0.dp else 10.dp, vertical = 10.dp).clickable(open)) {
+    Column(GlanceModifier.fillMaxSize().background(bg).cornerRadius(16.dp).padding(horizontal = if (edge) 0.dp else MARGIN.dp, vertical = 14.dp).clickable(open)) {
         if (shown != null && signedIn) {
             RepoView(shown, dark, prefs)
             return@Column
         }
-        Row(GlanceModifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Text("gitstat", style = TextStyle(color = text, fontWeight = FontWeight.Bold, fontSize = 16.sp))
+        Row(GlanceModifier.fillMaxWidth().height(40.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text("gitstat", style = TextStyle(color = text, fontWeight = FontWeight.Bold, fontSize = 19.sp))
             Spacer(GlanceModifier.defaultWeight())
             val summary = when {
                 !signedIn -> "Tap to sign in"
@@ -126,7 +128,7 @@ private fun WidgetBody(snap: Snapshot?, signedIn: Boolean, dark: Boolean, prefs:
                 snap.redCount == 0 -> "all merged"
                 else -> "${snap.redCount} not merged"
             }
-            Text(summary, style = TextStyle(color = muted, fontSize = 14.sp))
+            Text(summary, style = TextStyle(color = muted, fontSize = 15.sp))
         }
         if (snap == null || !signedIn) return@Column
         RowsList(snap, dark)
@@ -141,7 +143,7 @@ private fun RowsList(snap: Snapshot, dark: Boolean) {
     val density = context.resources.displayMetrics.density
     val inks = TreeInks(dark)
     val bgArgb = if (dark) 0xFF2B2D31.toInt() else 0xFFFFFFFF.toInt()
-    val stripDp = (size.width.value - 20 - NAME_DP - 8 - 16 - 6).coerceAtLeast(20f)
+    val stripDp = (size.width.value - 2 * MARGIN - NAME_DP - 8 - 16 - 6).coerceAtLeast(20f)
     // Strips are drawn at most 2 px per dp: sharp enough, and light on the launcher's memory.
     val scale = minOf(density, 2f)
     LazyColumn(GlanceModifier.fillMaxSize().padding(top = 4.dp)) {
@@ -208,7 +210,7 @@ private fun RepoView(repo: Repo, dark: Boolean, prefs: Preferences) {
     }
     val sliceDp = sliceWidthDp(tree)
     // About how many characters a line of message holds, for "…" (widget text can't ellipsize itself).
-    val perLine = ((LocalSize.current.width.value - 20 - sliceDp - 6) / 7.6f).toInt().coerceAtLeast(10)
+    val perLine = ((LocalSize.current.width.value - 2 * MARGIN - sliceDp - 6) / 7.6f).toInt().coerceAtLeast(10)
     val rows = minOf(repo.commits.size, tree.rows, MAX_COMMITS)
     val opened = prefs[OPEN_COMMITS] ?: emptySet()
     LazyColumn(GlanceModifier.fillMaxSize().padding(top = 2.dp)) {
@@ -218,7 +220,7 @@ private fun RepoView(repo: Repo, dark: Boolean, prefs: Preferences) {
             val toggle = actionRunCallback<ToggleCommit>(actionParametersOf(SlugKey to repo.slug, CommitKey to commit.id))
             // An open row stands out on a darker ground.
             val ground = if (open) GlanceModifier.background(openGround) else GlanceModifier
-            Row(GlanceModifier.fillMaxWidth().then(ground).clickable(toggle, R.drawable.widget_press).padding(horizontal = 10.dp)) {
+            Row(GlanceModifier.fillMaxWidth().then(ground).clickable(toggle, R.drawable.widget_press).padding(horizontal = MARGIN.dp)) {
                 // The tree's slice for this row, and its lines carried on down past its message.
                 Column(GlanceModifier.width(sliceDp.dp).fillMaxHeight()) {
                     val slice = sliceBitmap(tree, r, inks, bgArgb, (sliceDp * scale).toInt(), (COMMIT_DP * scale).toInt(), scale, open = true, openAbove = r > 0)
@@ -295,27 +297,27 @@ private fun stableId(key: String): Long {
 /** The repo view's title row: ‹, then the repo's icon and name and how it stands. */
 @Composable
 private fun RepoHeader(repo: Repo, dark: Boolean, back: androidx.glance.action.Action, title: androidx.glance.action.Action) {
-    Row(GlanceModifier.fillMaxWidth().height(32.dp).padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+    Row(GlanceModifier.fillMaxWidth().height(48.dp).padding(horizontal = MARGIN.dp), verticalAlignment = Alignment.CenterVertically) {
         Box(
-            GlanceModifier.width(30.dp).height(26.dp).cornerRadius(8.dp).background(chip).clickable(back, R.drawable.widget_press),
+            GlanceModifier.width(40.dp).height(36.dp).cornerRadius(8.dp).background(chip).clickable(back, R.drawable.widget_press),
             contentAlignment = Alignment.Center,
         ) {
-            Text("‹", style = TextStyle(color = text, fontSize = 20.sp, fontWeight = FontWeight.Bold))
+            Text("‹", style = TextStyle(color = text, fontSize = 24.sp, fontWeight = FontWeight.Bold))
         }
-        Spacer(GlanceModifier.width(8.dp))
-        Row(GlanceModifier.defaultWeight().height(32.dp).clickable(title, R.drawable.widget_press), verticalAlignment = Alignment.CenterVertically) {
-            RepoMark(repo, dark)
-            Spacer(GlanceModifier.width(6.dp))
+        Spacer(GlanceModifier.width(10.dp))
+        Row(GlanceModifier.defaultWeight().height(48.dp).clickable(title, R.drawable.widget_press), verticalAlignment = Alignment.CenterVertically) {
+            RepoMark(repo, dark, 22)
+            Spacer(GlanceModifier.width(8.dp))
             Text(
                 repo.name,
-                style = TextStyle(color = text, fontWeight = FontWeight.Bold, fontSize = 16.sp),
+                style = TextStyle(color = text, fontWeight = FontWeight.Bold, fontSize = 19.sp),
                 maxLines = 1,
                 modifier = GlanceModifier.defaultWeight(),
             )
             val unmerged = repo.branches.count { it.hanging }
             Text(
                 if (unmerged > 0) "$unmerged not merged" else "all merged",
-                style = TextStyle(color = muted, fontSize = 14.sp),
+                style = TextStyle(color = muted, fontSize = 15.sp),
             )
         }
     }
@@ -323,19 +325,19 @@ private fun RepoHeader(repo: Repo, dark: Boolean, back: androidx.glance.action.A
 
 /** The repo's icon in its status colour, or its dot when it has none. */
 @Composable
-private fun RepoMark(repo: Repo, dark: Boolean) {
+private fun RepoMark(repo: Repo, dark: Boolean, dp: Int = 16) {
     val density = LocalContext.current.resources.displayMetrics.density
     val tone = when (repo.health) {
         Health.RED -> if (dark) Palette.redDark else Palette.redLight
         Health.GREEN -> if (dark) Palette.greenDark else Palette.greenLight
         Health.UNKNOWN -> if (dark) Color(0xFF9A9CA3) else Color(0xFF656D76)
     }
-    val icon = RepoIcons.bitmap(repo, tone.toArgb(), (16 * density).toInt())
+    val icon = RepoIcons.bitmap(repo, tone.toArgb(), (dp * density).toInt())
     if (icon != null) {
-        Image(ImageProvider(icon), contentDescription = null, modifier = GlanceModifier.size(16.dp))
+        Image(ImageProvider(icon), contentDescription = null, modifier = GlanceModifier.size(dp.dp))
     } else {
-        Box(GlanceModifier.size(16.dp), contentAlignment = Alignment.Center) {
-            Box(GlanceModifier.size(10.dp).cornerRadius(5.dp).background(dot(repo.health))) {}
+        Box(GlanceModifier.size(dp.dp), contentAlignment = Alignment.Center) {
+            Box(GlanceModifier.size((dp * 5 / 8).dp).cornerRadius((dp * 5 / 16).dp).background(dot(repo.health))) {}
         }
     }
 }
