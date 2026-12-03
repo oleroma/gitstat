@@ -532,10 +532,10 @@ aren't on the default branch yet, and green when everything is merged.
   commits were made, on a time ruler at the top that every open row shares,
   and each commit's card hangs under the tree (cards too close together
   stack; a card's tap shows the stack's next commit, its count zooms in).
-  ⤢ opens the stack as a deck over the list, as on the PC: the picked
-  commit in front with its whole card, the rest set back behind it; drag
-  up or down to flip through it, and grouped by day, week, month or year
-  its neighbours open beside it. The repo's name rides just past its
+  ⤢ opens the stack as a deck over the list, the screen's full width:
+  the picked commit in front with its whole card, the rest set back
+  behind it, as on the PC; drag up or down to flip through it, and swipe
+  sideways to the row's next card, older to the left. The repo's name rides just past its
   newest commit. Drag sideways to pan, pinch to zoom about the
   point between your fingers, down to a second a card wide. The button
   above the ruler toggles the timeline and **side by side**, where each

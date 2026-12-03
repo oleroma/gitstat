@@ -5,6 +5,11 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
+import gitstat.core.spanWords
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -66,14 +71,15 @@ private val ITEM_GAP = 4.dp
 private val FLIP = 36.dp
 
 /**
- * The stack view, as on the PC's panel: over the whole list, the stack opened by its card's ⤢
- * stands top to bottom at its card's place, newest first, as a deck: the commit picked in front,
- * open to its whole card with its change drawn as blocks and its size beside the stack's
- * biggest; the rest set back behind it, further and fainter the farther they are from it, their
- * lines still readable. Grouped by day, week, month or year, its neighbours in view open beside
- * it, each named by its slot. Dragging up or down flips through the stack (it never scrolls past
- * the view); a tap on a line picks it; ✕, back, or a tap beside the stacks shuts it.
+ * The stack view: a card's ⤢ opens its stack over the whole list, the full width of the screen,
+ * as a deck like the PC's: the commit picked in front, open to its whole card with its change
+ * drawn as blocks and its size beside the stack's biggest; the rest set back behind it, further
+ * and fainter the farther they are from it, their lines still readable. Dragging up or down
+ * flips through the stack (it never scrolls past the view); swiping sideways goes to the row's
+ * next card, older to the left, as the vertical view pages through repos. ✕, back, or a tap
+ * beside it shuts it.
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun StackView(state: ChronoState, trees: Map<String, Tree>, width: Dp) {
     val big = state.big ?: return
@@ -81,37 +87,45 @@ fun StackView(state: ChronoState, trees: Map<String, Tree>, width: Dp) {
     if (e <= 0f) return
     val repo = state.repos[big.slug] ?: return
     val tree = trees[big.slug] ?: return
+    if (big.piles.isEmpty()) return
     val c = LocalColors.current
     val dark = isSystemInDarkTheme()
     val inks = remember(dark) { TreeInks(dark) }
-    val density = LocalDensity.current
-    val colW = cardWidth()
     BackHandler(enabled = big.morph.open) { state.shutBig() }
-    val level = state.layout?.takeIf { it != Level.EACH }
+    val level = state.layout
     val offset = localOffset()
     fun title(ids: List<String>): String {
-        if (level == null) return repo.name
-        val row = repo.commits.indexOfFirst { it.id == ids.firstOrNull() }.coerceAtLeast(0)
-        return slotWords(level, level.start(moment(repo.commits, row), offset), offset).first
+        val rows = ids.mapNotNull { id -> repo.commits.indexOfFirst { it.id == id }.takeIf { it >= 0 } }
+        if (rows.isEmpty()) return repo.name
+        if (level != null && level != Level.EACH) {
+            return repo.name + " · " + slotWords(level, level.start(moment(repo.commits, rows[0]), offset), offset).first
+        }
+        return repo.name + " · " + spanWords(repo.commits[rows.last()].time.toDouble(), repo.commits[rows.first()].time.toDouble(), offset)
     }
-    BoxWithConstraints(
+    // A new opening starts at its own stack.
+    val pager = key(big.slug, big.start, big.piles.size) {
+        rememberPagerState(initialPage = big.start.coerceIn(0, big.piles.size - 1)) { big.piles.size }
+    }
+    Box(
         Modifier.fillMaxSize()
             .graphicsLayer { alpha = e }
             .background(c.surface)
             .pointerInput(Unit) { detectTapGestures { state.shutBig() } },
     ) {
-        val h = maxHeight
-        val margin = 8.dp
-        for ((i, pile) in (listOf(big.main) + big.others).withIndex()) {
-            key(pile.ids.first()) {
-                val left = with(density) { pile.left.toDp() }.coerceIn(margin, (width - colW - margin).coerceAtLeast(margin))
-                StackColumn(
-                    repo, tree, inks, state, pile, main = i == 0, title(pile.ids),
-                    Modifier.offset { IntOffset(left.roundToPx(), (margin + 12.dp * (1 - e)).roundToPx()) }
-                        .width(colW)
-                        .height(h - margin * 2),
-                )
-            }
+        HorizontalPager(
+            state = pager,
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(horizontal = 10.dp),
+            pageSpacing = 8.dp,
+            key = { big.piles[it].ids.first() },
+        ) { page ->
+            val pile = big.piles[page]
+            StackColumn(
+                repo, tree, inks, state, pile, main = true,
+                "${title(pile.ids)}  ${page + 1}/${big.piles.size}",
+                Modifier.fillMaxSize().padding(vertical = 8.dp)
+                    .graphicsLayer { translationY = 12.dp.toPx() * (1 - e) },
+            )
         }
     }
 }

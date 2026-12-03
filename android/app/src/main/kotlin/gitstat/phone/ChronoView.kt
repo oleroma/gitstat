@@ -342,7 +342,7 @@ fun ChronoStrip(
             if (e > 0f) {
                 for (l in laid) {
                     val g = l.group
-                    val alpha = e * (if (big != null && big.main.ids.firstOrNull() != repo.commits[g.rows[0]].id) 1f - be else 1f)
+                    val alpha = e * (if (big != null) 1f - be else 1f)
                     val to = Offset(g.attach, top)
                     for (row in g.rows.take(STEMS)) {
                         val from = Offset(xs[row], y(tree.nodes[row].lane.toFloat()) + dot.toPx() + 1f)
@@ -370,9 +370,15 @@ fun ChronoStrip(
         Box(Modifier.offset { IntOffset(nameX.roundToInt(), 0) }) { label() }
         if (e > 0f) {
             // Grouped by day, week, month or year, a stack opens with its neighbours in view beside it.
-            val grouped = scale.slots != null && scale.slots?.level != Level.EACH
-            val stacks = laid.filter { it.group.rows.size > 1 && it.group.left < view && it.group.left + px.cardW > 0f }
-                .map { Pile(it.group.rows.map { r -> repo.commits[r].id }, it.group.left) }
+            // The stack view pages through every card of the row, oldest first, laid out as here
+            // but along the whole history.
+            fun piles(): List<Pile> {
+                val lo = (xs.minOrNull() ?: 0f) - px.cardW
+                val hi = (xs.maxOrNull() ?: 0f) + px.cardW
+                val all = dots.map { it.first to it.second - lo }
+                val gs = if (scale.slots != null) slotGroups(all, hi - lo, cards) else groups(all, hi - lo, cards)
+                return gs.map { gr -> Pile(gr.rows.map { r -> repo.commits[r].id }, gr.left + lo) }.reversed()
+            }
             for (l in laid) {
                 val g = l.group
                 if (g.left >= view || g.left + px.cardW <= 0f) continue
@@ -385,8 +391,8 @@ fun ChronoStrip(
                     with(density) { px.cardW.toDp() }, with(density) { px.cardH.toDp() },
                     zoom = { n -> state.zoom(n, g.attach) },
                     open = {
-                        val main = Pile(g.rows.map { r -> repo.commits[r].id }, g.left)
-                        state.toggleBig(repo.slug, main, if (grouped) stacks.filter { it.ids[0] != lead } else emptyList())
+                        val all = piles()
+                        state.toggleBig(repo.slug, all, all.indexOfFirst { lead in it.ids }.coerceAtLeast(0))
                     },
                 )
             }
