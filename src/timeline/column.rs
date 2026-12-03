@@ -555,10 +555,20 @@ impl Timelines {
             }
         }
 
-        // The commit opened whole, over the whole column.
-        let maxed = graph
-            .as_ref()
-            .and_then(|g| t.maxed_view(this, g, &path, &colors, p));
+        // The commit opened whole, over the column's cards beside its
+        // tree, from top to foot.
+        let maxed = graph.as_ref().and_then(|g| {
+            let view = t.maxed_view(this, g, &path, &colors, p)?;
+            Some(
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left(px(geo.text_left() - 4.0))
+                    .right(px(4.0))
+                    .child(view),
+            )
+        });
         let loaded = graph.is_some();
         // How far down the column's last row ends, and whether it is the
         // oldest commit: for the fades at its ends.

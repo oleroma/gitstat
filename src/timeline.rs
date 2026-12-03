@@ -1235,20 +1235,27 @@ impl Timelines {
             ),
             _ => (Vec::new(), false),
         };
-        // The commit opened whole, over the strip under its ruler.
-        let maxed = graph
-            .as_ref()
-            .filter(|_| open_t > 0.0)
-            .and_then(|g| t.maxed_view(this, g, &path, &Colors::new(dark, p), p))
-            .map(|view| {
+        // The commit opened whole, over its stack's card from its top to
+        // the strip's foot, as wide as the card.
+        let maxed = graph.as_ref().filter(|_| open_t > 0.0).and_then(|g| {
+            let lead = &t.maxed.as_ref().filter(|m| m.path == path)?.ids[0];
+            let gr = groups.iter().find(|gr| {
+                gr.rows
+                    .first()
+                    .and_then(|&r| g.commits.get(r))
+                    .is_some_and(|c| &c.id == lead)
+            })?;
+            let view = t.maxed_view(this, g, &path, &Colors::new(dark, p), p)?;
+            Some(
                 div()
                     .absolute()
-                    .left_0()
-                    .right_0()
+                    .left(px(gr.left))
+                    .w(px(chrono::CARD_W))
                     .bottom_0()
-                    .top(px(ruler + STRIP_BAND))
-                    .child(view)
-            });
+                    .top(px(ruler + STRIP_BAND + chrono::STEM))
+                    .child(view),
+            )
+        });
         let wanted: Vec<usize> = groups
             .iter()
             .filter_map(|g| g.rows.get(g.shown).copied())

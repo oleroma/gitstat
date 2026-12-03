@@ -150,7 +150,7 @@ month a slot (the newest open into its days), where the wheel only scrolls, and 
 picked commit open in a frame of fixed height (the wheel reads on down a
 long one), three newer commits' lines over it and three older under it,
 fading away from it. Ctrl+wheel flips the deck, and a click on a line picks
-that commit. A right click on a deck opens its commit whole over the repo's strip,
+that commit. A right click on a deck opens its commit whole in its place, down to the strip's foot,
 as in the window. A click on the deck, or on the slot's words on the ruler,
 opens the slot into the slots under it, which take its place side by side,
 with no gap, between its neighbours. On the ruler each slot is shaded by its scale,
