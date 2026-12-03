@@ -523,9 +523,46 @@ aren't on the default branch yet, and green when everything is merged.
 
 - **The app** shows one repo per screen with its tree filling the width:
   swipe sideways for the next repo (red ones first) and scroll down through
-  its history. Tapping the name opens its branches and pull requests.
+  its history under its header, which stays in view. Tapping the header shows the repo's health in place of its
+  tree, as on the PC: open pull requests, branches by fate, the last 30
+  days' commits and how the default branch stands (tap again, or back, for
+  the tree). Each commit's row shows the first line of its message;
+  tap a row to open it to a fixed height, as on the PC: the rest of the
+  message runs on in a card under it with its id, author, time, size and
+  branches. Every open card is the same height, its details and links
+  at the bottom in the same place on every row; nothing scrolls, a long
+  message is cut with "…". A long hold opens it to its full height,
+  and it folds back to the fixed height when you swipe to another repo;
+  tap it again to close it. As on the PC's table, thin lines part the
+  rows, a row opens across every repo (swipe to the next and the same row
+  is open there), and every repo's tree scrolls together: each row is as
+  tall as its tallest cell in any repo, so swiping across repos reads like
+  one big table, as on the PC.
+- **The rows view** (↔) shows a row per repo, like the PC's panel. Tap a
+  strip to open it into its **chronology**: its dots glide to when their
+  commits were made, on a time ruler at the top that every open row shares,
+  and each commit's card hangs under the tree (cards too close together
+  stack; a card's tap shows the stack's next commit, its count zooms in).
+  ⤢ opens the stack as a deck over the list, the screen's full width:
+  the picked commit in front with its card, the rest set back behind it,
+  as on the PC. The open card stays in place with three commits above it
+  and at least three below (a long one is cut there); tap it to see the
+  commit on its own, whole (a tap anywhere but its buttons goes back). Drag up or down to flip through it, and swipe
+  sideways to the row's next card, older to the left. The repo's name rides just past its
+  newest commit. Drag sideways to pan, pinch to zoom about the
+  point between your fingers, down to a second a card wide. The button
+  above the ruler toggles the timeline and **side by side**, where each
+  commit gets a slot of its own, or each hour, day, week, month or year
+  one card (chosen beside the button; a pinch there goes finer or
+  coarser). A tap on its tree closes the row.
 - **The widget** lists a row per repo, red ones first, each with its dot,
-  name and tree as a strip, newest commit on the right, as in the tray.
+  name and tree as a strip, newest commit on the right, as in the tray,
+  with no title over them.
+  A tap on a row shows that repo's tree, vertical as in the app, a
+  commit per row with the first line of its message; a commit's tap
+  opens the whole message with its id, author, time and size, as in the
+  app's vertical view. A tap on the repo's icon and name at the top
+  shows its health, as the app's header does, and ‹ goes back a step.
 - **In the background** it refreshes every 15 minutes while online and
   notifies when a repo turns red, naming the branches that aren't merged.
 

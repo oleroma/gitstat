@@ -10,6 +10,8 @@ data class Commit(
     val time: Long,
     val subject: String,
     val author: String = "",
+    /** The rest of its message past the subject, trimmed: "" when it has none (or wasn't read). */
+    val body: String = "",
 )
 
 /** What a dot's colour says, as on the PC (src/graph.rs `Class` and the PR states). */

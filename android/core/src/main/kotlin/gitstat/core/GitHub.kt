@@ -160,7 +160,20 @@ class GitHub(private val post: (query: String) -> String) {
             append("}")
         }
 
-        private const val COMMIT = "oid committedDate messageHeadline author{name} parents(first:3){nodes{oid}}"
+        /**
+         * A message's subject: its first line, whole. (GitHub's messageHeadline cuts a long one
+         * at about 70 chars with "…" and starts messageBody with the rest, so the message is
+         * read whole and split here.)
+         */
+        fun subjectOf(message: String): String = message.trim().substringBefore('\n').trim().take(500)
+
+        /** A message's body: what follows its first line, trimmed. */
+        fun bodyOf(message: String): String = message.trim().substringAfter('\n', "").trim().take(MAX_BODY)
+
+        /** The most of a commit's message body kept in the snapshot, chars. */
+        private const val MAX_BODY = 4_000
+
+        private const val COMMIT = "oid committedDate message author{name} parents(first:3){nodes{oid}}"
 
         fun commitQuery(repo: Repo, id: String): String =
             "query{repository(owner:${quote(repo.owner)},name:${quote(repo.name)})" +
@@ -222,8 +235,9 @@ class GitHub(private val post: (query: String) -> String) {
                         id = id,
                         parents = n.obj("parents").arr("nodes").mapNotNull { (it as? JsonObject)?.str("oid") },
                         time = n.str("committedDate")?.let { seconds(it) } ?: 0,
-                        subject = (n.str("messageHeadline") ?: "").take(120),
+                        subject = subjectOf(n.str("message") ?: ""),
                         author = n.obj("author").str("name") ?: "",
+                        body = bodyOf(n.str("message") ?: ""),
                     )
                 }
             }

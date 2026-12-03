@@ -108,3 +108,113 @@ fun stripBitmap(tree: Tree, inks: TreeInks, bg: Int, widthPx: Int, heightPx: Int
     }
     return bmp
 }
+
+/**
+ * Row [row] of [tree] as a vertical slice, for the widget's repo view: its dot on its lane
+ * (lanes left to right) and the lines through its row, each row [heightPx] tall, so slices
+ * stacked one under the other draw the whole tree as the app's vertical view does. An [open]
+ * row has its commit's card under it ([gapBitmap] carries the lines past it), so its bends end
+ * at its slice's foot; [openAbove] when the row above is open, whose bends are done by then.
+ */
+fun sliceBitmap(
+    tree: Tree,
+    row: Int,
+    inks: TreeInks,
+    bg: Int,
+    widthPx: Int,
+    heightPx: Int,
+    density: Float,
+    open: Boolean = false,
+    openAbove: Boolean = false,
+    /** Ring the dot, for an open commit. */
+    ring: Boolean = open,
+): Bitmap {
+    val bmp = Bitmap.createBitmap(widthPx.coerceAtLeast(1), heightPx.coerceAtLeast(1), Bitmap.Config.ARGB_8888)
+    val c = Canvas(bmp)
+    val h = heightPx.toFloat()
+    fun x(l: Float) = sliceX(tree, l, density)
+    fun y(r: Float) = h / 2 + (r - row) * h
+    val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 1.5f * density
+        strokeCap = Paint.Cap.ROUND
+    }
+    val path = Path()
+    for (e in tree.edges) {
+        paint.color = inks.edge(tree, e)
+        for (s in Tree.segments(e, tree.rows)) {
+            if (maxOf(s.row1, s.row2) < row - 1 || minOf(s.row1, s.row2) > row + 1) continue
+            val ax = x(s.lane1)
+            val ay = y(s.row1)
+            val bx = x(s.lane2)
+            val by = y(s.row2)
+            path.reset()
+            if (s.curve && ax != bx && openAbove && s.row1 == (row - 1).toFloat()) {
+                // Bent already, above the open row's card.
+                path.moveTo(bx, ay)
+                path.lineTo(bx, by)
+            } else if (s.curve && ax != bx) {
+                // As in the app: the bend takes the first row (half of it under an open one), then runs straight down.
+                val bend = minOf(by - ay, if (open && s.row1 == row.toFloat()) h / 2 else h)
+                val ym = ay + bend / 2
+                path.moveTo(ax, ay)
+                path.cubicTo(ax, ym, bx, ym, bx, ay + bend)
+                if (ay + bend < by) path.lineTo(bx, by)
+            } else {
+                path.moveTo(ax, ay)
+                path.lineTo(bx, by)
+            }
+            c.drawPath(path, paint)
+        }
+    }
+    if (row in 0 until tree.rows) {
+        val n = tree.nodes[row]
+        val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+        val cx = x(n.lane.toFloat())
+        val r = 4f * density
+        fill.color = inks.node(tree, row)
+        c.drawCircle(cx, h / 2, r, fill)
+        if (n.merge) {
+            fill.color = bg
+            c.drawCircle(cx, h / 2, r * 0.45f, fill)
+        }
+        if (ring) {
+            fill.style = Paint.Style.STROKE
+            fill.strokeWidth = 1.5f * density
+            fill.color = inks.node(tree, row)
+            c.drawCircle(cx, h / 2, r * 1.9f, fill)
+        }
+    }
+    return bmp
+}
+
+/**
+ * The lines running past row [row]'s open card, straight down: the widget stretches it to the
+ * card's height.
+ */
+fun gapBitmap(tree: Tree, row: Int, inks: TreeInks, widthPx: Int, heightPx: Int, density: Float): Bitmap {
+    val bmp = Bitmap.createBitmap(widthPx.coerceAtLeast(1), heightPx.coerceAtLeast(1), Bitmap.Config.ARGB_8888)
+    val c = Canvas(bmp)
+    val paint = Paint().apply { strokeWidth = 1.5f * density }
+    val r = row.toFloat()
+    for (e in tree.edges) {
+        paint.color = inks.edge(tree, e)
+        for (s in Tree.segments(e, tree.rows)) {
+            if (s.row1 > r || s.row2 <= r) continue
+            val l = when {
+                s.curve || s.lane1 == s.lane2 -> s.lane2
+                else -> s.lane1 + (s.lane2 - s.lane1) * ((r + 0.5f - s.row1) / (s.row2 - s.row1))
+            }
+            val x = sliceX(tree, l, density)
+            c.drawLine(x, 0f, x, heightPx.toFloat(), paint)
+        }
+    }
+    return bmp
+}
+
+// The first lane sits far enough in that an open dot's ring (4 dp × 1.9, and its stroke) isn't cut.
+private fun sliceX(tree: Tree, l: Float, density: Float): Float =
+    10f * density + l.coerceAtMost((tree.width.coerceIn(1, MAX_LANES) - 1).toFloat()) * 12f * density
+
+/** How wide [tree]'s slices are, in dp. */
+fun sliceWidthDp(tree: Tree): Float = 20f + 12f * (tree.width.coerceIn(1, MAX_LANES) - 1)

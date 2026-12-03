@@ -168,11 +168,11 @@ private fun RepoScreen(state: UiState) {
     val scope = rememberCoroutineScope()
     var menu by remember { mutableStateOf(false) }
     var sheet by remember { mutableStateOf<String?>(null) }
-    var picked by remember { mutableStateOf<Picked?>(null) }
     var health by remember { mutableStateOf(false) }
-    // The commit under the finger during a sweep, and the last one picked, which stays ringed.
+    // The commit under the finger during a sweep.
     var sweep by remember { mutableStateOf<Sweep?>(null) }
-    var lastPicked by remember { mutableStateOf<Picked?>(null) }
+    // The horizontal view's open chronology rows and their ruler, kept while the views switch.
+    val chrono = remember { ChronoState() }
     // The repo the vertical view opens at, when one was tapped in the horizontal view.
     var focus by rememberSaveable { mutableStateOf<String?>(null) }
     // The repo lit in the horizontal view, and whether that view should scroll to it on opening.
@@ -235,7 +235,7 @@ private fun RepoScreen(state: UiState) {
             modifier = Modifier.fillMaxSize().padding(pad),
         ) {
             val snap = state.snapshot
-            val shown = sweep?.picked ?: picked ?: lastPicked
+            val shown = sweep?.picked
             CompositionLocalProvider(
                 LocalTouch provides Touch(shown?.let { it.repo.slug to it.commit.id }) { sweep = it },
             ) {
@@ -268,7 +268,7 @@ private fun RepoScreen(state: UiState) {
                     jump = jump,
                     onHighlight = { lit = it; jump = false },
                     onRepo = { lit = it.slug; jump = false; focus = it.slug; Hub.setRows(context, false) },
-                    onCommit = { picked = it; lastPicked = it },
+                    chrono = chrono,
                 )
             } else {
                 Board(
@@ -278,8 +278,6 @@ private fun RepoScreen(state: UiState) {
                     menu = actions,
                     onHealth = { health = true },
                     onTab = { lit = it.slug; jump = true; Hub.setRows(context, true) },
-                    onRepo = { sheet = it.slug },
-                    onCommit = { picked = it; lastPicked = it },
                 )
             }
             }
@@ -302,7 +300,6 @@ private fun RepoScreen(state: UiState) {
             TodoSheet(snap, state.problem)
         }
     }
-    picked?.let { p -> CommitPopup(p) { picked = null } }
 }
 
 /** The kinds of thing in the to-do list, each with its badge and its line in the filter. */

@@ -1,8 +1,5 @@
 package gitstat.phone
 
-import android.content.ClipData
-import android.content.ClipboardManager
-import android.content.Context
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
@@ -48,7 +45,6 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.font.FontFamily
@@ -57,16 +53,13 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Dialog
-import gitstat.core.CommitDetail
+import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.launch
 import gitstat.core.Ink
 import gitstat.core.Repo
 import gitstat.core.Snapshot
 import gitstat.core.Tree
 import gitstat.core.tree
-import java.time.Instant
-import java.time.ZoneOffset
-import java.time.format.DateTimeFormatter
 
 /** Strip geometry, as the PC's panel draws its strips (src/timeline.rs), a little larger for touch. */
 private val STEP = 20.dp
@@ -125,20 +118,32 @@ fun RowsView(
     jump: Boolean,
     onHighlight: (String) -> Unit,
     onRepo: (Repo) -> Unit,
-    onCommit: (Picked) -> Unit,
+    chrono: ChronoState,
 ) {
     val c = LocalColors.current
     val uri = LocalUriHandler.current
+    val scope = rememberCoroutineScope()
     val repos = remember(snap) { snap.sorted() }
     val trees = remember(snap) { repos.associate { it.slug to it.tree() } }
+    chrono.repos = repos.associateBy { it.slug }
+    ChronoTicker(chrono)
     val list = rememberLazyListState()
     LaunchedEffect(jump, highlight) {
         val i = repos.indexOfFirst { it.slug == highlight }
         // Item 0 is the header, so item i is the row above the lit one: it stays in sight too.
         if (jump && i >= 0) list.animateScrollToItem(i)
     }
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+    val screenW = maxWidth
+    val stripW = (screenW - NAME_W - GAP - EDGE).coerceAtLeast(0.dp)
+    val density = LocalDensity.current
+    chrono.right = with(density) { stripW.toPx() }
+    chrono.pad = with(density) { (STEP / 2).toPx() }
+    chrono.slot = slotPx()
     LazyColumn(Modifier.fillMaxSize(), state = list, contentPadding = PaddingValues(bottom = 24.dp)) {
         item { top() }
+        // The time ruler every open row shares, held at the top while any row is open.
+        stickyHeader(key = "ruler") { RulerBar(chrono, stripW) }
         items(repos, key = { it.slug }) { repo ->
             // As on the PC's panel: the tree on the left running back into history, the
             // newest commit next to the repo's icon and name on the right, icons in a column.
@@ -154,7 +159,9 @@ fun RowsView(
             ) {
                 val w = maxWidth
                 val view = (w - NAME_W - GAP - EDGE).coerceAtLeast(0.dp)
-                val treeW = maxOf(view, STEP * (tree.rows + 1))
+                // Opened into its chronology, the strip is the view's width and pans in time instead.
+                val timed = chrono.rows.containsKey(repo.slug)
+                val treeW = if (timed) view else maxOf(view, STEP * (tree.rows + 1))
                 val infoW = (w - NAME_W - EDGE).coerceAtLeast(0.dp)
                 val density = LocalDensity.current
                 val rest = with(density) { (treeW - view).roundToPx() }
@@ -162,50 +169,74 @@ fun RowsView(
                 val scroll = remember(rest, info) { ScrollState(rest) }
                 val fling = peekFling(scroll, rest, info, historyBelow = true)
                 LaunchedEffect(scroll.isScrollInProgress) { if (scroll.isScrollInProgress) onHighlight(repo.slug) }
-                Row(
-                    Modifier.horizontalScroll(scroll, flingBehavior = fling),
-                    verticalAlignment = Alignment.CenterVertically,
+                // Opens its chronology: from where the strip rests, as the PC's panel glides home first.
+                val openChrono: (String?) -> Unit = { id ->
+                    onHighlight(repo.slug)
+                    scope.launch {
+                        if (scroll.value != rest) scroll.animateScrollTo(rest)
+                        if (id != null) chrono.chosen = id
+                        chrono.toggle(repo.slug, open = true)
+                    }
+                }
+                // The repo's icon, name and state, beside its newest commit.
+                val label: @Composable () -> Unit = {
+                Column(
+                    Modifier.width(NAME_W)
+                        .height(STRIP_H)
+                        .combinedClickable(onLongClick = { uri.openUri(repo.url) }) { onRepo(repo) }
+                        .padding(vertical = 6.dp),
+                    verticalArrangement = Arrangement.Center,
                 ) {
-                    StripCanvas(repo, tree, treeW) { onHighlight(repo.slug); onCommit(it) }
-                    Spacer(Modifier.width(GAP))
-                    Column(
-                        Modifier.width(NAME_W)
-                            .combinedClickable(onLongClick = { uri.openUri(repo.url) }) { onRepo(repo) }
-                            .padding(vertical = 6.dp),
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            RepoMark(repo, 20.dp)
-                            Spacer(Modifier.width(6.dp))
-                            Text(
-                                repo.name,
-                                color = c.text,
-                                fontSize = 14.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f, fill = false),
-                            )
-                        }
-                        val n = repo.hanging.size
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        RepoMark(repo, 20.dp)
+                        Spacer(Modifier.width(6.dp))
                         Text(
-                            if (repo.problem != null) "couldn't read" else if (n > 0) "$n not merged" else "all merged",
-                            color = if (n > 0) c.red else c.muted,
-                            fontSize = 11.sp,
+                            repo.name,
+                            color = c.text,
+                            fontSize = 14.sp,
                             maxLines = 1,
-                            // Under the name, past the icon.
-                            modifier = Modifier.padding(start = 26.dp),
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
                         )
                     }
-                    RepoFacts(
-                        repo,
-                        snap.login,
-                        compact = true,
-                        // Starts past the screen's edge margin, so none of it shows while the row rests.
-                        modifier = Modifier.width(infoW).padding(start = EDGE + 8.dp, end = EDGE),
+                    val n = repo.hanging.size
+                    Text(
+                        if (repo.problem != null) "couldn't read" else if (n > 0) "$n not merged" else "all merged",
+                        color = if (n > 0) c.red else c.muted,
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                        // Under the name, past the icon.
+                        modifier = Modifier.padding(start = 26.dp),
                     )
+                }
+                }
+                if (timed) {
+                    // Open, the strip runs the whole width and pans in time; the name rides just
+                    // past the newest commit, so it always marks where the timeline begins.
+                    ChronoStrip(repo, tree, chrono, treeW, w, STEP, STRIP_H, STRIP_LANES, STRIP_LANE, STRIP_DOT, GAP, label)
+                } else {
+                    Row(
+                        Modifier.horizontalScroll(scroll, flingBehavior = fling),
+                        verticalAlignment = Alignment.Top,
+                    ) {
+                        StripCanvas(repo, tree, treeW) { openChrono(it.commit.id) }
+                        Spacer(Modifier.width(GAP))
+                        label()
+                        RepoFacts(
+                            repo,
+                            snap.login,
+                            compact = true,
+                            // Starts past the screen's edge margin, so none of it shows while the row rests.
+                            modifier = Modifier.width(infoW).padding(start = EDGE + 8.dp, end = EDGE),
+                        )
+                    }
                 }
             }
             Box(Modifier.fillMaxWidth().padding(end = 12.dp).height(1.dp).background(c.border))
         }
+    }
+    // An open stack, over the whole list.
+    StackView(chrono, trees, screenW)
     }
 }
 
@@ -268,77 +299,3 @@ private fun StripCanvas(repo: Repo, tree: Tree, width: Dp, onCommit: (Picked) ->
     }
 }
 
-private val UTC = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm").withZone(ZoneOffset.UTC)
-
-/**
- * A commit's card, as the PC shows one: its short id in its dot's colour and its subject, the
- * rest of its message, who and when, its size, and its branches and what its colour says.
- */
-@Composable
-fun CommitPopup(p: Picked, onDismiss: () -> Unit) {
-    val c = LocalColors.current
-    val context = LocalContext.current
-    val uri = LocalUriHandler.current
-    var detail by remember(p) { mutableStateOf<CommitDetail?>(null) }
-    var failed by remember(p) { mutableStateOf(false) }
-    LaunchedEffect(p) {
-        Hub.commit(context, p.repo, p.commit.id)
-            .onSuccess { detail = it }
-            .onFailure { failed = true }
-    }
-    Dialog(onDismissRequest = onDismiss) {
-        Column(
-            Modifier.fillMaxWidth()
-                .background(c.surface, RoundedCornerShape(14.dp))
-                .border(1.dp, c.border, RoundedCornerShape(14.dp))
-                .padding(16.dp)
-                .verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            Row {
-                Text(
-                    p.commit.id.take(7),
-                    color = Color(p.color),
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 14.sp,
-                )
-                Spacer(Modifier.width(8.dp))
-                Text(p.commit.subject, color = c.text, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
-            }
-            val body = detail?.message?.substringAfter('\n', "")?.trim().orEmpty()
-            if (body.isNotEmpty()) Text(body, color = c.text, fontSize = 13.sp)
-            val time = p.commit.time
-            Text(
-                listOf(
-                    p.commit.author.ifEmpty { "someone" },
-                    ago(time * 1000),
-                    UTC.format(Instant.ofEpochSecond(time)) + " UTC",
-                ).joinToString(" · "),
-                color = c.muted,
-                fontSize = 13.sp,
-            )
-            val d = detail
-            Text(
-                when {
-                    d?.additions != null && d.deletions != null ->
-                        "+${d.additions} −${d.deletions}" + (d.files?.let { " in $it file" + if (it == 1) "" else "s" } ?: "")
-                    failed -> "Couldn't read its size"
-                    else -> "…"
-                },
-                color = c.muted,
-                fontSize = 13.sp,
-            )
-            val parts = p.refs + listOfNotNull(p.what.ifEmpty { null })
-            if (parts.isNotEmpty()) Text(parts.joinToString(" · "), color = c.muted, fontSize = 13.sp)
-            Row(horizontalArrangement = Arrangement.End, modifier = Modifier.fillMaxWidth()) {
-                TextButton(onClick = { copy(context, p.commit.id) }) { Text("Copy id") }
-                TextButton(onClick = { uri.openUri("${p.repo.url}/commit/${p.commit.id}") }) { Text("Open on GitHub") }
-            }
-        }
-    }
-}
-
-private fun copy(context: Context, text: String) {
-    val cm = context.getSystemService(ClipboardManager::class.java) ?: return
-    cm.setPrimaryClip(ClipData.newPlainText("commit", text))
-}
