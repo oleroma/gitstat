@@ -356,6 +356,17 @@ impl Timelines {
                 }))
                 .into_any_element()
         });
+        // To either end of the timeline: the newest at its top.
+        let ends = div().flex().gap(px(8.0)).children(
+            [("newest", "▲ newest", false), ("oldest", "▼ oldest", true)]
+                .into_iter()
+                .map(|(key, words, oldest)| {
+                    let seek = this.clone();
+                    chip(key, words, false).on_click(move |_, _, cx| {
+                        seek.update(cx, |t, cx| t.seek_end(Axis::Table, oldest, cx));
+                    })
+                }),
+        );
         let chips = div()
             .absolute()
             .top(px(8.0))
@@ -367,6 +378,8 @@ impl Timelines {
             .text_size(px(10.5))
             .line_height(px(13.0))
             .children(modes)
+            .child(div().h(px(4.0)))
+            .child(ends)
             .child(div().h(px(4.0)))
             .children(levels);
 
@@ -661,7 +674,9 @@ fn paint_ruler(
             let tone = if r.hot == Some(b.key) {
                 colors.trunk.opacity(0.75 * t)
             } else {
-                colors.ruler.opacity(chrono::ink(b.level) * 0.55 * t)
+                colors
+                    .ruler
+                    .opacity((0.15 + 1.2 * chrono::pill_fill(b.level)) * t)
             };
             window.paint_quad(
                 fill(

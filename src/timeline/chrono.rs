@@ -29,7 +29,7 @@ pub(super) fn moment(g: &RepoGraph, row: usize) -> f64 {
 /// Logical px the time ruler under the panel's top bar takes: a tier of
 /// coarse labels (the month or year), a tier of fine ones, and a band
 /// showing where the open rows' commits fall.
-pub const RULER: f32 = 46.0;
+pub const RULER: f32 = 48.0;
 /// How long after a zoom from a tree the next one keeps its commit.
 const PIVOT_HOLD: Duration = Duration::from_millis(900);
 /// How long the mark of the time a zoom keeps put stays on the ruler.
@@ -362,7 +362,7 @@ pub(super) fn ruler_height(s: &Scale) -> f32 {
 const SPREAD_IN: f32 = 14.0;
 
 /// Side by side, the ruler keeps room for the layout buttons beside it.
-const RULER_SIDE_MIN: f32 = 34.0;
+const RULER_SIDE_MIN: f32 = 48.0;
 
 /// How dark a level's dots and pills are on a ruler: the finer, the
 /// darker.
@@ -374,6 +374,19 @@ pub fn ink(level: Level) -> f32 {
         Level::Day => 0.65,
         Level::Hour => 0.8,
         Level::Each => 0.9,
+    }
+}
+
+/// How strongly a level's pill on the panel's ruler is filled: the year
+/// lightest, each finer level clearly darker, a single commit's darkest.
+pub fn pill_fill(level: Level) -> f32 {
+    match level {
+        Level::Year => 0.12,
+        Level::Month => 0.22,
+        Level::Week => 0.28,
+        Level::Day => 0.34,
+        Level::Hour => 0.48,
+        Level::Each => 0.62,
     }
 }
 
@@ -1182,6 +1195,7 @@ impl Timelines {
 
     /// Pans the ruler to `pan` px into the past, at once (a drag).
     pub(super) fn pan_to(&mut self, a: Axis, pan: f64, cx: &mut Context<Self>) {
+        self.seek_oldest = None;
         let now = Instant::now();
         let (lo, hi) = self.pan_bounds(a);
         let r = self.ruler_mut(a);
@@ -1200,8 +1214,38 @@ impl Timelines {
         cx.notify();
     }
 
+    /// Glides axis `a`'s ruler to its newest end, or to its oldest: then
+    /// the trees' history loads to its first commit, the ruler following
+    /// each page in, until a pan or a scroll takes over.
+    pub(super) fn seek_end(&mut self, a: Axis, oldest: bool, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        let (lo, hi) = self.pan_bounds(a);
+        let r = self.ruler_mut(a);
+        r.glide_from(now, MORPH);
+        r.pivot = None;
+        r.pan = if oldest { hi } else { lo };
+        self.seek_oldest = None;
+        if oldest {
+            let more: Vec<PathBuf> = self
+                .ruled(a)
+                .into_iter()
+                .filter(|(_, g)| !g.end)
+                .map(|(p, _)| p.clone())
+                .collect();
+            if !more.is_empty() {
+                self.seek_oldest = Some(a);
+            }
+            for p in more {
+                self.load_more(&p, cx);
+            }
+        }
+        self.unhover();
+        cx.notify();
+    }
+
     /// Pans the ruler by `dx` px into the past, gliding (the wheel).
     pub(super) fn pan_by(&mut self, a: Axis, dx: f32, cx: &mut Context<Self>) {
+        self.seek_oldest = None;
         let now = Instant::now();
         let (lo, hi) = self.pan_bounds(a);
         let r = self.ruler_mut(a);
@@ -2031,12 +2075,14 @@ impl Timelines {
     /// The wheel on a column: every column scrolls `dy` px through time,
     /// down into the past, gliding.
     pub fn table_scroll(&mut self, dy: f32, cx: &mut Context<Self>) {
+        self.seek_oldest = None;
         self.pan_by(Axis::Table, dy, cx);
     }
 
     /// A drag on a column: every column follows the mouse `dy` px down,
     /// at once.
     pub fn table_drag(&mut self, dy: f32, cx: &mut Context<Self>) {
+        self.seek_oldest = None;
         let pan = self.table_ruler.pan - dy as f64;
         self.pan_to(Axis::Table, pan, cx);
     }

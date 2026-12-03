@@ -172,7 +172,10 @@ coarsest on top, and grows a lane for each level opened. Every slot is a
 pill on its lane holding its name, right over its stack: a press opens it,
 and opened it stretches over the slots it opened into, whose pills lie on
 the lane under it; a press on it folds it back. Pills light under the
-mouse. Side by side, a slot's dots on the tree spread evenly over its
+mouse, and the finer the level, the darker its pills, a year's lightest.
+Under the layout buttons, **⇤ oldest** and **newest ⇥** glide the ruler to
+either end of the timeline, the oldest end loading history as it goes (in
+the window, **▲ newest** and **▼ oldest**). Side by side, a slot's dots on the tree spread evenly over its
 card's width, newest at the right, and the dot whose card shows is ringed.
 A slot or row holding a single commit doesn't open. A double click on a
 commit's dot in a row's tree, open or not, opens the row and every slot

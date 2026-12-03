@@ -338,6 +338,8 @@ pub struct Timelines {
     ruler_top: f32,
     /// The panel ruler's slot under the mouse that opens, lit.
     ruler_hot: Option<(chrono::Level, i64)>,
+    /// The ruler gliding to its oldest end, following history in.
+    seek_oldest: Option<Axis>,
     /// The time the last zoom from a tree kept put, and when: marked on
     /// the ruler for a moment.
     ruler_pivot: Option<(f64, Instant)>,
@@ -489,6 +491,7 @@ impl Timelines {
             ruler_at: (0.0, 0.0),
             ruler_top: 0.0,
             ruler_hot: None,
+            seek_oldest: None,
             ruler_pivot: None,
             chrono_parked: Vec::new(),
             chrono_pick: HashMap::new(),
@@ -757,6 +760,10 @@ impl Timelines {
                 slot.loading_more = false;
                 if let Some(g) = &mut slot.graph {
                     Arc::make_mut(g).append(commits, end);
+                }
+                // On its way to the oldest end: on, with this page in.
+                if let Some(a) = self.seek_oldest {
+                    self.seek_end(a, true, cx);
                 }
             }
             Ok(Loaded::Page(More::Reload)) => self.reload(path, cx),
@@ -1843,6 +1850,17 @@ impl Timelines {
                 })
             }),
         );
+        // To either end of the timeline.
+        let ends = div().flex().gap(px(8.0)).children(
+            [("oldest", "⇤ oldest", true), ("newest", "newest ⇥", false)]
+                .into_iter()
+                .map(|(key, words, oldest)| {
+                    let seek = this.clone();
+                    chip(key, words, false).on_click(move |_, _, cx| {
+                        seek.update(cx, |t, cx| t.seek_end(Axis::Panel, oldest, cx));
+                    })
+                }),
+        );
         let levels = layout.map(|layout| {
             div()
                 .flex()
@@ -1865,6 +1883,7 @@ impl Timelines {
             .line_height(px(14.0))
             .opacity(open)
             .child(modes)
+            .child(ends)
             .children(levels);
         let colors = Colors::new(dark, p);
         let (hover, wheel, placed, click) =
@@ -3146,16 +3165,14 @@ fn chrono_lanes(
         let y = lane(d);
         let on = hot == Some((r.level, r.start as i64));
         let opens = r.opens();
-        let ink_k = chrono::ink(r.level);
+        let fill_k = chrono::pill_fill(r.level);
         if opens {
             // A button: lit under the mouse; a press opens it, or folds it
             // back.
             let tone = if on {
-                ink::over(colors.trunk.opacity(0.45 * t), ground)
-            } else if r.open {
-                ink::over(colors.ruler.opacity(ink_k * 0.45 * t), ground)
+                ink::over(colors.trunk.opacity(0.6 * t), ground)
             } else {
-                ink::over(colors.ruler.opacity(ink_k * 0.25 * t), ground)
+                ink::over(colors.ruler.opacity(fill_k * t), ground)
             };
             let (a0, b0) = (ink::pos(s, a, 1.0), ink::pos(s, b, 1.0));
             window.paint_quad(
@@ -3181,10 +3198,11 @@ fn chrono_lanes(
         if room < 12.0 || k < 0.5 {
             continue;
         }
-        let tone = if opens {
-            colors.ruler.opacity((0.75 + 0.25 * ink_k) * t)
+        // On a dark pill, its words in the ground's colour.
+        let tone = if opens && (on || fill_k >= 0.4) {
+            ground.opacity(t)
         } else {
-            colors.ruler.opacity(0.8 * t)
+            colors.ruler.opacity(0.85 * t)
         };
         let look = Look::new(10.5, tone);
         let look = if on || r.open { look.bold() } else { look };
