@@ -324,12 +324,45 @@ pub(super) fn band_name_y(top: f32, depth: u8) -> f32 {
     top + 10.0 + depth as f32 * 15.0
 }
 
-/// The panel's ruler side by side: where its first lane is and how far
-/// apart its lanes are, a level a lane, logical px at full height.
-pub const LANE_TOP: f32 = 9.0;
-pub const LANE: f32 = 10.0;
-/// How far in from its slot's left a dot on the panel's ruler is.
-pub const DOT_IN: f32 = 12.0;
+/// The panel's ruler side by side: where its first lane's middle is and
+/// how far apart its lanes are, a level a lane, logical px at full
+/// height; how tall a row's pill is, holding its name, and how far in from
+/// its slot's ends.
+pub const LANE_TOP: f32 = 4.0 + LANE / 2.0;
+pub const LANE: f32 = 16.0;
+pub const PILL: f32 = 14.0;
+pub const PILL_IN: f32 = 4.0;
+
+/// How tall the panel's ruler is: in time, [`RULER`]; side by side, a
+/// lane for each level open, the coarsest on top; on the way between
+/// two layouts, between the two.
+pub(super) fn ruler_height(s: &Scale) -> f32 {
+    let lanes = |slots: &Slots| {
+        slots
+            .rows
+            .iter()
+            .map(|r| r.depth)
+            .max()
+            .map_or(1.0, |d| d as f32 + 1.0)
+    };
+    let side = |n: f32| (8.0 + n * LANE).max(RULER_SIDE_MIN);
+    let now = s.slots.as_deref().map_or(1.0, lanes);
+    let n = match &s.was {
+        Some(w) if w.e < 1.0 => {
+            let was = w.slots.as_deref().map_or(now, lanes);
+            was + (now - was) * w.e
+        }
+        _ => now,
+    };
+    let slotted = s.slotted();
+    RULER + (side(n) - RULER) * slotted
+}
+
+/// How far in from its card's ends a slot's dots spread.
+const SPREAD_IN: f32 = 14.0;
+
+/// Side by side, the ruler keeps room for the layout buttons beside it.
+const RULER_SIDE_MIN: f32 = 34.0;
 
 /// How dark a level's dots and pills are on a ruler: the finer, the
 /// darker.
@@ -461,6 +494,51 @@ impl Scale {
                 (end - self.slot as f64 * back as f64) as f32
             }
         }
+    }
+
+    /// Where each of `g`'s commits sits on a strip whose right end is at
+    /// `right`, by row: in time, at its time; side by side, a slot's
+    /// commits evenly spread over its card's width in order, the newest
+    /// at the right; on the way between two layouts, between the two.
+    pub fn row_xs(&self, right: f32, g: &RepoGraph) -> Vec<f32> {
+        let times: Vec<f64> = (0..g.commits.len()).map(|r| moment(g, r)).collect();
+        let to = self.spread(self.slots.as_deref(), self.pan, right, &times);
+        match &self.was {
+            Some(w) if w.e < 1.0 => {
+                let from = self.spread(w.slots.as_deref(), w.pan, right, &times);
+                from.iter()
+                    .zip(&to)
+                    .map(|(a, b)| a + (b - a) * w.e)
+                    .collect()
+            }
+            _ => to,
+        }
+    }
+
+    fn spread(&self, slots: Option<&Slots>, pan: f64, right: f32, times: &[f64]) -> Vec<f32> {
+        let mut xs: Vec<f32> = times
+            .iter()
+            .map(|&t| self.lay(slots, pan, right, t))
+            .collect();
+        let Some(slots) = slots.filter(|s| !s.starts.is_empty()) else {
+            return xs;
+        };
+        let mut by_slot: HashMap<usize, Vec<usize>> = HashMap::new();
+        for (r, &t) in times.iter().enumerate() {
+            by_slot.entry(slots.index(t)).or_default().push(r);
+        }
+        let wide = CARD_W - 2.0 * SPREAD_IN;
+        for rows in by_slot.values_mut() {
+            let n = rows.len() as f32;
+            if n < 2.0 {
+                continue;
+            }
+            rows.sort_by(|&a, &b| times[b].total_cmp(&times[a]).then(a.cmp(&b)));
+            for (i, &r) in rows.iter().enumerate() {
+                xs[r] += wide / 2.0 - (i as f32 + 0.5) * wide / n;
+            }
+        }
+        xs
     }
 
     /// Where `time` sits on a strip whose right end is at `right`: on the
@@ -1983,19 +2061,18 @@ impl Timelines {
         self.layout(Axis::Panel)?;
         // On a lane, not between two.
         let lane = ((y - LANE_TOP) / LANE).round().max(0.0);
-        if (y - (LANE_TOP + lane * LANE)).abs() > LANE / 2.0 {
+        if (y - (LANE_TOP + lane * LANE)).abs() > PILL / 2.0 + 1.0 {
             return None;
         }
         let lane = lane as u8;
-        // A dot and its words, as the ruler draws them: the dot near its
-        // slot's left, the words after it to its right.
+        // A closed row's pill, as the ruler draws it: over its slot.
         let (s, _) = self.scale_on(Axis::Panel, Instant::now());
         let slots = s.slots.as_deref()?;
         let (strip, half) = (self.chrono_width, s.slot / 2.0);
         let near = s.rows_near(slots, strip, x - s.slot, x + s.slot);
         if let Some(r) = slots.rows[near].iter().find(|r| {
-            let dot = s.row_x(strip, r) - half + DOT_IN;
-            !r.open && r.opens() && r.depth == lane && x >= dot - 7.0 && x <= dot + half
+            let mid = s.row_x(strip, r);
+            !r.open && r.opens() && r.depth == lane && (x - mid).abs() <= half - PILL_IN
         }) {
             return Some((*r, false));
         }

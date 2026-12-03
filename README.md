@@ -168,10 +168,13 @@ that commit. A right click on a deck opens its commit whole in its place, down t
 as in the window. A click on the deck, or on the slot's words on the ruler,
 opens the slot into the slots under it, which take its place side by side,
 with no gap, between its neighbours. The ruler has a lane for each level, the
-coarsest on top: a slot that opens is a dot with its words, lit under the
-mouse, and a press on it opens it; opened, it stretches into a pill along its lane, named at its left,
-over the slots it opened into, whose dots, darker, lie on the lane under
-it. A pill is a button, lit under the mouse: a press folds it back into its dot. A slot or row holding a single commit doesn't open. A double click on a
+coarsest on top, and grows a lane for each level opened. Every slot is a
+pill on its lane holding its name, right over its stack: a press opens it,
+and opened it stretches over the slots it opened into, whose pills lie on
+the lane under it; a press on it folds it back. Pills light under the
+mouse. Side by side, a slot's dots on the tree spread evenly over its
+card's width, newest at the right, and the dot whose card shows is ringed.
+A slot or row holding a single commit doesn't open. A double click on a
 commit's dot in a row's tree, open or not, opens the row and every slot
 holding that commit, down to the level where it is alone, with it on top,
 lit, under the mouse. The button

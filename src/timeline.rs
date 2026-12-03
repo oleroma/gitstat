@@ -1784,8 +1784,9 @@ impl Timelines {
         if open <= 0.0 {
             return (0.0, None);
         }
-        let height = open * chrono::RULER;
         let (scale, moving) = t.scale(now);
+        // As tall as its lanes, side by side.
+        let height = open * chrono::ruler_height(&scale);
         // The pivot of the last zoom from a tree, fading.
         let pivot = t.ruler_pivot.and_then(|(time, at)| {
             let k = progress(at, now, chrono::PIVOT);
@@ -2584,7 +2585,10 @@ fn paint_strip(
     let right = f32::from(bounds.right());
     let s = window.scale_factor();
     let geo = StripGeo::new(bounds, g, scroll, dirty, s);
-    let x = |row: f32| row_x(&geo, g, time, right, row);
+    // Where each commit goes laid out by the ruler.
+    let xs = time.map(|(sc, _)| sc.row_xs(right, g));
+    let time = xs.as_deref().zip(time.map(|(_, t)| t));
+    let x = |row: f32| row_x(&geo, time, row);
     let y = |lane: f32| geo.y(lane);
     let at = |pos: graph::Pos| point(px(x(pos.row)), px(y(pos.lane)));
     let folded = |lane: f32| lane.round() as usize >= LANES;
@@ -2672,7 +2676,7 @@ fn paint_strip(
 
     if dirty {
         let r = grow.radius(Dot::Wip, DOT + 0.5, DOT_HOVER);
-        let (c, noodle) = wip_at(&geo, g, time, right, r);
+        let (c, noodle) = wip_at(&geo, g, time, r);
         dots.push((point(px(c.0), px(c.1)), Dot::Wip));
         if let Some([from, to]) = noodle.filter(|_| tree) {
             // Joined to HEAD by a short dashed noodle.
@@ -2757,23 +2761,17 @@ fn paint_strip(
 /// `right`: its even step, or `t` of the way from there to its commit's
 /// time on the ruler `time` gives. Rows past the loaded ones (an open
 /// noodle's end) lie past the oldest, a step apart.
-fn row_x(
-    geo: &StripGeo,
-    g: &RepoGraph,
-    time: Option<(&chrono::Scale, f32)>,
-    right: f32,
-    row: f32,
-) -> f32 {
+fn row_x(geo: &StripGeo, time: Option<(&[f32], f32)>, row: f32) -> f32 {
     let even = geo.x(row);
-    let Some((scale, t)) = time.filter(|(_, t)| *t > 0.0) else {
+    let Some((xs, t)) = time.filter(|(_, t)| *t > 0.0) else {
         return even;
     };
-    let n = g.commits.len();
+    let n = xs.len();
     let r = row.max(0.0) as usize;
     let at = if r < n {
-        scale.x(right, chrono::moment(g, r))
-    } else if let Some(last) = g.commits.last() {
-        scale.x(right, last.time as f64) - STEP * (r + 1 - n) as f32
+        xs[r]
+    } else if let Some(last) = xs.last() {
+        last - STEP * (r + 1 - n) as f32
     } else {
         even
     };
@@ -2782,13 +2780,7 @@ fn row_x(
 
 /// The work-in-progress dot and its noodle, as `StripGeo::wip` places
 /// them, moved with HEAD when the strip is laid out in time.
-fn wip_at(
-    geo: &StripGeo,
-    g: &RepoGraph,
-    time: Option<(&chrono::Scale, f32)>,
-    right: f32,
-    r: f32,
-) -> Wip {
+fn wip_at(geo: &StripGeo, g: &RepoGraph, time: Option<(&[f32], f32)>, r: f32) -> Wip {
     let (c, noodle) = geo.wip(g, r);
     if time.is_none() {
         return (c, noodle);
@@ -2797,7 +2789,7 @@ fn wip_at(
         .head_row
         .filter(|&row| row < g.layout.nodes.len())
         .unwrap_or(0) as f32;
-    let dx = row_x(geo, g, time, right, head) - geo.x(head);
+    let dx = row_x(geo, time, head) - geo.x(head);
     (
         (c.0 + dx, c.1),
         noodle.map(|[a, b]| [(a.0 + dx, a.1), (b.0 + dx, b.1)]),
@@ -2850,7 +2842,8 @@ fn chrono_ruler(
     // The scale's x is from the trees' left end.
     let x_of = |time: f64| left + scale.x(strip, time);
     let h = m.height;
-    let k = h / chrono::RULER;
+    // How far open it is, its lanes and words scaling with it.
+    let k = m.t;
     let t = if m.lit { m.t } else { m.t * 0.8 };
     let dev = |v: f32| (v * s).round() as i32;
     if m.lit {
@@ -3094,7 +3087,7 @@ fn chrono_lanes(
     } else {
         colors.bg
     };
-    let seen = |x: f32| x >= left - chrono::SLOT && x <= right + chrono::SLOT;
+    let seen = |a: f32, b: f32| b >= left && a <= right;
     // A row going back into the one it came out of eases to its lane.
     let toggled = scale
         .was
@@ -3108,74 +3101,28 @@ fn chrono_lanes(
         }
         _ => r.depth as f32,
     };
-    // The pills first, the coarsest under, then the dots and words.
+    // Every row is a pill along its lane holding its name: one closed
+    // as long as its slot, right over its stack; one open over all the
+    // slots it opened into. A row of a single commit, which doesn't open,
+    // has only its name.
     let mut pills: Vec<(f32, f32, f32, &chrono::SlotRow)> = Vec::new();
     for &o in &slots.opened {
         let (r, last) = (&slots.rows[o], slots.last_under(o));
         let (Some(newest), Some(oldest)) = (slots.rows.get(o + 1), slots.rows.get(last)) else {
             continue;
         };
-        let a = left + scale.row_x(strip, oldest) - half + 4.0;
-        let b = left + scale.row_x(strip, newest) + half - 4.0;
-        if b < left || a > right {
-            continue;
+        let a = left + scale.row_x(strip, oldest) - half + chrono::PILL_IN;
+        let b = left + scale.row_x(strip, newest) + half - chrono::PILL_IN;
+        if seen(a, b) {
+            pills.push((a, b, depth_of(r), r));
         }
-        pills.push((a, b, depth_of(r), r));
     }
-    pills.sort_by_key(|p| p.3.depth);
-    let small = Look::new(10.5, colors.ruler.opacity(0.9 * t));
-    let bold = Look::new(10.5, colors.ruler.opacity(t)).bold();
-    for &(a, b, d, r) in &pills {
-        let y = lane(d);
-        // A button: lit under the mouse, a press folds it back.
-        let on = hot == Some((r.level, r.start as i64));
-        let tone = if on {
-            colors.trunk.opacity(0.75 * t)
-        } else {
-            colors.ruler.opacity(chrono::ink(r.level) * 0.55 * t)
-        };
-        let (a0, b0) = (ink::pos(s, a, 1.0), ink::pos(s, b, 1.0));
-        window.paint_quad(
-            fill(
-                Bounds::new(point(px(a0), px(y - 3.5)), size(px(b0 - a0), px(7.0))),
-                tone,
-            )
-            .corner_radii(gpui::Corners::all(px(3.5))),
-        );
-        // Its name at its left end, held in view while any of it is.
-        let text = chrono::slot_words(r.level, r.start, offset).0;
-        let at = a.max(left + 2.0);
-        let room = b.min(right) - at - 4.0;
-        if room < 16.0 {
-            continue;
-        }
-        let w = width(&text, &bold, window).min(room - 6.0);
-        window.paint_quad(
-            fill(
-                Bounds::new(point(px(at), px(y - 6.5)), size(px(w + 10.0), px(13.0))),
-                ink::over(
-                    colors.ruler.opacity(chrono::ink(r.level) * 0.35 * t),
-                    ground,
-                ),
-            )
-            .corner_radii(gpui::Corners::all(px(6.5))),
-        );
-        paint(
-            window,
-            &text.into(),
-            &bold,
-            (dev(at + 5.0), dev(y - 6.5)),
-            13.0,
-            Some(dev(room - 6.0)),
-            Align::Left,
-        );
-    }
-    let mut rows: Vec<(f32, f32, &chrono::SlotRow)> = Vec::new();
     let near = scale.rows_near(slots, strip, -chrono::SLOT, strip + chrono::SLOT);
-    for r in &slots.rows[near] {
+    for r in slots.rows[near].iter().filter(|r| !r.open) {
         let x = left + scale.row_x(strip, r);
-        if !r.open && seen(x) {
-            rows.push((x, depth_of(r), r));
+        let (a, b) = (x - half + chrono::PILL_IN, x + half - chrono::PILL_IN);
+        if seen(a, b) {
+            pills.push((a, b, depth_of(r), r));
         }
     }
     if let Some((was, e)) = toggled {
@@ -3184,58 +3131,74 @@ fn chrono_lanes(
                 continue;
             }
             let x = left + scale.row_x(strip, r);
-            if seen(x) {
-                rows.push((x, (r.depth as f32 - e).max(0.0), r));
+            let (a, b) = (x - half + chrono::PILL_IN, x + half - chrono::PILL_IN);
+            if seen(a, b) {
+                pills.push((a, b, (r.depth as f32 - e).max(0.0), r));
             }
         }
     }
     // The deepest first, so those going back in pass under the others.
-    rows.sort_by(|a, b| b.1.total_cmp(&a.1));
+    pills.sort_by(|a, b| b.2.total_cmp(&a.2));
+    let tall = chrono::PILL * k;
     // Where the span of the top level changes, its words with the slot's.
     let mut spans = std::collections::HashSet::new();
-    for &(x, d, r) in &rows {
+    for &(a, b, d, r) in &pills {
         let y = lane(d);
-        let x0 = ink::pos(s, x - half + 8.0, 1.0);
+        let on = hot == Some((r.level, r.start as i64));
+        let opens = r.opens();
+        let ink_k = chrono::ink(r.level);
+        if opens {
+            // A button: lit under the mouse; a press opens it, or folds it
+            // back.
+            let tone = if on {
+                ink::over(colors.trunk.opacity(0.45 * t), ground)
+            } else if r.open {
+                ink::over(colors.ruler.opacity(ink_k * 0.45 * t), ground)
+            } else {
+                ink::over(colors.ruler.opacity(ink_k * 0.25 * t), ground)
+            };
+            let (a0, b0) = (ink::pos(s, a, 1.0), ink::pos(s, b, 1.0));
+            window.paint_quad(
+                fill(
+                    Bounds::new(
+                        point(px(a0), px(y - tall / 2.0)),
+                        size(px(b0 - a0), px(tall)),
+                    ),
+                    tone,
+                )
+                .corner_radii(gpui::Corners::all(px(tall / 2.0))),
+            );
+        }
+        // Its name at its left end, held in view while any of it is.
         let mut text = chrono::slot_words(r.level, r.start, offset).0;
         let top_start = slots.level.start(r.start, offset);
         let (_, key, span) = chrono::slot_words(slots.level, top_start, offset);
-        if r.depth == 0 && !span.is_empty() && (spans.insert(key) || x - half < left + 4.0) {
+        if r.depth == 0 && !r.open && !span.is_empty() && (spans.insert(key) || a < left + 4.0) {
             text = format!("{text} {span}");
         }
-        let mut wx = x0 + 2.0;
-        let dot = ink::pos(s, x - half + chrono::DOT_IN, 1.0);
-        if r.opens() {
-            let on = hot == Some((r.level, r.start as i64));
-            let base = colors.ruler.opacity(chrono::ink(r.level) * t);
-            let rad = if on { 5.0 } else { 3.5 };
-            ink::circle(
-                window,
-                (dot, y),
-                rad + 1.5,
-                Some(ground),
-                Some((1.0, base, false)),
-            );
-            ink::circle(
-                window,
-                (dot, y),
-                rad - 0.5,
-                Some(if on { colors.trunk.opacity(t) } else { base }),
-                None,
-            );
-            wx = dot + 9.0;
+        let at = a.max(left + 2.0) + if opens { 8.0 } else { 2.0 };
+        let room = b.min(right) - at - 6.0;
+        if room < 12.0 || k < 0.5 {
+            continue;
         }
-        let look = if hot == Some((r.level, r.start as i64)) {
-            bold
+        let tone = if opens {
+            colors.ruler.opacity((0.75 + 0.25 * ink_k) * t)
         } else {
-            small
+            colors.ruler.opacity(0.8 * t)
         };
+        let look = Look::new(10.5, tone);
+        let look = if on || r.open { look.bold() } else { look };
+        let w = width(&text, &look, window).min(room);
+        if w <= 0.0 {
+            continue;
+        }
         paint(
             window,
             &text.into(),
             &look,
-            (dev(wx), dev(y - 6.5)),
+            (dev(at), dev(y - 6.5)),
             13.0,
-            Some(dev(chrono::SLOT - (wx - x0) - 12.0)),
+            Some(dev(room)),
             Align::Left,
         );
     }
@@ -3397,7 +3360,10 @@ fn strip_hidden(
     }
     let geo = StripGeo::new(bounds, g, scroll, dirty, window.scale_factor());
     let (left, right) = (f32::from(bounds.left()), f32::from(bounds.right()));
-    let x = |row: f32| row_x(&geo, g, time, right, row);
+    // Where each commit goes laid out by the ruler.
+    let xs = time.map(|(sc, _)| sc.row_xs(right, g));
+    let time = xs.as_deref().zip(time.map(|(_, t)| t));
+    let x = |row: f32| row_x(&geo, time, row);
     // Laid out in time, the oldest and newest needn't be the last and
     // first rows.
     let (oldest, newest) = match time {
@@ -3416,7 +3382,7 @@ fn strip_hidden(
         1.0
     };
     let newest = if dirty {
-        wip_at(&geo, g, time, right, DOT).0.0.max(newest)
+        wip_at(&geo, g, time, DOT).0.0.max(newest)
     } else {
         newest
     };
