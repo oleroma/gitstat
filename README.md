@@ -532,7 +532,9 @@ aren't on the default branch yet, and green when everything is merged.
   inside; a long hold opens it whole, until you swipe to another repo);
   tap it again to close it. As on the PC's table, thin lines part the
   rows, a row opens across every repo (swipe to the next and the same row
-  is open there), and every repo's tree scrolls together.
+  is open there), and every repo's tree scrolls together: each row is as
+  tall as its tallest cell in any repo, so swiping across repos reads like
+  one big table, as on the PC.
 - **The rows view** (↔) shows a row per repo, like the PC's panel. Tap a
   strip to open it into its **chronology**: its dots glide to when their
   commits were made, on a time ruler at the top that every open row shares,

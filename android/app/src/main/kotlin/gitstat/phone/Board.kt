@@ -105,6 +105,12 @@ fun Board(
     val openRows = remember { mutableStateMapOf<Int, Boolean>() }
     // Every repo's tree scrolls together, as the PC's columns do: the page on screen leads, the rest follow.
     val sharedScroll = remember { mutableIntStateOf(0) }
+    // Every repo's cells, so a row is as tall in each as in the tallest: the pages are columns of one table.
+    val table = remember { mutableMapOf<String, Cells>() }
+    val cells = remember(repos) {
+        repos.associate { r -> r.slug to table.getOrPut(r.slug) { Cells() }.also { it.ids = r.commits.map { c -> c.id } } }
+            .also { live -> table.keys.retainAll(live.keys) }
+    }
     // The pill of the repo on screen stays in view as you swipe.
     LaunchedEffect(pager.currentPage) {
         if (repos.isNotEmpty()) pills.animateScrollToItem((pager.currentPage - 1).coerceAtLeast(0))
@@ -125,9 +131,10 @@ fun Board(
                 }
             }
         }
-        HorizontalPager(state = pager, modifier = Modifier.fillMaxSize(), key = { repos[it].slug }) { page ->
+        // Every page laid out, off screen too, so each row knows its tallest cell across all repos.
+        HorizontalPager(state = pager, modifier = Modifier.fillMaxSize(), beyondViewportPageCount = repos.size, key = { repos[it].slug }) { page ->
             val repo = repos[page]
-            RepoPage(repo, trees.getValue(repo.slug), snap.login, "${page + 1} / ${repos.size}", openRows, sharedScroll, current = page == pager.currentPage)
+            RepoPage(repo, trees.getValue(repo.slug), snap.login, "${page + 1} / ${repos.size}", openRows, sharedScroll, cells, current = page == pager.currentPage)
         }
     }
 }
@@ -190,6 +197,7 @@ private fun RepoPage(
     position: String,
     rows: SnapshotStateMap<Int, Boolean>,
     sharedScroll: androidx.compose.runtime.MutableIntState,
+    cells: Map<String, Cells>,
     current: Boolean,
 ) {
     val c = LocalColors.current
@@ -251,7 +259,7 @@ private fun RepoPage(
             } else if (repo.commits.isEmpty()) {
                 Text("No commits read yet. Pull down to refresh.", color = c.muted, fontSize = 13.sp, modifier = Modifier.padding(14.dp))
             } else {
-                TreeCanvas(repo, tree, rows, current)
+                TreeCanvas(repo, tree, rows, cells, current)
             }
             Spacer(Modifier.height(24.dp))
         }
@@ -268,8 +276,23 @@ private const val OPEN_MS = 260
  * height glides between 0 and what the card needs (up to [CAP] unless shown [whole]), and the
  * card fades in with it.
  */
+/** A repo's column of the vertical table: its commits, their open cards and how tall each row's text is. */
 @Stable
-private class OpenRow {
+internal class Cells {
+    var ids: List<String> = emptyList()
+    internal val opened = mutableStateMapOf<String, OpenRow>()
+    /** Each row's text height, its whole message's when open. */
+    val heights = mutableStateMapOf<String, Int>()
+
+    /** Px row [i] takes in this column: its text, at least a line, and its card. */
+    fun extent(i: Int, rowPx: Int): Int {
+        val id = ids.getOrNull(i) ?: return 0
+        return maxOf(rowPx, heights[id] ?: rowPx) + (opened[id]?.height?.value?.roundToInt() ?: 0)
+    }
+}
+
+@Stable
+internal class OpenRow {
     val height = Animatable(0f)
     var open by mutableStateOf(true)
     var whole by mutableStateOf(false)
@@ -283,7 +306,7 @@ private class OpenRow {
  * inside; a long hold opens one whole); a tap on an open row closes it. The tree's lines stretch with the rows.
  */
 @Composable
-private fun TreeCanvas(repo: Repo, tree: Tree, rows: SnapshotStateMap<Int, Boolean>, current: Boolean) {
+private fun TreeCanvas(repo: Repo, tree: Tree, rows: SnapshotStateMap<Int, Boolean>, table: Map<String, Cells>, current: Boolean) {
     val c = LocalColors.current
     val dark = isSystemInDarkTheme()
     val inks = remember(dark) { TreeInks(dark) }
@@ -294,7 +317,8 @@ private fun TreeCanvas(repo: Repo, tree: Tree, rows: SnapshotStateMap<Int, Boole
     val capPx = with(density) { (CAP * maxOf(1f, density.fontScale)).roundToPx() }
     val lanes = tree.width.coerceAtMost(MAX_LANES)
     val treeW: Dp = LANE * lanes + 14.dp
-    val opened = remember(repo.slug) { mutableStateMapOf<String, OpenRow>() }
+    val mine = table.getValue(repo.slug)
+    val opened = mine.opened
     // The commit a hold opened whole, past the cap; the page left, it goes back to the cap.
     var whole by remember(repo.slug) { mutableStateOf<String?>(null) }
     LaunchedEffect(current) {
@@ -304,17 +328,19 @@ private fun TreeCanvas(repo: Repo, tree: Tree, rows: SnapshotStateMap<Int, Boole
         }
     }
     // Each row's height, its whole message's: at least a line's.
-    val heights = remember(repo.slug) { mutableStateMapOf<String, Int>() }
+    val heights = mine.heights
     // Room above and below a message, so a one-line row is exactly [row] tall.
     val lineGap = with(density) { ((row.toPx() - 18.sp.toPx()) / 2).coerceAtLeast(0f).toDp() }
     val sel = LocalTouch.current.selected?.takeIf { it.first == repo.slug }?.second
     val selRow = repo.commits.indexOfFirst { it.id == sel }
     val ids = repo.commits.map { it.id }
 
+    /** Row [i]'s height, its tallest cell's across every repo, as in one table. */
+    fun rowH(i: Int): Int = table.values.maxOf { it.extent(i, rowPx) }.coerceAtLeast(rowPx)
     /** Each row's top and, last, the bottom of the last: read where they are drawn and laid out alike. */
     fun tops(): IntArray {
         val out = IntArray(ids.size + 1)
-        for (i in ids.indices) out[i + 1] = out[i] + maxOf(rowPx, heights[ids[i]] ?: rowPx) + (opened[ids[i]]?.height?.value?.roundToInt() ?: 0)
+        for (i in ids.indices) out[i + 1] = out[i] + rowH(i)
         return out
     }
     // Rows open across every repo, as on the PC's table: a tap opens or shuts the row, by its place.
@@ -428,7 +454,14 @@ private fun TreeCanvas(repo: Repo, tree: Tree, rows: SnapshotStateMap<Int, Boole
         Column(Modifier.padding(start = treeW)) {
             for ((i, commit) in repo.commits.withIndex()) {
                 val o = opened[commit.id]
-                Column(Modifier.fillMaxWidth()) {
+                // As tall as the row's tallest cell in any repo, so every repo's rows line up.
+                Column(
+                    Modifier.fillMaxWidth().layout { m, cons ->
+                        val p = m.measure(cons.copy(minHeight = 0, maxHeight = androidx.compose.ui.unit.Constraints.Infinity))
+                        val h = maxOf(p.height, rowH(i))
+                        layout(p.width, h) { p.place(0, 0) }
+                    },
+                ) {
                     // The message, the row as tall as it needs: its first line level with the dot.
                     Row(
                         Modifier.heightIn(min = row).padding(end = 8.dp)
