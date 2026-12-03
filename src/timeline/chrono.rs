@@ -745,7 +745,11 @@ impl Timelines {
             return;
         }
         let to = (self.ruler.spp / ZOOM_STEP.powf(notches)).clamp(MIN_SPP, MAX_SPP);
-        let to = snap(self.ruler.spp, to, (right - 2.0 * PAD).max(STEP));
+        let mut to = snap(self.ruler.spp, to, (right - 2.0 * PAD).max(STEP));
+        if to > self.ruler.spp {
+            // Zoomed out no further than the whole history across the strip.
+            to = to.min(self.max_spp(right).max(self.ruler.spp));
+        }
         if (to - self.ruler.spp).abs() < f32::EPSILON {
             // The deepest zoom (a second a card) or the widest: it stays.
             return;
@@ -759,25 +763,32 @@ impl Timelines {
         self.ruler.pivot = Some(Pivot { time, x, right });
         self.ruler.spp = to;
         self.ruler.pan = (x - new.x(right, time)) as f64;
+        let (_, hi) = self.pan_bounds();
+        if self.ruler.pan > hi {
+            // Kept from going past the first commit: the pan glides there
+            // with the zoom, rather than the pivot holding still and the
+            // strip jumping back when it lands.
+            self.ruler.pan = hi;
+            self.ruler.pivot = None;
+        }
         self.chrono_more(cx);
         self.unhover();
         cx.notify();
     }
 
     /// The pan the ruler may have: the open rows' newest commit kept in
-    /// view on its left, and, once their whole history is loaded, their
-    /// oldest on its right. Past the newest end only as far as a zoom has
-    /// already left it.
+    /// view on its left, and their oldest commit read so far on its right,
+    /// so the strip never shows time before a repo's first commit (older
+    /// history loads as that end comes near, and the bound moves with it).
+    /// Past the newest end only as far as a zoom has already left it.
     fn pan_bounds(&self) -> (f64, f64) {
         let right = self.chrono_width;
         let mut top = None::<f64>;
         let mut oldest = None::<f64>;
-        let mut all = true;
         for (p, _) in self.chrono.iter().filter(|(_, c)| c.open) {
             let Some(g) = self.slots.get(p).and_then(|s| s.graph.as_deref()) else {
                 continue;
             };
-            all &= g.end;
             if let Some(n) = newest(g) {
                 let n = n as f64 + 0.999;
                 top = Some(top.map_or(n, |t: f64| t.max(n)));
@@ -792,11 +803,35 @@ impl Timelines {
         at.slots = self.ruler.level.map(|l| self.slots_for(l));
         let floor = self.ruler.pan.min(0.0);
         let lo = top.map_or(floor, |n| floor.max((PAD - at.x(right, n)) as f64));
-        let hi = match (all, oldest) {
-            (true, Some(o)) => ((right - PAD - at.x(right, o)) as f64).max(lo),
-            _ => f64::INFINITY,
-        };
+        let hi = oldest.map_or(f64::INFINITY, |o| {
+            ((right - PAD - at.x(right, o)) as f64).max(lo)
+        });
         (lo, hi)
+    }
+
+    /// The widest zoom, seconds per px, on a strip `right` px wide: once
+    /// the open rows' whole history is loaded, all of it from their first
+    /// commit to their newest fits the strip, and no wider.
+    fn max_spp(&self, right: f32) -> f32 {
+        let mut span = None::<(i64, i64)>;
+        for (p, _) in self.chrono.iter().filter(|(_, c)| c.open) {
+            let Some(g) = self.slots.get(p).and_then(|s| s.graph.as_deref()) else {
+                continue;
+            };
+            if !g.end {
+                return MAX_SPP;
+            }
+            let (Some(lo), Some(hi)) = (
+                g.commits.iter().map(|c| c.time).min(),
+                g.commits.iter().map(|c| c.time).max(),
+            ) else {
+                continue;
+            };
+            span = Some(span.map_or((lo, hi), |(a, b)| (a.min(lo), b.max(hi))));
+        }
+        span.map_or(MAX_SPP, |(lo, hi)| {
+            ((hi - lo) as f32 / (right - 2.0 * PAD).max(STEP)).clamp(MIN_SPP, MAX_SPP)
+        })
     }
 
     /// Pans the ruler to `pan` px into the past, at once (a drag).
