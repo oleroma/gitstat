@@ -103,6 +103,8 @@ fun Board(
     val pills = rememberLazyListState()
     // The rows open across every repo, by their place from the newest, as the PC's table opens a row.
     val openRows = remember { mutableStateMapOf<Int, Boolean>() }
+    // Every repo's tree scrolls together, as the PC's columns do: the page on screen leads, the rest follow.
+    val sharedScroll = remember { mutableIntStateOf(0) }
     // The pill of the repo on screen stays in view as you swipe.
     LaunchedEffect(pager.currentPage) {
         if (repos.isNotEmpty()) pills.animateScrollToItem((pager.currentPage - 1).coerceAtLeast(0))
@@ -125,7 +127,7 @@ fun Board(
         }
         HorizontalPager(state = pager, modifier = Modifier.fillMaxSize(), key = { repos[it].slug }) { page ->
             val repo = repos[page]
-            RepoPage(repo, trees.getValue(repo.slug), snap.login, "${page + 1} / ${repos.size}", openRows, current = page == pager.currentPage)
+            RepoPage(repo, trees.getValue(repo.slug), snap.login, "${page + 1} / ${repos.size}", openRows, sharedScroll, current = page == pager.currentPage)
         }
     }
 }
@@ -187,6 +189,7 @@ private fun RepoPage(
     login: String,
     position: String,
     rows: SnapshotStateMap<Int, Boolean>,
+    sharedScroll: androidx.compose.runtime.MutableIntState,
     current: Boolean,
 ) {
     val c = LocalColors.current
@@ -196,6 +199,15 @@ private fun RepoPage(
     // The header stays put over the page; under it the tree, or the health, scrolls on its own.
     val treeScroll = rememberScrollState()
     val healthScroll = rememberScrollState()
+    // The page on screen tells where the trees stand; the pages beside it, half seen while swiping, stand there too.
+    LaunchedEffect(current) {
+        if (current) {
+            treeScroll.scrollTo(sharedScroll.intValue)
+            androidx.compose.runtime.snapshotFlow { treeScroll.value }.collect { sharedScroll.intValue = it }
+        } else {
+            androidx.compose.runtime.snapshotFlow { sharedScroll.intValue }.collect { treeScroll.scrollTo(it) }
+        }
+    }
     Column(
         Modifier.fillMaxSize().padding(horizontal = 8.dp)
             .background(c.surface, RoundedCornerShape(12.dp))
