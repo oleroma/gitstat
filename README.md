@@ -169,7 +169,7 @@ as in the window. A click on the deck, or on the slot's words on the ruler,
 opens the slot into the slots under it, which take its place side by side,
 with no gap, between its neighbours. The ruler has a lane for each level, the
 coarsest on top: a slot that opens is a dot with its words, lit under the
-mouse; opened, it stretches into a pill along its lane, named at its left,
+mouse, and a press on it opens it; opened, it stretches into a pill along its lane, named at its left,
 over the slots it opened into, whose dots, darker, lie on the lane under
 it. A pill is a button, lit under the mouse: a press folds it back into its dot. A slot or row holding a single commit doesn't open. A double click on a
 commit's dot in a row's tree, open or not, opens the row and every slot

@@ -1900,8 +1900,7 @@ impl Timelines {
                             t.ruler_lit = on;
                             cx.notify();
                         }
-                        // The dot under the mouse lights, inviting a double
-                        // click.
+                        // The dot under the mouse lights, inviting a press.
                         let hot = on
                             .then(|| t.panel_ruler_hit(x - t.ruler_at.0, y - t.ruler_top))
                             .flatten()
@@ -1934,8 +1933,8 @@ impl Timelines {
             // the slots under it, a lane lower; one on an open slot's pill
             // closes it.
             .on_mouse_down(gpui::MouseButton::Left, move |e, _, cx| {
-                // A pill is a button: a press folds it back into its dot. A
-                // dot opens on a double click, as every level does.
+                // A pill is a button: a press folds it back into its dot.
+                // A press on a dot opens it.
                 click.update(cx, |t, cx| {
                     let x = f32::from(e.position.x) - t.ruler_at.0;
                     let y = f32::from(e.position.y) - t.ruler_top;
@@ -1944,7 +1943,7 @@ impl Timelines {
                             cx.stop_propagation();
                             t.toggle_stack(Axis::Panel, r.level, r.start, cx);
                         }
-                        Some((r, false)) if e.click_count >= 2 => {
+                        Some((r, false)) if e.click_count == 1 => {
                             cx.stop_propagation();
                             t.toggle_stack(Axis::Panel, r.level, r.start, cx);
                         }
@@ -3204,25 +3203,26 @@ fn chrono_lanes(
             text = format!("{text} {span}");
         }
         let mut wx = x0 + 2.0;
+        let dot = ink::pos(s, x - half + chrono::DOT_IN, 1.0);
         if r.opens() {
             let on = hot == Some((r.level, r.start as i64));
             let base = colors.ruler.opacity(chrono::ink(r.level) * t);
             let rad = if on { 5.0 } else { 3.5 };
             ink::circle(
                 window,
-                (x0 + 4.0, y),
+                (dot, y),
                 rad + 1.5,
                 Some(ground),
                 Some((1.0, base, false)),
             );
             ink::circle(
                 window,
-                (x0 + 4.0, y),
+                (dot, y),
                 rad - 0.5,
                 Some(if on { colors.trunk.opacity(t) } else { base }),
                 None,
             );
-            wx = x0 + 13.0;
+            wx = dot + 9.0;
         }
         let look = if hot == Some((r.level, r.start as i64)) {
             bold

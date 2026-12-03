@@ -328,6 +328,8 @@ pub(super) fn band_name_y(top: f32, depth: u8) -> f32 {
 /// apart its lanes are, a level a lane, logical px at full height.
 pub const LANE_TOP: f32 = 9.0;
 pub const LANE: f32 = 10.0;
+/// How far in from its slot's left a dot on the panel's ruler is.
+pub const DOT_IN: f32 = 12.0;
 
 /// How dark a level's dots and pills are on a ruler: the finer, the
 /// darker.
@@ -1887,12 +1889,6 @@ impl Timelines {
 
     /// The panel's slot of stacks whose words on the ruler are at `x` px
     /// along its strips, side by side: they start at the slot's middle.
-    pub(super) fn slot_at(&self, x: f32) -> Option<SlotRow> {
-        let (s, _) = self.scale_on(Axis::Panel, Instant::now());
-        let back = (self.chrono_width - s.slot / 2.0 - x) as f64 + s.pan;
-        self.stack_back(Axis::Panel, (back / s.slot as f64).ceil())
-    }
-
     /// The deepest open slot whose shade on the panel's ruler covers
     /// `x`, from the ruler's left: its head there closes it.
     pub(super) fn band_at(&self, x: f32, depth: Option<u8>) -> Option<SlotRow> {
@@ -1985,9 +1981,23 @@ impl Timelines {
     /// (true), each a button.
     pub(super) fn panel_ruler_hit(&self, x: f32, y: f32) -> Option<(SlotRow, bool)> {
         self.layout(Axis::Panel)?;
-        let lane = ((y - LANE_TOP) / LANE).round().max(0.0) as u8;
-        if let Some(r) = self.slot_at(x).filter(|r| r.opens() && r.depth == lane) {
-            return Some((r, false));
+        // On a lane, not between two.
+        let lane = ((y - LANE_TOP) / LANE).round().max(0.0);
+        if (y - (LANE_TOP + lane * LANE)).abs() > LANE / 2.0 {
+            return None;
+        }
+        let lane = lane as u8;
+        // A dot and its words, as the ruler draws them: the dot near its
+        // slot's left, the words after it to its right.
+        let (s, _) = self.scale_on(Axis::Panel, Instant::now());
+        let slots = s.slots.as_deref()?;
+        let (strip, half) = (self.chrono_width, s.slot / 2.0);
+        let near = s.rows_near(slots, strip, x - s.slot, x + s.slot);
+        if let Some(r) = slots.rows[near].iter().find(|r| {
+            let dot = s.row_x(strip, r) - half + DOT_IN;
+            !r.open && r.opens() && r.depth == lane && x >= dot - 7.0 && x <= dot + half
+        }) {
+            return Some((*r, false));
         }
         self.band_at(x, Some(lane)).map(|r| (r, true))
     }
