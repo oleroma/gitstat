@@ -378,7 +378,7 @@ impl Ruler {
     /// plates of a stack.
     pub(super) fn table() -> Self {
         Self {
-            slot: super::column::ROW + 8.0,
+            slot: super::column::STACK_SLOT,
             level: None,
             ..Self::default()
         }
@@ -1566,13 +1566,14 @@ impl Timelines {
             .max_by_key(|r| r.depth)
     }
 
-    /// The table's row of stacks commit `row` of `path` is in, side by
-    /// side.
-    pub(super) fn stack_of(&self, path: &Path, row: usize) -> Option<SlotRow> {
-        let level = self.table_ruler.level?;
+    /// The table's row of stacks at window y `y`, side by side, when
+    /// `path`'s column has a stack in it.
+    pub(super) fn stack_here(&self, path: &Path, y: f32) -> Option<SlotRow> {
+        let row = self.stack_at(y)?;
         let g = self.slots.get(path)?.graph.as_deref()?;
-        let slots = self.slots_for(Axis::Table, level);
-        slots.row_of(moment(g, row)).copied()
+        (0..g.commits.len())
+            .any(|r| holds(&row, moment(g, r)))
+            .then_some(row)
     }
 
     /// The ruler's strip coordinate at window y `y`, logical px.

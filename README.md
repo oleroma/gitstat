@@ -127,8 +127,10 @@ together overlap, the newest on top, until you zoom in. At the ruler's
 top, **timeline** and **side by side** switch, as on the panel's
 chronology. Side by side, each row is one interval (each commit, an
 hour, a day, a month or a year) and each column shows a stack there:
-its newest commit and how many it holds ("40+" while older history is
-still loading). Ctrl+wheel on a stack flips through it. A click on a
+a card of fixed height with its newest commit's line, how many it holds
+("40+" while older history is still loading) and that commit's card,
+with plates under it for the rest. Ctrl+wheel on a stack flips through
+it. A click on a
 row's words on the ruler, or on a stack, opens it into the stacks
 under it: a year into months, a month into days, a day into hours, an
 hour into its commits. Weeks don't nest. The rows under it glide down

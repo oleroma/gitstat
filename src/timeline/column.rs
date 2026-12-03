@@ -28,6 +28,14 @@ use std::time::{Duration, Instant};
 pub const COLUMN_WIDTH: f32 = 380.0;
 /// Px between commits down a column.
 pub(super) const ROW: f32 = 24.0;
+
+/// A stack's card side by side: its top commit's line, and its card
+/// under it at a fixed height.
+pub(super) const STACK_CARD: f32 = 132.0;
+
+/// Px a row of stacks takes down the table: a card and the plates under
+/// it.
+pub(super) const STACK_SLOT: f32 = STACK_CARD + 12.0;
 /// Px between lanes across a column.
 pub(super) const LANE: f32 = 12.0;
 /// Lanes a column shows; the rest fold into a dimmed last lane.
@@ -215,21 +223,25 @@ impl Timelines {
     /// The button went up: a press that didn't move was a click.
     pub fn release(&mut self, cx: &mut Context<Self>) {
         let Some(p) = self.press.take() else { return };
-        if let (false, Some(row)) = (p.dragging, p.row) {
+        if p.dragging {
+            return;
+        }
+        // Side by side a click on a stack's card opens it into the stacks
+        // under it, across the table; one holding a single commit shows
+        // all it has already.
+        if self.table_on() && !p.ctrl && self.layout(Axis::Table).is_some() {
+            if let Some(stack) = self.stack_here(&p.path, f32::from(p.start.y))
+                && stack.opens()
+            {
+                self.toggle_stack(Axis::Table, stack.level, stack.start, cx);
+            }
+            return;
+        }
+        if let Some(row) = p.row {
             let together = self.state.read(cx).config.scroll_together;
             // In time a row can't open across the table, whose rows no
             // longer line up: the commit opens alone, as with Ctrl.
             let ctrl = p.ctrl || self.table_on();
-            // Side by side a click on a stack opens it into the stacks
-            // under it, across the table; a commit alone opens its card.
-            if self.table_on()
-                && !p.ctrl
-                && let Some(stack) = self.stack_of(&p.path, row)
-                && stack.opens()
-            {
-                self.toggle_stack(Axis::Table, stack.level, stack.start, cx);
-                return;
-            }
             self.toggle_open(&p.path, row, ctrl, together, cx);
         }
     }
@@ -374,9 +386,12 @@ impl Timelines {
             || health_moving
             || turning
             || (time_e > 0.0 && ruling);
+        // Side by side a stack's top line heads its row, its card under.
+        let slotted = scale.slotted();
+        let lift = (scale.slot / 2.0 - ROW / 2.0 - (STACK_SLOT - STACK_CARD) / 2.0) * slotted;
         let times = graph.as_ref().filter(|_| time_e > 0.0).map(|g| Times {
             tops: Arc::new(gitstat_core::chrono::column_ys(&g.commits, |time| {
-                chrono::table_y(&scale, len, time) - ROW / 2.0
+                chrono::table_y(&scale, len, time) - ROW / 2.0 - lift
             })),
             e: time_e,
         });
@@ -405,7 +420,7 @@ impl Timelines {
             })
             .unwrap_or_default();
         // Rows whose card shows: the mouse brings up no card over them.
-        let quiet: Vec<usize> = tall
+        let mut quiet: Vec<usize> = tall
             .iter()
             .filter(|t| t.card.is_some())
             .map(|t| t.pos)
@@ -445,6 +460,10 @@ impl Timelines {
         let faces: Option<Arc<Vec<usize>>> = stacks
             .as_ref()
             .map(|st| Arc::new(st.iter().map(|f| f.row).collect()));
+        // A stack's card shows all a hover card would.
+        if let Some(st) = &stacks {
+            quiet.extend(st.iter().map(|f| geo.pos(f.row) as usize));
+        }
         if let Some(g) = &graph {
             let left = geo.text_left();
             let mut cells = Vec::new();
@@ -473,22 +492,29 @@ impl Timelines {
                         let face = stacks
                             .as_ref()
                             .and_then(|st| st.iter().find(|f| f.row == row));
-                        let mut parts = t.row_parts(g, row, &colors, p, 1.0, None);
-                        if let Some(f) = face.filter(|f| f.count > 1) {
-                            let more = if f.whole { "" } else { "+" };
-                            parts.insert(1, pill(format!("{}{more} commits", f.count), p.muted));
+                        if let Some(f) = face {
+                            let h = ROW + (STACK_CARD - ROW) * slotted;
+                            tops.push(t.stack_cell(
+                                g,
+                                f,
+                                &path,
+                                (geo.y(pos) - ROW / 2.0, h, left),
+                                (ground, slotted),
+                                &colors,
+                                p,
+                            ));
+                            continue;
                         }
-                        let b = row_box(geo.y(pos), left, ground)
-                            .when(face.is_some_and(|f| f.count > 1), |d| {
-                                d.children(plates(p.border))
-                            })
-                            .children(parts)
-                            .into_any_element();
-                        if face.is_some() {
-                            tops.push(b);
-                        } else {
-                            texts.push(b);
+                        // Side by side, the rest of a stack lies under its card.
+                        if stacks.is_some() && slotted >= 1.0 {
+                            continue;
                         }
+                        let parts = t.row_parts(g, row, &colors, p, 1.0, None);
+                        texts.push(
+                            row_box(geo.y(pos), left, ground)
+                                .children(parts)
+                                .into_any_element(),
+                        );
                     }
                 }
             }
@@ -844,6 +870,92 @@ impl Timelines {
     /// the commit's card under it, all its card would say. Clipped to the
     /// row's height `h`; Ctrl+wheel scrolls the card when it is taller.
     #[allow(clippy::too_many_arguments)]
+    /// A stack's card side by side: its top commit's line (with how many
+    /// it holds, and ▸ when it opens), that commit's card under it at a
+    /// fixed height, fading at its foot, and plates under it for the
+    /// commits under its top. Ctrl+wheel flips it; a click opens it.
+    #[allow(clippy::too_many_arguments)]
+    fn stack_cell(
+        &self,
+        g: &RepoGraph,
+        f: &chrono::Face,
+        path: &Path,
+        (top, h, left): (f32, f32, f32),
+        (ground, slotted): (Option<Hsla>, f32),
+        colors: &Colors,
+        p: &Palette,
+    ) -> AnyElement {
+        let mut parts = self.row_parts(g, f.row, colors, p, 1.0, None);
+        if f.count > 1 {
+            let more = if f.whole { "" } else { "+" };
+            parts.insert(1, pill(format!("{}{more} commits", f.count), p.muted));
+        }
+        let lines = self
+            .commit_card(g, f.row, path, colors, p, true)
+            .unwrap_or_default();
+        let surface = p.surface;
+        let foot = canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| {
+                super::fade_ends(bounds, surface, (0.0, 1.0), true, window);
+            },
+        )
+        .absolute()
+        .inset_0();
+        div()
+            .absolute()
+            .top(px(top))
+            .left(px(left))
+            .right(px(8.))
+            .h(px(h))
+            .when_some(ground, |d, ground| {
+                d.child(
+                    div()
+                        .absolute()
+                        .top(px(1.0))
+                        .bottom_0()
+                        .left(px(-4.0))
+                        .right(px(-8.0))
+                        .bg(ground),
+                )
+            })
+            .when(f.count > 1, |d| d.children(plates(p.border, h)))
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(ROW))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_xs()
+                    .children(parts),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top(px(ROW))
+                    .left_0()
+                    .right_0()
+                    .bottom_0()
+                    .overflow_hidden()
+                    .opacity(slotted)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .text_xs()
+                            .text_color(p.text)
+                            .children(lines),
+                    )
+                    .child(foot),
+            )
+            .into_any_element()
+    }
+
     fn open_cell(
         &self,
         this: &Entity<Timelines>,
@@ -1052,12 +1164,12 @@ fn row_box(y: f32, left: f32, ground: Option<Hsla>) -> gpui::Div {
         })
 }
 
-/// The plates under a stack's top: the commits under it.
-fn plates(color: Hsla) -> [gpui::Div; 2] {
+/// The plates under a stack's top `at` px tall: the commits under it.
+fn plates(color: Hsla, at: f32) -> [gpui::Div; 2] {
     [(2.0, 1.0, 0.7), (5.0, 3.0, 0.45)].map(|(down, inset, alpha)| {
         div()
             .absolute()
-            .top(px(ROW - 1.0 + down))
+            .top(px(at - 1.0 + down))
             .h(px(2.0))
             .left(px(-4.0 + inset))
             .right(px(-8.0 + inset))

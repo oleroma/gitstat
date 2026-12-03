@@ -1843,8 +1843,8 @@ impl Timelines {
                     // The slots' words lie on the second line; elsewhere
                     // an open slot's shade closes it.
                     let y = f32::from(e.position.y) - t.ruler_top;
-                    let words = (14.0..34.0).contains(&y)
-                        && t.slot_at(x).is_some_and(|r| r.opens());
+                    let words =
+                        (14.0..34.0).contains(&y) && t.slot_at(x).is_some_and(|r| r.opens());
                     if !words && let Some(r) = t.band_at(x) {
                         cx.stop_propagation();
                         t.toggle_stack(Axis::Panel, r.level, r.start, cx);
