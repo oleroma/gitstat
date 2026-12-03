@@ -169,7 +169,9 @@ as in the window. A click on the deck, or on the slot's words on the ruler,
 opens the slot into the slots under it, which take its place side by side,
 with no gap, between its neighbours. The ruler has a lane for each level, the
 coarsest on top, and grows a lane for each level opened. Every slot is a
-pill on its lane holding its name, right over its stack: a press opens it,
+pill on its lane holding its name, right over its stack, down to each
+commit under a minute, whose pill gives the second it was made: a press on
+one that opens opens it,
 and opened it stretches over the slots it opened into, whose pills lie on
 the lane under it; a press on it folds it back. Pills light under the
 mouse, and the finer the level, the darker its pills, a year's lightest.

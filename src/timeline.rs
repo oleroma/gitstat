@@ -3203,8 +3203,7 @@ fn chrono_lanes(
     };
     // Every row is a pill along its lane holding its name: one closed
     // as long as its slot, right over its stack; one open over all the
-    // slots it opened into. A row of a single commit, which doesn't open,
-    // has only its name.
+    // slots it opened into; a commit's with the second it was made.
     let mut pills: Vec<(f32, f32, f32, &chrono::SlotRow)> = Vec::new();
     for &o in &slots.opened {
         let (r, last) = (&slots.rows[o], slots.last_under(o));
@@ -3245,11 +3244,11 @@ fn chrono_lanes(
     for &(a, b, d, r) in &pills {
         let y = lane(d);
         let on = hot == Some((r.level, r.start as i64));
-        let opens = r.opens();
         let fill_k = chrono::pill_fill(r.level);
-        if opens {
-            // A button: lit under the mouse; a press opens it, or folds it
-            // back.
+        // Every row a pill on its lane, a commit's too with the second it
+        // was made. One that opens is a button: lit under the mouse; a
+        // press opens it, or folds it back.
+        {
             let tone = if on {
                 ink::over(colors.trunk.opacity(0.6 * t), ground)
             } else {
@@ -3274,13 +3273,13 @@ fn chrono_lanes(
         if r.depth == 0 && !r.open && !span.is_empty() && (spans.insert(key) || a < left + 4.0) {
             text = format!("{text} {span}");
         }
-        let at = a.max(left + 2.0) + if opens { 8.0 } else { 2.0 };
+        let at = a.max(left + 2.0) + 8.0;
         let room = b.min(right) - at - 6.0;
         if room < 12.0 || k < 0.5 {
             continue;
         }
         // On a dark pill, its words in the ground's colour.
-        let tone = if opens && (on || fill_k >= 0.4) {
+        let tone = if on || fill_k >= 0.4 {
             ground.opacity(t)
         } else {
             colors.ruler.opacity(0.85 * t)
