@@ -492,6 +492,9 @@ struct Slot {
     /// The running check belongs to an earlier root. Its result is dropped,
     /// so requests made meanwhile run after it rather than counting on it.
     stale: bool,
+    /// The pending check follows straight on from the last one, without
+    /// `MIN_GAP`: a sweep's fetch after its quick local look.
+    straight: bool,
 }
 
 impl Slot {
@@ -501,7 +504,7 @@ impl Slot {
             return None;
         }
         let mut at = self.quiet_until?;
-        if let Some(end) = self.last_end {
+        if let Some(end) = self.last_end.filter(|_| !self.straight) {
             at = at.max(end + MIN_GAP);
         }
         Some(at)
@@ -568,6 +571,17 @@ impl Debouncer {
         slot.pending = slot.pending.max(Some(need));
         slot.first.get_or_insert(now);
         slot.quiet_until = Some(slot.quiet_until.map_or(now, |u| u.min(now)));
+    }
+
+    /// Like `request`, right after the check that just ended, with no
+    /// `MIN_GAP`: what the scheduler asked for to follow it.
+    pub fn request_next(&mut self, repo: &Path, need: Need, now: Instant) {
+        self.request(repo, need, now);
+        if let Some(slot) = self.slots.get_mut(repo)
+            && slot.in_flight.is_none()
+        {
+            slot.straight = true;
+        }
     }
 
     /// Like `request(repo, Local)`, for when events may have been lost: a
@@ -684,6 +698,7 @@ impl Debouncer {
                 let slot = self.slots.get_mut(&path)?;
                 let need = slot.pending.take()?;
                 slot.in_flight = Some(need);
+                slot.straight = false;
                 slot.first = None;
                 slot.quiet_until = None;
                 Some((path, need))

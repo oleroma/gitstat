@@ -607,7 +607,7 @@ impl Scheduler {
         self.emit(Update::Status(status, fetched));
         // Its quick look done, the fetch the sweep holds it for.
         if need == Need::Local && self.local_first.remove(&repo) && self.sweep.contains(&repo) {
-            self.debouncer.request(&repo, Need::Fetch, now);
+            self.debouncer.request_next(&repo, Need::Fetch, now);
         }
         if need == Need::Fetch && self.sweep.remove(&repo) {
             self.finish_sweep_if_done(now);
