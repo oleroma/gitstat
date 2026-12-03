@@ -871,9 +871,9 @@ impl Timelines {
     /// row's height `h`; Ctrl+wheel scrolls the card when it is taller.
     #[allow(clippy::too_many_arguments)]
     /// A stack's card side by side: its top commit's line (with how many
-    /// it holds, and ▸ when it opens), that commit's card under it at a
-    /// fixed height, fading at its foot, and plates under it for the
-    /// commits under its top. Ctrl+wheel flips it; a click opens it.
+    /// it holds), that commit's card under it at a fixed height (no lines
+    /// of other commits), and plates under it for the commits under its
+    /// top. Ctrl+wheel flips it; a click opens it.
     #[allow(clippy::too_many_arguments)]
     fn stack_cell(
         &self,
@@ -893,15 +893,6 @@ impl Timelines {
         let lines = self
             .commit_card(g, f.row, path, colors, p, true)
             .unwrap_or_default();
-        let surface = p.surface;
-        let foot = canvas(
-            |_, _, _| (),
-            move |bounds, _, window, _| {
-                super::fade_ends(bounds, surface, (0.0, 1.0), true, window);
-            },
-        )
-        .absolute()
-        .inset_0();
         div()
             .absolute()
             .top(px(top))
@@ -950,8 +941,7 @@ impl Timelines {
                             .text_xs()
                             .text_color(p.text)
                             .children(lines),
-                    )
-                    .child(foot),
+                    ),
             )
             .into_any_element()
     }
