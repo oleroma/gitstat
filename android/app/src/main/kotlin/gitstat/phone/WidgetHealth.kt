@@ -65,7 +65,7 @@ fun HealthWidget(repo: Repo, dark: Boolean) {
         if (h.prs.isEmpty()) item { Line("No open pull requests") }
         for (p in h.prs) {
             item {
-                Column(GlanceModifier.fillMaxWidth().padding(vertical = 3.dp).clickable(open(p.pr.url))) {
+                Column(GlanceModifier.fillMaxWidth().padding(vertical = 3.dp).clickable(open(p.pr.url), R.drawable.widget_press)) {
                     Text("#${p.pr.number} ${p.pr.title}", style = TextStyle(color = text, fontSize = 13.sp, fontWeight = FontWeight.Bold), maxLines = 2)
                     val tag = listOfNotNull(
                         if (p.pr.draft) "Draft" else "Open",
@@ -105,7 +105,7 @@ fun HealthWidget(repo: Repo, dark: Boolean) {
                             parts.joinToString(" · "),
                             style = TextStyle(color = muted, fontSize = 12.sp),
                             maxLines = 1,
-                            modifier = GlanceModifier.padding(start = 16.dp).clickable(open(b.url)),
+                            modifier = GlanceModifier.padding(start = 16.dp).clickable(open(b.url), R.drawable.widget_press),
                         )
                     }
                 }
@@ -150,7 +150,7 @@ fun HealthWidget(repo: Repo, dark: Boolean) {
             Text(
                 "Open on GitHub ↗",
                 style = TextStyle(color = ColorProvider(Color(0xFF3D7BE0)), fontSize = 13.sp),
-                modifier = GlanceModifier.padding(vertical = 6.dp).clickable(open(repo.url)),
+                modifier = GlanceModifier.padding(vertical = 6.dp).clickable(open(repo.url), R.drawable.widget_press),
             )
         }
     }

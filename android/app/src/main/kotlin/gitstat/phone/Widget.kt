@@ -88,6 +88,8 @@ class GitstatWidget : GlanceAppWidget() {
 private val bg = ColorProvider(day = Color(0xFFFFFFFF), night = Color(0xFF2B2D31))
 internal val text = ColorProvider(day = Color(0xFF1F2328), night = Color(0xFFE8E8EA))
 internal val muted = ColorProvider(day = Color(0xFF656D76), night = Color(0xFF9A9CA3))
+/** An open commit row's ground: darker than the widget's. */
+private val openGround = ColorProvider(day = Color(0xFFE3E6EB), night = Color(0xFF1E1F22))
 internal val chip = ColorProvider(day = Color(0xFFEEF0F3), night = Color(0xFF3A3C42))
 
 private fun dot(h: Health) = when (h) {
@@ -144,7 +146,7 @@ private fun RowsList(snap: Snapshot, dark: Boolean) {
         items(snap.sorted()) { repo ->
             Row(
                 GlanceModifier.fillMaxWidth().height(ROW_DP.dp)
-                    .clickable(actionRunCallback<ShowRepo>(actionParametersOf(SlugKey to repo.slug))),
+                    .clickable(actionRunCallback<ShowRepo>(actionParametersOf(SlugKey to repo.slug)), R.drawable.widget_press),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 if (repo.commits.isNotEmpty()) {
@@ -209,7 +211,9 @@ private fun RepoView(repo: Repo, dark: Boolean, prefs: Preferences) {
             val commit = repo.commits[r]
             val open = commit.id in opened
             val toggle = actionRunCallback<ToggleCommit>(actionParametersOf(SlugKey to repo.slug, CommitKey to commit.id))
-            Row(GlanceModifier.fillMaxWidth().clickable(toggle)) {
+            // An open row stands out on a darker ground.
+            val ground = if (open) GlanceModifier.background(openGround).cornerRadius(6.dp) else GlanceModifier
+            Row(GlanceModifier.fillMaxWidth().then(ground).clickable(toggle, R.drawable.widget_press)) {
                 // The tree's slice for this row, and its lines carried on down past its message.
                 Column(GlanceModifier.width(sliceDp.dp).fillMaxHeight()) {
                     val slice = sliceBitmap(tree, r, inks, bgArgb, (sliceDp * scale).toInt(), (COMMIT_DP * scale).toInt(), scale, open = true, openAbove = r > 0)
@@ -271,13 +275,13 @@ private val WHEN = DateTimeFormatter.ofPattern("EEE d MMM yyyy, HH:mm").withZone
 private fun RepoHeader(repo: Repo, dark: Boolean, back: androidx.glance.action.Action, title: androidx.glance.action.Action) {
     Row(GlanceModifier.fillMaxWidth().height(28.dp), verticalAlignment = Alignment.CenterVertically) {
         Box(
-            GlanceModifier.width(30.dp).height(26.dp).cornerRadius(8.dp).background(chip).clickable(back),
+            GlanceModifier.width(30.dp).height(26.dp).cornerRadius(8.dp).background(chip).clickable(back, R.drawable.widget_press),
             contentAlignment = Alignment.Center,
         ) {
             Text("‹", style = TextStyle(color = text, fontSize = 18.sp, fontWeight = FontWeight.Bold))
         }
         Spacer(GlanceModifier.width(8.dp))
-        Row(GlanceModifier.defaultWeight().height(28.dp).clickable(title), verticalAlignment = Alignment.CenterVertically) {
+        Row(GlanceModifier.defaultWeight().height(28.dp).clickable(title, R.drawable.widget_press), verticalAlignment = Alignment.CenterVertically) {
             RepoMark(repo, dark)
             Spacer(GlanceModifier.width(6.dp))
             Text(

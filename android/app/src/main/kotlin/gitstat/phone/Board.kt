@@ -354,7 +354,13 @@ private fun TreeCanvas(repo: Repo, tree: Tree) {
             for (r in 0 until tree.rows) {
                 val o = opened[ids[r]] ?: continue
                 val k = if (o.natural > 0) (o.height.value / minOf(o.natural, capPx)).coerceIn(0f, 1f) else 0f
-                if (k > 0f) drawRect(Color(inks.node(tree, r)).copy(alpha = 0.08f * k), Offset(0f, t[r].toFloat()), Size(size.width, (t[r + 1] - t[r]).toFloat()))
+                if (k > 0f) {
+                    // A darker ground, tinted in its dot's colour.
+                    val at = Offset(0f, t[r].toFloat())
+                    val sz = Size(size.width, (t[r + 1] - t[r]).toFloat())
+                    drawRect(Color.Black.copy(alpha = (if (dark) 0.28f else 0.07f) * k), at, sz)
+                    drawRect(Color(inks.node(tree, r)).copy(alpha = 0.10f * k), at, sz)
+                }
             }
             val selColor = if (selRow >= 0) Color(inks.node(tree, selRow)) else Color.Transparent
             if (selRow >= 0) drawRect(selColor.copy(alpha = 0.16f), Offset(0f, t[selRow].toFloat()), Size(size.width, maxOf(rowPx, heights[ids[selRow]] ?: rowPx).toFloat()))
