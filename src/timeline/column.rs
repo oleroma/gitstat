@@ -555,6 +555,10 @@ impl Timelines {
             }
         }
 
+        // The commit opened whole, over the whole column.
+        let maxed = graph
+            .as_ref()
+            .and_then(|g| t.maxed_view(this, g, &path, &colors, p));
         let loaded = graph.is_some();
         // How far down the column's last row ends, and whether it is the
         // oldest commit: for the fades at its ends.
@@ -613,6 +617,38 @@ impl Timelines {
                         })
                         .map(|&(at, dot, _, _)| (at, dot))
                 };
+                // A right click opens a stack's top commit whole over the
+                // column (in rows or in time, the commit under the mouse),
+                // or closes the one open.
+                let (e3, path3, hitbox3, dots3) = (
+                    entity.clone(),
+                    paint_path.clone(),
+                    hitbox.clone(),
+                    dots.clone(),
+                );
+                window.on_mouse_event(move |e: &MouseDownEvent, phase, window, cx| {
+                    if phase != DispatchPhase::Bubble
+                        || e.button != MouseButton::Right
+                        || !hitbox3.is_hovered(window)
+                    {
+                        return;
+                    }
+                    let row = match at_row(&dots3, e.position) {
+                        Some((_, Dot::Commit(row))) => Some(row),
+                        _ => None,
+                    };
+                    let y = f32::from(e.position.y);
+                    e3.update(cx, |t, cx| {
+                        let ids = if t.layout(Axis::Table).is_some() {
+                            t.stack_ids(&path3, y)
+                        } else {
+                            row.and_then(|r| t.commit_id(&path3, r)).map(|id| vec![id])
+                        };
+                        if let Some(ids) = ids {
+                            t.toggle_maxed(&path3, ids, cx);
+                        }
+                    });
+                });
                 let quiet_geo = geo.clone();
                 let (e1, e2) = (entity.clone(), entity);
                 let (path1, path2) = (paint_path.clone(), paint_path);
@@ -738,6 +774,7 @@ impl Timelines {
             .child(painter)
             .children(texts)
             .child(ends)
+            .children(maxed)
             .when(!loaded, |b| {
                 b.child(
                     div()
@@ -890,9 +927,7 @@ impl Timelines {
             let more = if f.whole { "" } else { "+" };
             parts.insert(1, pill(format!("{}{more} commits", f.count), p.muted));
         }
-        let lines = self
-            .commit_card(g, f.row, path, colors, p, true)
-            .unwrap_or_default();
+        let lines = self.short_card(g, f.row, path, colors, p, 1);
         div()
             .absolute()
             .top(px(top))

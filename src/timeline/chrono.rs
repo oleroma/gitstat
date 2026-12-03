@@ -313,6 +313,19 @@ fn holds(row: &SlotRow, time: f64) -> bool {
     row.level.start(time, local_offset()) == row.start
 }
 
+/// How dark a slot of `level` is shaded on the ruler: the finer the
+/// darker, single commits darkest and years lightest.
+pub fn shade(level: Level) -> f32 {
+    match level {
+        Level::Year => 0.025,
+        Level::Month => 0.05,
+        Level::Week => 0.065,
+        Level::Day => 0.08,
+        Level::Hour => 0.11,
+        Level::Each => 0.15,
+    }
+}
+
 /// The level a table's stack opens into: year into months, a month into
 /// days, a day into hours, an hour into its commits. Weeks don't nest.
 pub fn inner(level: Level) -> Option<Level> {
@@ -1566,6 +1579,18 @@ impl Timelines {
             .max_by_key(|r| r.depth)
     }
 
+    /// The ids of the commits of `path`'s stack at window y `y`, side by
+    /// side, newest first.
+    pub(super) fn stack_ids(&self, path: &Path, y: f32) -> Option<Vec<String>> {
+        let row = self.stack_at(y)?;
+        let g = self.slots.get(path)?.graph.as_deref()?;
+        let ids: Vec<String> = (0..g.commits.len())
+            .filter(|&r| holds(&row, moment(g, r)))
+            .map(|r| g.commits[r].id.clone())
+            .collect();
+        (!ids.is_empty()).then_some(ids)
+    }
+
     /// The table's row of stacks at window y `y`, side by side, when
     /// `path`'s column has a stack in it.
     pub(super) fn stack_here(&self, path: &Path, y: f32) -> Option<SlotRow> {
@@ -1728,7 +1753,7 @@ impl Timelines {
 
     /// Ctrl+wheel on a card: flips its stack by `dy` px of wheel, a
     /// commit a notch, newer up.
-    fn flip(&mut self, lead: &str, len: usize, dy: f32, cx: &mut Context<Self>) {
+    pub(super) fn flip(&mut self, lead: &str, len: usize, dy: f32, cx: &mut Context<Self>) {
         self.chrono_flip += dy;
         let steps = (self.chrono_flip / FLIP_NOTCH).trunc();
         if steps == 0.0 {
@@ -1801,9 +1826,7 @@ impl Timelines {
                 continue;
             };
             let (lead, id) = (lead.id.clone(), c.id.clone());
-            let Some(mut lines) = self.commit_card(g, row, path, colors, p, true) else {
-                continue;
-            };
+            let mut lines = self.short_card(g, row, path, colors, p, 2);
             if let Some(web) = web {
                 let url = format!("{web}/commit/{id}");
                 let words = if web.contains("github.com") {
@@ -1972,7 +1995,13 @@ impl Timelines {
 /// A commit's lines added and removed as `n` blocks `size` px square, as
 /// GitHub shows them: green for added, red for removed, grey for the rest
 /// of a small change.
-fn diff_blocks(stat: Option<Stat>, n: u32, size: f32, colors: &Colors, p: &Palette) -> AnyElement {
+pub(super) fn diff_blocks(
+    stat: Option<Stat>,
+    n: u32,
+    size: f32,
+    colors: &Colors,
+    p: &Palette,
+) -> AnyElement {
     let (green, red) = match stat {
         Some(s) if s.added + s.removed > 0 => {
             let total = s.added + s.removed;
@@ -2049,9 +2078,7 @@ impl Timelines {
             let c = &g.commits[row];
             let color = colors.node(g, row);
             if k == pick {
-                let mut lines = t
-                    .commit_card(g, row, path, colors, p, true)
-                    .unwrap_or_default();
+                let mut lines = t.short_card(g, row, path, colors, p, 3);
                 if let Some(web) = &web {
                     let url = format!("{web}/commit/{}", c.id);
                     lines.push(
@@ -2259,6 +2286,8 @@ impl Timelines {
             )
             .when(opens.is_some(), |d| d.child(div().flex_none().child("▸")));
         let (opener, scroller, flip_lead) = (this.clone(), this.clone(), lead.clone());
+        let (maxer, max_path) = (this.clone(), path.to_path_buf());
+        let ids: Vec<String> = rows.iter().map(|&r| g.commits[r].id.clone()).collect();
         let card = div()
             .id(ElementId::Name(format!("deck-{lead}").into()))
             .absolute()
@@ -2284,6 +2313,11 @@ impl Timelines {
                     scroller.update(cx, |t, cx| t.flip(&flip_lead, n, d, cx));
                 }
             })
+            // A right click opens its top commit whole, over the strip.
+            .on_mouse_down(gpui::MouseButton::Right, move |_, _, cx| {
+                cx.stop_propagation();
+                maxer.update(cx, |t, cx| t.toggle_maxed(&max_path, ids.clone(), cx));
+            })
             .on_click(move |_, _, cx| {
                 let Some(r) = opens else {
                     return;
@@ -2305,8 +2339,9 @@ impl Timelines {
     /// never moves, three lines down under the three newer commits'
     /// lines, the older ones' lines under it. A flip only swaps what the
     /// frame shows; the lines glide to their new places, under the frame
-    /// where they cross it. A commit too long for the frame fades out at
-    /// its foot, and the wheel on the frame reads on down it.
+    /// where they cross it. The commit shows cut to the frame, each line
+    /// ended with "…": the wheel is the panel's, and a right click opens
+    /// the commit whole.
     fn deck(
         (this, t): (&Entity<Timelines>, &Timelines),
         (path, lead): (&Path, &str),
@@ -2320,20 +2355,6 @@ impl Timelines {
         let top = DECK_AROUND * row;
         let height = DECK_FRAME;
         let body = top + height + DECK_GAP + DECK_AROUND * row;
-        let id = rows
-            .get(pick)
-            .and_then(|&r| t.slots.get(path)?.graph.as_ref()?.commits.get(r))
-            .map(|c| c.id.clone());
-        let whole = id
-            .as_ref()
-            .and_then(|id| t.chrono_heights.get(id).copied())
-            .unwrap_or(height);
-        let max = (whole - height).max(0.0);
-        let scroll = id
-            .as_ref()
-            .and_then(|id| t.chrono_cards.get(id))
-            .map_or(0.0, |s| s.0)
-            .min(max);
         let (shown, moving) = {
             let mut glides = t.chrono_glides.borrow_mut();
             let gl = glides.entry(lead.to_string()).or_insert(Glide {
@@ -2380,8 +2401,6 @@ impl Timelines {
             .get(pick)
             .and_then(|&r| Some(colors.node(t.slots.get(path)?.graph.as_ref()?, r)))
             .unwrap_or(p.border);
-        let (measure, measured, reader, read) =
-            (this.clone(), id.clone(), this.clone(), id.clone());
         let (wanter, want_path, want_rows) = (this.clone(), path.to_path_buf(), rows.to_vec());
         let frame = card.map(|card| {
             div()
@@ -2397,68 +2416,7 @@ impl Timelines {
                 .border_color(edge.opacity(0.7))
                 .bg(p.bg)
                 .shadow_md()
-                .on_scroll_wheel(move |ev: &ScrollWheelEvent, _, cx: &mut App| {
-                    // The plain wheel reads on down a commit too long for
-                    // the frame; past its ends, it is the panel's again.
-                    if ev.modifiers.control || max < 0.5 {
-                        return;
-                    }
-                    let d = f32::from(ev.delta.pixel_delta(px(FLIP_NOTCH)).y);
-                    let to = (scroll - d).clamp(0.0, max);
-                    if (to - scroll).abs() < 0.01 {
-                        return;
-                    }
-                    cx.stop_propagation();
-                    let Some(id) = read.clone() else {
-                        return;
-                    };
-                    reader.update(cx, |t, cx| {
-                        t.chrono_cards.entry(id).or_default().0 = to;
-                        cx.notify();
-                    });
-                })
-                .child(
-                    div()
-                        .absolute()
-                        .top(px(-scroll))
-                        .left_0()
-                        .right_0()
-                        .child(card)
-                        .child(
-                            canvas(
-                                move |bounds, _, cx| {
-                                    // Its edge's two px with it.
-                                    let h = f32::from(bounds.size.height) + 2.0;
-                                    if let Some(id) = &measured {
-                                        measure.update(cx, |t, cx| {
-                                            let was = t.chrono_heights.insert(id.clone(), h);
-                                            if was.is_none_or(|w| (w - h).abs() > 0.5) {
-                                                cx.notify();
-                                            }
-                                        });
-                                    }
-                                },
-                                |_, _, _, _| {},
-                            )
-                            .absolute()
-                            .inset_0(),
-                        ),
-                )
-                .when(max - scroll > 0.5, |d| {
-                    d.child(
-                        div()
-                            .absolute()
-                            .left_0()
-                            .right_0()
-                            .bottom_0()
-                            .h(px(DECK_FADE))
-                            .bg(gpui::linear_gradient(
-                                180.,
-                                gpui::linear_color_stop(p.bg.opacity(0.0), 0.),
-                                gpui::linear_color_stop(p.bg, 0.8),
-                            )),
-                    )
-                })
+                .child(card)
         });
         let deck = div()
             .relative()
@@ -2482,11 +2440,10 @@ impl Timelines {
 }
 
 /// A deck: px between its lines, how many show on each side of its
-/// frame, how tall its fade is, how tall the line of where its commits
+/// frame, how tall the line of where its commits
 /// fall in its slot is, and how long its lines take to glide on a flip.
 const DECK_GAP: f32 = 4.0;
 const DECK_AROUND: f32 = 3.0;
-const DECK_FADE: f32 = 34.0;
 const DECK_SPAN: f32 = 16.0;
 const DECK_GLIDE: Duration = Duration::from_millis(180);
 
@@ -2513,7 +2470,7 @@ fn ease(start: Instant, now: Instant) -> (f32, bool) {
 }
 
 /// Px of wheel that flip a stack by one commit.
-const FLIP_NOTCH: f32 = 20.0;
+pub(super) const FLIP_NOTCH: f32 = 20.0;
 
 /// Px inside a card's edge.
 const CARD_PAD: f32 = 8.0;

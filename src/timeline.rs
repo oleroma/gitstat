@@ -14,6 +14,7 @@ pub use chrono::Axis;
 mod column;
 mod health;
 pub(crate) mod ink;
+mod maxed;
 mod open;
 mod table_ruler;
 mod turn;
@@ -344,9 +345,12 @@ pub struct Timelines {
     /// Ctrl+wheel short of a flip.
     chrono_pick: HashMap<String, usize>,
     chrono_flip: f32,
-    /// Each commit's whole card's height in a deck's frame, by id; each
-    /// deck's glide, by its stack's lead.
-    chrono_heights: HashMap<String, f32>,
+    /// The commit opened whole by a right click on its stack's card.
+    maxed: Option<maxed::Maxed>,
+    /// The files each commit opened whole changed, by id, read once.
+    files: HashMap<String, Arc<Vec<history::FileStat>>>,
+    files_pending: HashSet<String>,
+    /// Each deck's glide, by its stack's lead.
     chrono_glides: std::cell::RefCell<HashMap<String, chrono::Glide>>,
     /// The last press on an open row was a drag, not a click.
     chrono_dragged: bool,
@@ -472,7 +476,9 @@ impl Timelines {
             chrono_pick: HashMap::new(),
             chrono_flip: 0.0,
             chrono_dragged: false,
-            chrono_heights: HashMap::new(),
+            maxed: None,
+            files: HashMap::new(),
+            files_pending: HashSet::new(),
             chrono_glides: Default::default(),
             chrono_layouts: Default::default(),
             table_chrono: chrono::Chrono::closed(),
@@ -1225,6 +1231,20 @@ impl Timelines {
             ),
             _ => (Vec::new(), false),
         };
+        // The commit opened whole, over the strip under its ruler.
+        let maxed = graph
+            .as_ref()
+            .filter(|_| open_t > 0.0)
+            .and_then(|g| t.maxed_view(this, g, &path, &Colors::new(dark, p), p))
+            .map(|view| {
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .bottom_0()
+                    .top(px(ruler + STRIP_BAND))
+                    .child(view)
+            });
         let wanted: Vec<usize> = groups
             .iter()
             .filter_map(|g| g.rows.get(g.shown).copied())
@@ -1623,6 +1643,7 @@ impl Timelines {
                 // Cut to the row as it grows.
                 d.child(div().absolute().inset_0().overflow_hidden().children(cards))
             })
+            .children(maxed)
             .into_any_element();
 
         let this_for_label = this.clone();
@@ -1998,6 +2019,35 @@ impl Timelines {
         p: &Palette,
         cell: bool,
     ) -> Option<Vec<AnyElement>> {
+        self.card_lines(g, row, repo, colors, p, cell, None)
+    }
+
+    /// A commit card's lines cut to a card of fixed size: each one line,
+    /// cut off with "…", and at most `body` lines of its message's body.
+    pub(super) fn short_card(
+        &self,
+        g: &RepoGraph,
+        row: usize,
+        repo: &Path,
+        colors: &Colors,
+        p: &Palette,
+        body: usize,
+    ) -> Vec<AnyElement> {
+        self.card_lines(g, row, repo, colors, p, true, Some(body))
+            .unwrap_or_default()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn card_lines(
+        &self,
+        g: &RepoGraph,
+        row: usize,
+        repo: &Path,
+        colors: &Colors,
+        p: &Palette,
+        cell: bool,
+        short: Option<usize>,
+    ) -> Option<Vec<AnyElement>> {
         let c = g.commits.get(row)?;
         let node = g.layout.nodes.get(row)?;
         let now = std::time::SystemTime::now()
@@ -2049,6 +2099,49 @@ impl Timelines {
             .or_else(|| (!c.message.is_empty()).then(|| c.message.clone()))
             .unwrap_or_else(|| c.subject.clone());
         let (subject, body) = message_parts(&message, !cell);
+        if let Some(n) = short {
+            let one = |d: gpui::Div| d.whitespace_nowrap().overflow_hidden().text_ellipsis();
+            let mut out = vec![
+                one(div().font_weight(gpui::FontWeight::SEMIBOLD))
+                    .child(subject)
+                    .into_any_element(),
+            ];
+            let words: Vec<&String> = body.iter().filter(|l| !l.is_empty()).collect();
+            for (k, l) in words.iter().take(n).enumerate() {
+                let line = if k + 1 == n && words.len() > n {
+                    format!("{l} …")
+                } else {
+                    l.to_string()
+                };
+                out.push(one(div()).child(line).into_any_element());
+            }
+            out.push(
+                one(div().text_color(p.muted))
+                    .child(format!("{} · {} ago", c.author, history::ago(now, c.time)))
+                    .into_any_element(),
+            );
+            out.push(
+                one(div().text_color(p.muted))
+                    .child(stat)
+                    .into_any_element(),
+            );
+            let mut parts = Vec::new();
+            if head {
+                parts.push("HEAD".to_string());
+            }
+            parts.extend(refs);
+            if !what.is_empty() {
+                parts.push(what.to_string());
+            }
+            if !parts.is_empty() {
+                out.push(
+                    one(div().text_color(p.muted))
+                        .child(parts.join(" · "))
+                        .into_any_element(),
+                );
+            }
+            return Some(out);
+        }
         // The id, then the subject wrapping under itself: a column's width
         // is known when its text is laid out, a flexible row's isn't, which
         // let a wrapped subject run over the line under it.
@@ -2860,8 +2953,7 @@ fn chrono_ruler(
             let seen = |x: f32| x >= left - chrono::SLOT && x <= right + chrono::SLOT;
             let mut words: Vec<(f32, f32, &chrono::SlotRow)> = Vec::new();
             // An open slot has no place of its own: its slots are side by
-            // side in its stead, under a shade across them, darker the
-            // deeper it is.
+            // side in its stead, its name over them.
             let mut bands: Vec<(f32, f32, &chrono::SlotRow)> = Vec::new();
             for &o in &slots.opened {
                 let (r, last) = (&slots.rows[o], slots.last_under(o));
@@ -2874,13 +2966,6 @@ fn chrono_ruler(
                 if b < left || a > right {
                     continue;
                 }
-                window.paint_quad(fill(
-                    Bounds::new(
-                        point(px(a.max(left)), px(top)),
-                        size(px(b.min(right) - a.max(left)), px(h)),
-                    ),
-                    colors.ruler.opacity(0.08 * t),
-                ));
                 bands.push((a, b, r));
             }
             // Oldest first, for the spans: where the day (or month, or
@@ -2893,6 +2978,18 @@ fn chrono_ruler(
                 let x = left + scale.row_x(strip, r);
                 if !seen(x) {
                     continue;
+                }
+                // Its stretch of the ruler, shaded by its scale: the finer
+                // the darker.
+                let (a, b) = (
+                    ink::pos(s, x - half, 1.0).max(left),
+                    ink::pos(s, x + half, 1.0).min(right),
+                );
+                if b > a {
+                    window.paint_quad(fill(
+                        Bounds::new(point(px(a), px(top)), size(px(b - a), px(h))),
+                        colors.ruler.opacity(chrono::shade(r.level) * t),
+                    ));
                 }
                 let depth = match toggled {
                     Some((was, e)) if !was.place.contains_key(&(r.level, r.start.to_bits())) => {
@@ -2991,10 +3088,7 @@ fn chrono_ruler(
                         point(px(at + 1.0), px(top + 1.0)),
                         size(px(w + 6.0), px(14.0 * k)),
                     ),
-                    ink::over(
-                        colors.ruler.opacity(0.08 * t * (r.depth as f32 + 1.0)),
-                        ground,
-                    ),
+                    ink::over(colors.ruler.opacity(chrono::shade(r.level) * t), ground),
                 ));
                 paint(
                     window,

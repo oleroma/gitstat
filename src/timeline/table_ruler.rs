@@ -50,6 +50,8 @@ pub(super) struct RowMark {
     pub depth: f32,
     pub open: Option<bool>,
     pub k: f32,
+    /// Its scale, which shades it: the finer the darker.
+    pub level: chrono::Level,
 }
 
 /// The marks of the ruler on `s`, `len` px long, for a table `height` px
@@ -170,6 +172,7 @@ fn rows(s: &Scale, len: f32, height: f32, offset: i64, slots: &Slots, slotted: f
             depth,
             open: r.opens().then_some(r.open),
             k: slotted,
+            level: r.level,
         });
     }
     if let Some((was, e)) = toggled {
@@ -186,6 +189,7 @@ fn rows(s: &Scale, len: f32, height: f32, offset: i64, slots: &Slots, slotted: f
                     depth: (r.depth as f32 - e).max(0.0),
                     open: r.opens().then_some(r.open),
                     k: slotted,
+                    level: r.level,
                 });
             }
         }
@@ -576,6 +580,20 @@ fn paint_ruler(
         // in the stacks over it, on a plate of the ruler's ground so that a
         // row going back into its stack slides under the one holding it.
         let span_look = Look::new(9.5, colors.ruler).bold();
+        // First each row's own stretch of the ruler, shaded by its scale.
+        let half = r.scale.slot / 2.0;
+        for row in &m.rows {
+            let (a, b) = (
+                ink::pos(s, top + row.y - half, 1.0).max(top + TABLE_HEAD),
+                ink::pos(s, top + row.y + half, 1.0).min(bottom),
+            );
+            if b > a {
+                window.paint_quad(fill(
+                    Bounds::new(point(px(left), px(a)), size(px(right - left), px(b - a))),
+                    colors.ruler.opacity(chrono::shade(row.level) * t * row.k),
+                ));
+            }
+        }
         for row in &m.rows {
             let mid = ink::pos(s, top + row.y, 1.0);
             if mid < top + TABLE_HEAD - 16.0 || mid > bottom + 16.0 {
@@ -594,7 +612,10 @@ fn paint_ruler(
                     point(px(x - 2.0), px(plate_top)),
                     size(px(words_right + 6.0 - x), px(y + 7.5 - plate_top)),
                 ),
-                r.surface,
+                ink::over(
+                    colors.ruler.opacity(chrono::shade(row.level) * t * row.k),
+                    r.surface,
+                ),
             ));
             if let Some(span) = &row.span {
                 let look = Look {

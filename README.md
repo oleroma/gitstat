@@ -129,8 +129,14 @@ chronology. Side by side, each row is one interval (each commit, an
 hour, a day, a month or a year) and each column shows a stack there:
 a card of fixed height with its newest commit's line, how many it holds
 ("40+" while older history is still loading) and that commit's card,
-with plates under it for the rest. Ctrl+wheel on a stack flips through
-it. A click on a
+with plates under it for the rest. Cards keep their size: each line is
+cut off with "…", and the wheel only scrolls the view. Ctrl+wheel on a
+stack flips through it. A right click on a stack (or, in rows or in
+time, on a commit) opens its commit whole over the column: its whole
+message, its change as blocks, and each file it changed with its lines
+as a bar, read on with the wheel. Ctrl+wheel there still flips the stack,
+and another right click closes it. The ruler shades each row by its
+scale, the finer the darker: single commits darkest, years lightest. A click on a
 row's words on the ruler, or on a stack, opens it into the stacks
 under it: a year into months, a month into days, a day into hours, an
 hour into its commits. Weeks don't nest. The rows under it glide down
@@ -141,10 +147,11 @@ month a slot, and nests the same way. Each slot's card is a deck: its
 picked commit open in a frame of fixed height (the wheel reads on down a
 long one), three newer commits' lines over it and three older under it,
 fading away from it. Ctrl+wheel flips the deck, and a click on a line picks
-that commit. A click on the deck, or on the slot's words on the ruler,
+that commit. A right click on a deck opens its commit whole over the repo's strip,
+as in the window. A click on the deck, or on the slot's words on the ruler,
 opens the slot into the slots under it, which take its place side by side,
-with no gap, between its neighbours. On the ruler an open slot's name heads
-a shade over its slots, darker the deeper it is, and a click on the shade (away from the words
+with no gap, between its neighbours. On the ruler each slot is shaded by its scale,
+the finer the darker, and an open slot's name heads its slots. A click on its stretch of the ruler (away from the words
 of the slots in it, which open them) closes it. A slot or row holding a single commit doesn't open. The button
 again glides the rows back. Closing the window turns the table back into rows before the flip,
 and opening it turns it into time again after.
