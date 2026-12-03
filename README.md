@@ -134,9 +134,13 @@ under it: a year into months, a month into days, a day into hours, an
 hour into its commits. Weeks don't nest. The rows under it glide down
 to make room, and another click closes it again. The wheel on the ruler
 steps finer or coarser. In time, a click on a row opens that commit's
-card over the rows under it. The panel's chronology nests the same way
-side by side: a click on a slot's words on its ruler opens it into the
-slots under it, which glide out to its left. The button again glides the rows
+card over the rows under it. The panel's chronology opens side by side, a
+month a slot, and nests the same way. Each slot's card is a deck: its
+picked commit open in a frame of fixed height (the wheel reads on down a
+long one), three newer commits' lines over it and three older under it,
+fading away from it. Ctrl+wheel flips the deck, and a click on a line picks
+that commit. A click on the deck, or on the slot's words on the ruler,
+opens the slot into the slots under it, which glide out to its left. The button again glides the rows
 back. Closing the window turns the table back into rows before the flip,
 and opening it turns it into time again after.
 

@@ -338,21 +338,15 @@ pub struct Timelines {
     /// Rows the flip closed, to open again with the panel.
     chrono_parked: Vec<PathBuf>,
     /// Which commit each stack's card shows, by its newest commit's id;
-    /// the card expanded over its row; Ctrl+wheel short of a flip.
+    /// Ctrl+wheel short of a flip.
     chrono_pick: HashMap<String, usize>,
-    chrono_big: Option<chrono::Big>,
     chrono_flip: f32,
-    /// The open stack's list: how far it is scrolled, and its height.
-    chrono_stacks: HashMap<String, (f32, f32)>,
-    /// An open stack shows as a deck around the commit picked, else as a
-    /// plain list.
-    chrono_deck: bool,
-    /// A deck's room, by its stack's lead; each commit's whole card's
-    /// height in it, by id; its glides; the commit shown alone, if any.
-    chrono_body: HashMap<String, f32>,
+    /// Each commit's whole card's height in a deck's frame, by id; each
+    /// deck's glide, by its stack's lead.
     chrono_heights: HashMap<String, f32>,
     chrono_glides: std::cell::RefCell<HashMap<String, chrono::Glide>>,
-    chrono_focus: Option<String>,
+    /// The last press on an open row was a drag, not a click.
+    chrono_dragged: bool,
     /// The slots of the open rows at each level, and what they were made
     /// from.
     chrono_layouts: chrono::Layouts,
@@ -466,14 +460,10 @@ impl Timelines {
             ruler_pivot: None,
             chrono_parked: Vec::new(),
             chrono_pick: HashMap::new(),
-            chrono_big: None,
             chrono_flip: 0.0,
-            chrono_stacks: HashMap::new(),
-            chrono_deck: true,
-            chrono_body: HashMap::new(),
+            chrono_dragged: false,
             chrono_heights: HashMap::new(),
             chrono_glides: Default::default(),
-            chrono_focus: None,
             chrono_layouts: Default::default(),
             table_chrono: chrono::Chrono::closed(),
             table_ruler: chrono::Ruler::table(),
@@ -1186,7 +1176,8 @@ impl Timelines {
         let time = (open_t > 0.0).then_some((scale.clone(), open_t));
         // The ruler is the panel's own, at its top.
         let ruler = 0.0;
-        let below = open_t * chrono::BELOW;
+        // Side by side, each card is a deck, taller than a card in time.
+        let below = open_t * chrono::below(scale.slotted());
         // Its commits' cards, laid out where their dots will be.
         let width = t.chrono_width;
         let groups: Arc<Vec<chrono::Group>> = Arc::new(match (&graph, open_t > 0.0) {
@@ -1211,30 +1202,18 @@ impl Timelines {
             }
             _ => Vec::new(),
         });
-        // An expanded card grows its row, up to as tall as the screen
-        // lets the panel be.
-        let extra = match &graph {
-            Some(g) if open_t > 0.0 => {
-                let scale = crate::view::sane_scale(crate::win::primary_monitor().scale);
-                let room = crate::panel::room(cx).map_or(900.0, |(_, h)| h as f32 / scale);
-                let _ = g;
-                t.big_extra(&path, (room - 220.0).max(chrono::CARD_H))
-            }
-            _ => 0.0,
-        };
-        let below = below + extra;
-        let cards = match &graph {
+        let (cards, decks_moving) = match &graph {
             Some(g) if open_t > 0.0 => t.chrono_cards(
                 this,
                 g,
                 &path,
                 &groups,
-                (ruler + STRIP_BAND + chrono::STEM, width, open_t, extra),
+                (ruler + STRIP_BAND + chrono::STEM, width, open_t),
                 g.info.web.as_deref(),
                 &Colors::new(dark, p),
                 p,
             ),
-            _ => Vec::new(),
+            _ => (Vec::new(), false),
         };
         let wanted: Vec<usize> = groups
             .iter()
@@ -1272,25 +1251,10 @@ impl Timelines {
             None => Vec::new(),
         };
         let painted_groups = groups.clone();
-        // With one card expanded, the others' stems fade with them.
-        let stem_fades: Vec<f32> = match &graph {
-            Some(g) => {
-                let others = 1.0 - t.row_big(&path, now);
-                groups
-                    .iter()
-                    .map(|gr| {
-                        let lead = gr.rows.first().and_then(|&r| g.commits.get(r));
-                        match lead {
-                            Some(c) if t.big_shown(&path, &c.id, now).0 > 0.0 => 1.0,
-                            _ => others,
-                        }
-                    })
-                    .collect()
-            }
-            None => Vec::new(),
-        };
+        let stem_fades: Vec<f32> = vec![1.0; groups.len()];
         let is_open = !float && t.chrono_open(&path);
-        let moving = gliding || grow.going() || opening || (time.is_some() && zooming);
+        let moving =
+            gliding || grow.going() || opening || decks_moving || (time.is_some() && zooming);
         let strip_bounds = std::rc::Rc::new(std::cell::Cell::new(None::<Bounds<Pixels>>));
         let painted_bounds = strip_bounds.clone();
         // The dots as last painted, for Ctrl+wheel on one.
@@ -1505,12 +1469,9 @@ impl Timelines {
                     }
                     if is_open {
                         // A drag pans the ruler; let go where it went down,
-                        // it is a click. An expanded card shuts first.
+                        // it is a click.
                         let x = f32::from(e.position.x) - left;
-                        e2.update(cx, |t, cx| {
-                            t.shut_big(&path2, cx);
-                            t.chrono_press(&path2, x);
-                        });
+                        e2.update(cx, |t, _| t.chrono_press(&path2, x));
                         return;
                     }
                     let Some((Dot::Commit(row), _)) = nearest(&dots2, e.position) else {

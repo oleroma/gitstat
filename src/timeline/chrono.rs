@@ -57,9 +57,23 @@ const PLATES: f32 = 2.0;
 pub const STEM: f32 = 16.0;
 /// Px between two cards side by side.
 const CARD_GAP: f32 = 8.0;
+/// A deck's frame, where its picked commit shows, at its fixed height.
+const DECK_FRAME: f32 = 200.0;
+/// A card side by side, a deck: its head, its span, three lines over its
+/// frame and three under it.
+pub const DECK_H: f32 = STACK_HEAD
+    + DECK_SPAN
+    + 2.0 * DECK_AROUND * (STACK_LINE + DECK_GAP)
+    + DECK_FRAME
+    + DECK_GAP
+    + 2.0 * CARD_PAD;
+
 /// What an open row takes below its tree: the stems, the cards and a
-/// margin under them.
-pub const BELOW: f32 = STEM + CARD_H + 10.0;
+/// margin under them, laid out `slotted` of the way side by side, where
+/// each card is a deck.
+pub fn below(slotted: f32) -> f32 {
+    STEM + CARD_H + (DECK_H - CARD_H) * slotted.clamp(0.0, 1.0) + 10.0
+}
 /// Stems drawn into one stack, at most.
 pub const STEMS: usize = 8;
 
@@ -306,9 +320,10 @@ impl Default for Ruler {
             anchor: 0.0,
             glide: None,
             pivot: None,
-            level: None,
+            // A row opens side by side, a deck a month.
+            level: Some(Level::Month),
             shift: None,
-            side: Level::Each,
+            side: Level::Month,
             slot: SLOT,
         }
     }
@@ -320,6 +335,7 @@ impl Ruler {
     pub(super) fn table() -> Self {
         Self {
             slot: super::column::ROW + 8.0,
+            level: None,
             ..Self::default()
         }
     }
@@ -537,7 +553,6 @@ impl Timelines {
             || ruler(&self.ruler)
             || ruler(&self.table_ruler)
             || self.table_chrono.shown(now).1
-            || self.big_moving(now)
     }
 
     pub(super) fn ruler_of(&self, a: Axis) -> &Ruler {
@@ -811,7 +826,6 @@ impl Timelines {
         }
         self.ruler.glide = None;
         self.ruler_lit = false;
-        self.chrono_big = None;
     }
 
     /// Every open row closes, the way a double click closes it, all the
@@ -1078,6 +1092,7 @@ impl Timelines {
 
     /// A press on an open row at `x`.
     pub(super) fn chrono_press(&mut self, path: &Path, x: f32) {
+        self.chrono_dragged = false;
         self.chrono_press = Some(Press {
             path: path.to_path_buf(),
             x,
@@ -1103,7 +1118,15 @@ impl Timelines {
 
     /// The button went up: whether the press was a click (it didn't drag).
     pub(super) fn chrono_release(&mut self) -> Option<bool> {
-        self.chrono_press.take().map(|p| !p.moved)
+        let p = self.chrono_press.take()?;
+        self.chrono_dragged = p.moved;
+        Some(!p.moved)
+    }
+
+    /// Whether the press going up now dragged the ruler: then it is no
+    /// click on what it went down on.
+    pub(super) fn chrono_was_drag(&self) -> bool {
+        self.chrono_dragging() || self.chrono_dragged
     }
 
     pub(super) fn chrono_dragging(&self) -> bool {
@@ -1621,114 +1644,6 @@ impl Timelines {
             .map_or(0, |&k| k.min(gr.rows.len().saturating_sub(1)))
     }
 
-    /// How far `path`'s card led by `lead` is expanded at `now`, and
-    /// whether it is on its way.
-    pub(super) fn big_shown(&self, path: &Path, lead: &str, now: Instant) -> (f32, bool) {
-        match &self.chrono_big {
-            Some(b) if b.path == path && b.lead == lead => b.morph.shown(now),
-            _ => (0.0, false),
-        }
-    }
-
-    /// How far any card of `path`'s row is expanded at `now`.
-    pub(super) fn row_big(&self, path: &Path, now: Instant) -> f32 {
-        match &self.chrono_big {
-            Some(b) if b.path == path => b.morph.shown(now).0,
-            _ => 0.0,
-        }
-    }
-
-    /// Px `path`'s row grows by while its stack is open: enough for the
-    /// stack's list to show whole, up to `cap` px tall (then it scrolls).
-    pub(super) fn big_extra(&self, path: &Path, cap: f32) -> f32 {
-        let Some(b) = self.chrono_big.as_ref().filter(|b| b.path == path) else {
-            return 0.0;
-        };
-        let (e, _) = b.morph.shown(Instant::now());
-        // A deck takes all the room it may, so that nothing in it moves
-        // as it flips; a list, what it needs.
-        let h = if self.chrono_deck {
-            f32::MAX / 4.0
-        } else {
-            self.chrono_stacks.get(&b.lead).map_or(0.0, |s| s.1)
-        };
-        let whole = (h + STACK_HEAD + 2.0 * CARD_PAD).min(cap.max(CARD_H));
-        e * (whole - CARD_H).max(0.0)
-    }
-
-    /// Expands the card led by `lead` over its row, or shuts it.
-    pub(super) fn toggle_big(
-        &mut self,
-        path: &Path,
-        lead: &str,
-        (ids, left): (Vec<String>, f32),
-        others: Vec<(String, Vec<String>, f32)>,
-        cx: &mut Context<Self>,
-    ) {
-        let now = Instant::now();
-        let same = self
-            .chrono_big
-            .as_ref()
-            .is_some_and(|b| b.path == path && b.lead == lead);
-        match &mut self.chrono_big {
-            Some(b) if same => {
-                let l = b.morph.linear(now);
-                b.morph = Chrono {
-                    open: !b.morph.open,
-                    from: l,
-                    start: now,
-                    over: EXPAND,
-                };
-            }
-            _ => {
-                self.chrono_big = Some(Big {
-                    path: path.to_path_buf(),
-                    lead: lead.to_string(),
-                    morph: Chrono {
-                        open: true,
-                        from: 0.0,
-                        start: now,
-                        over: EXPAND,
-                    },
-                    ids,
-                    left,
-                    others,
-                });
-                self.chrono_stacks.clear();
-                self.chrono_glides.borrow_mut().clear();
-                self.chrono_focus = None;
-            }
-        }
-        cx.notify();
-    }
-
-    /// The expanded card of `path`'s row, if any, shuts: it shows only
-    /// while it is read. True when one did.
-    pub(super) fn shut_big(&mut self, path: &Path, cx: &mut Context<Self>) -> bool {
-        let now = Instant::now();
-        match &mut self.chrono_big {
-            Some(b) if b.morph.open && b.path == path => {
-                self.chrono_focus = None;
-                let l = b.morph.linear(now);
-                b.morph = Chrono {
-                    open: false,
-                    from: l,
-                    start: now,
-                    over: EXPAND,
-                };
-                cx.notify();
-                true
-            }
-            _ => false,
-        }
-    }
-
-    pub(super) fn big_moving(&self, now: Instant) -> bool {
-        self.chrono_big
-            .as_ref()
-            .is_some_and(|b| b.morph.shown(now).1)
-    }
-
     /// Puts the `k`th commit of the stack led by `lead` on top.
     pub(super) fn pick(&mut self, lead: &str, k: usize, cx: &mut Context<Self>) {
         if self.chrono_pick.get(lead).copied().unwrap_or(0) != k {
@@ -1755,10 +1670,10 @@ impl Timelines {
     }
 
     /// The cards under `path`'s open row: `top` px down the strip, at
-    /// `alpha`. Each shows one commit of its stack, flipped by Ctrl+wheel;
-    /// its ⤢ expands it over the row, `extra` px taller, to focus on that
-    /// stack: there the wheel scrolls a message too long for it, and
-    /// Ctrl+wheel still flips. A stack's count zooms in on it.
+    /// `alpha`. Side by side each is a deck (see [`Timelines::deck_card`]),
+    /// growing from a card's height as the layout changes; in time each
+    /// shows one commit of its stack, flipped by Ctrl+wheel, and a stack's
+    /// count zooms in on it. Also whether a deck glides.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn chrono_cards(
         &self,
@@ -1766,36 +1681,41 @@ impl Timelines {
         g: &RepoGraph,
         path: &Path,
         groups: &[Group],
-        (top, width, alpha, extra): (f32, f32, f32, f32),
+        (top, width, alpha): (f32, f32, f32),
         web: Option<&str>,
         colors: &Colors,
         p: &Palette,
-    ) -> Vec<AnyElement> {
-        let now = Instant::now();
-        let w0 = CARD_W - PLATE * PLATES;
-        let h0 = CARD_H - PLATE * PLATES;
-        let others = 1.0 - self.row_big(path, now);
+    ) -> (Vec<AnyElement>, bool) {
+        let w = CARD_W - PLATE * PLATES;
+        let h = CARD_H - PLATE * PLATES;
         let mut out = Vec::new();
-        let mut big = None;
-        // Grouped by day, week, month or year, a stack opens with its
-        // neighbours in view.
-        let neighbours: std::rc::Rc<Vec<(String, Vec<String>, f32)>> =
-            std::rc::Rc::new(if self.ruler.level.is_some_and(|l| l != Level::Each) {
-                groups
-                    .iter()
-                    .filter(|gr| gr.rows.len() > 1 && gr.left < width && gr.left + CARD_W > 0.0)
-                    .filter_map(|gr| {
-                        let ids: Vec<String> = gr
-                            .rows
-                            .iter()
-                            .filter_map(|&r| g.commits.get(r).map(|c| c.id.clone()))
-                            .collect();
-                        Some((ids.first()?.clone(), ids, gr.left))
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            });
+        let mut moving = false;
+        // Side by side, decks, as tall as the layout has come.
+        let (scale, _) = self.scale(Instant::now());
+        if self.ruler.level.is_some()
+            && let Some(slots) = scale.slots.clone()
+        {
+            let tall = CARD_H + (DECK_H - CARD_H) * scale.slotted();
+            for gr in groups {
+                if gr.left >= width || gr.left + CARD_W <= 0.0 || gr.rows.is_empty() {
+                    continue;
+                }
+                let slot = slots.row_of(moment(g, gr.rows[0])).copied();
+                let (deck, glides) = Self::deck_card(
+                    this,
+                    self,
+                    g,
+                    path,
+                    (&gr.rows, slot),
+                    (gr.left, top, tall, alpha),
+                    colors,
+                    p,
+                );
+                out.push(deck);
+                moving |= glides;
+            }
+            return (out, moving);
+        }
         for gr in groups {
             if gr.left >= width || gr.left + CARD_W <= 0.0 {
                 continue;
@@ -1807,8 +1727,6 @@ impl Timelines {
                 continue;
             };
             let (lead, id) = (lead.id.clone(), c.id.clone());
-            // Its stack opens in the panel's stack view, not here.
-            let (e, expanded) = (0.0, false);
             let Some(mut lines) = self.commit_card(g, row, path, colors, p, true) else {
                 continue;
             };
@@ -1834,32 +1752,13 @@ impl Timelines {
                         .into_any_element(),
                 );
             }
-            let neighbours = neighbours.clone();
-            // Expanded, it grows from its place over the whole row and
-            // down to its whole message.
-            let left = gr.left * (1.0 - e);
-            let w = w0 + (width - w0) * e;
-            let h = h0 + if expanded { extra } else { 0.0 };
-            let (scroll, natural) = self.chrono_cards.get(&id).copied().unwrap_or_default();
+            let left = gr.left;
+            let (_, natural) = self.chrono_cards.get(&id).copied().unwrap_or_default();
             let max = (natural - (h - 2.0 * CARD_PAD)).max(0.0);
-            // Only an expanded card scrolls its message.
-            let scroll = if expanded { scroll.min(max) } else { 0.0 };
+            let scroll = 0.0;
             let n = gr.rows.len();
-            let (measure, scroller, zoomer, expander) =
-                (this.clone(), this.clone(), this.clone(), this.clone());
-            let (measured_id, scrolled_id, flip_lead, big_lead, big_path) = (
-                id.clone(),
-                id.clone(),
-                lead.clone(),
-                lead.clone(),
-                path.to_path_buf(),
-            );
-            let stack_ids: Vec<String> = gr
-                .rows
-                .iter()
-                .filter_map(|&r| g.commits.get(r).map(|c| c.id.clone()))
-                .collect();
-            let stack_left = gr.left;
+            let (measure, scroller, zoomer) = (this.clone(), this.clone(), this.clone());
+            let (measured_id, flip_lead) = (id.clone(), lead.clone());
             let attach = gr.attach;
             // The plates behind a stack, farthest first.
             let plates = (1..=(n - 1).min(PLATES as usize)).rev().map(|k| {
@@ -1919,7 +1818,7 @@ impl Timelines {
             )
             .absolute()
             .inset_0();
-            // Its corner: a stack's expand button, and its place in it.
+            // Its corner: its place in its stack.
             let corner = div()
                 .absolute()
                 .top(px(4.0))
@@ -1928,40 +1827,6 @@ impl Timelines {
                 .flex_col()
                 .items_end()
                 .gap_1()
-                .when(n > 1 || expanded, |d| {
-                    d.child(
-                        div()
-                            .id(ElementId::Name(format!("chrono-big-{lead}").into()))
-                            .size(px(16.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded_sm()
-                            .text_xs()
-                            .text_color(p.muted)
-                            .cursor_pointer()
-                            .hover(|d| d.bg(p.hover).text_color(p.text))
-                            .child(if expanded { "✕" } else { "⤢" })
-                            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-                                cx.stop_propagation()
-                            })
-                            .on_click(move |_, _, cx| {
-                                expander.update(cx, |t, cx| {
-                                    t.toggle_big(
-                                        &big_path,
-                                        &big_lead,
-                                        (stack_ids.clone(), stack_left),
-                                        neighbours
-                                            .iter()
-                                            .filter(|(l, _, _)| *l != big_lead)
-                                            .cloned()
-                                            .collect(),
-                                        cx,
-                                    )
-                                });
-                            }),
-                    )
-                })
                 .when(n > 1, |d| {
                     d.child(
                         div()
@@ -1990,36 +1855,15 @@ impl Timelines {
                 .h(px(h))
                 .rounded_md()
                 .border_1()
-                .border_color(if expanded {
-                    colors.trunk.opacity(0.6)
-                } else {
-                    p.border
-                })
+                .border_color(p.border)
                 .bg(p.bg)
                 .overflow_hidden()
-                // Expanded, a press on it is for it: the row's drag and
-                // the press that shuts it are past it.
-                .when(expanded, |d| {
-                    d.on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                })
                 .on_scroll_wheel(move |ev: &ScrollWheelEvent, _, cx: &mut App| {
                     let d = f32::from(ev.delta.pixel_delta(px(FLIP_NOTCH)).y);
                     if ev.modifiers.control {
                         // Flips through the stack.
                         cx.stop_propagation();
                         scroller.update(cx, |t, cx| t.flip(&flip_lead, n, d, cx));
-                    } else if expanded && max > 0.5 {
-                        // Expanded and still too long, the wheel reads on
-                        // down its message.
-                        cx.stop_propagation();
-                        scroller.update(cx, |t, cx| {
-                            let entry = t.chrono_cards.entry(scrolled_id.clone()).or_default();
-                            let to = (entry.0 - d).clamp(0.0, max);
-                            if (to - entry.0).abs() > 0.01 {
-                                entry.0 = to;
-                                cx.notify();
-                            }
-                        });
                     }
                 })
                 .child(content)
@@ -2031,19 +1875,13 @@ impl Timelines {
                 .top(px(top))
                 .w(px(w + PLATE * PLATES))
                 .h(px(h + PLATE * PLATES))
-                .opacity(alpha * if expanded { 1.0 } else { others })
+                .opacity(alpha)
                 .children(plates)
                 .child(card)
                 .into_any_element();
-            // The expanded one over the rest.
-            if expanded {
-                big = Some(el);
-            } else {
-                out.push(el);
-            }
+            out.push(el);
         }
-        out.extend(big);
-        out
+        (out, moving)
     }
 
     /// The cards' commits' messages and line stats, asked for once.
@@ -2053,21 +1891,6 @@ impl Timelines {
             self.request_stat(path, row, cx);
         }
     }
-}
-
-/// A card expanded over its row: whose row, the newest commit of its
-/// stack (which names it), and its growing or shrinking.
-pub(super) struct Big {
-    path: PathBuf,
-    lead: String,
-    morph: Chrono,
-    /// The stack's commits, newest first, and its card's left edge, px
-    /// from the strip's left end: where the stack opens.
-    ids: Vec<String>,
-    left: f32,
-    /// Its neighbours' stacks, open beside it: each one's newest commit's
-    /// id, its commits and its card's left edge.
-    others: Vec<(String, Vec<String>, f32)>,
 }
 
 /// A commit's lines added and removed as `n` blocks `size` px square, as
@@ -2107,34 +1930,30 @@ const STACK_HEAD: f32 = 26.0;
 const STACK_LINE: f32 = 22.0;
 
 impl Timelines {
-    /// One stack's column in the panel's stack view, newest first: as a
-    /// deck, the commit picked in a frame that stands still, the rest a
-    /// line each, the wheel flipping it; as a list, every commit open,
-    /// the wheel flipping and Ctrl+wheel scrolling. A click on a line
-    /// picks it; ✕ or a click beside the columns shuts the view.
-    /// It is `lead`'s stack, its commits `ids`, at `left` px along the
-    /// strip; the one the view was opened on has its mode and its close.
-    /// Also whether its deck glides.
+    /// A stack's card side by side, as a deck: its slot's name and how
+    /// many commits it holds, where in the slot each was made, then the
+    /// picked commit open in a frame of fixed height, the three newer
+    /// commits' lines over it and the older ones' under it, fading away
+    /// from it. Ctrl+wheel flips it, a click on a line picks that commit,
+    /// and a click anywhere else on it (not a drag) opens its slot into
+    /// the slots under it, right in the timeline. Also whether its deck
+    /// glides.
     #[allow(clippy::too_many_arguments)]
-    fn stack_column(
+    fn deck_card(
         this: &Entity<Timelines>,
         t: &Timelines,
         g: &RepoGraph,
         path: &Path,
-        (lead, ids, left): (&str, &[String], f32),
-        (e, main): (f32, bool),
-        title: String,
+        (rows, slot): (&[usize], Option<SlotRow>),
+        (left, top, h, alpha): (f32, f32, f32, f32),
         colors: &Colors,
         p: &Palette,
     ) -> (AnyElement, bool) {
-        let rows: Vec<usize> = ids
-            .iter()
-            .filter_map(|id| g.commits.iter().position(|c| &c.id == id))
-            .collect();
         let n = rows.len();
+        let lead = g.commits[rows[0]].id.clone();
         let pick = t
             .chrono_pick
-            .get(lead)
+            .get(&lead)
             .copied()
             .unwrap_or(0)
             .min(n.saturating_sub(1));
@@ -2142,7 +1961,6 @@ impl Timelines {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs() as i64);
         let web = g.info.web.clone();
-        let deck = t.chrono_deck;
         // The stack's biggest change, which each one's size is set beside.
         let biggest = rows
             .iter()
@@ -2154,8 +1972,7 @@ impl Timelines {
         for (k, &row) in rows.iter().enumerate() {
             let c = &g.commits[row];
             let color = colors.node(g, row);
-            // As a deck only the picked commit is open; as a list, all.
-            if k == pick || !deck {
+            if k == pick {
                 let mut lines = t
                     .commit_card(g, row, path, colors, p, true)
                     .unwrap_or_default();
@@ -2166,11 +1983,14 @@ impl Timelines {
                             .flex()
                             .child(
                                 div()
-                                    .id(ElementId::Name(format!("stack-web-{}", c.id).into()))
+                                    .id(ElementId::Name(format!("deck-web-{}", c.id).into()))
                                     .text_color(colors.trunk)
                                     .cursor_pointer()
                                     .hover(|d| d.underline())
-                                    .on_click(move |_, _, cx| cx.open_url(&url))
+                                    .on_click(move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        cx.open_url(&url);
+                                    })
                                     .child(if web.contains("github.com") {
                                         "Open on GitHub ↗"
                                     } else {
@@ -2221,38 +2041,26 @@ impl Timelines {
                             ),
                         )
                     });
-                let card = div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .p(px(CARD_PAD))
-                    .child(graphic)
-                    .children(lines);
-                // In a deck its frame draws its edge; in a list, it does.
-                items.push(if deck {
-                    card.into_any_element()
-                } else {
-                    card.rounded_md()
-                        .border_1()
-                        .border_color(if k == pick {
-                            color.opacity(0.7)
-                        } else {
-                            p.border
-                        })
-                        .bg(p.bg)
-                        .when(k == pick, |d| d.shadow_md())
-                        .into_any_element()
-                });
-            } else {
-                let picker = this.clone();
-                let lead = lead.to_string();
-                // Set back behind the front card: further and fainter the
-                // farther it is from it, its header still readable.
-                let far = (k as i64 - pick as i64).unsigned_abs() as f32;
-                let (inset, fade) = ((far * 4.0).min(16.0), (1.0 - 0.14 * far).max(0.4));
                 items.push(
                     div()
-                        .id(ElementId::Name(format!("stack-line-{}", c.id).into()))
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .p(px(CARD_PAD))
+                        .child(graphic)
+                        .children(lines)
+                        .into_any_element(),
+                );
+            } else {
+                let picker = this.clone();
+                let lead = lead.clone();
+                // Set back behind the frame: further in and fainter the
+                // farther it is from it, its words still readable.
+                let far = (k as i64 - pick as i64).unsigned_abs() as f32;
+                let (inset, fade) = ((far * 4.0).min(16.0), (1.0 - 0.18 * far).max(0.35));
+                items.push(
+                    div()
+                        .id(ElementId::Name(format!("deck-line-{}", c.id).into()))
                         .h(px(STACK_LINE))
                         .mx(px(inset))
                         .flex()
@@ -2287,19 +2095,17 @@ impl Timelines {
                                 .child(crate::history::ago(unix_now, c.time)),
                         )
                         .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
                             picker.update(cx, |t, cx| {
-                                t.chrono_pick.insert(lead.clone(), k);
-                                cx.notify();
+                                if !t.chrono_was_drag() {
+                                    t.pick(&lead, k, cx);
+                                }
                             });
                         })
                         .into_any_element(),
                 );
             }
         }
-        let scroll = t.chrono_stacks.get(lead).map_or(0.0, |s| s.0);
-        let (measure, scroller, closer, moder) =
-            (this.clone(), this.clone(), this.clone(), this.clone());
-        let (want_path, want_rows, measured) = (path.to_path_buf(), rows.clone(), lead.to_string());
         // Where in time each of its commits is, between its oldest and its
         // newest: the one picked lit.
         let times: Vec<(i64, Hsla)> = rows
@@ -2336,50 +2142,22 @@ impl Timelines {
                 }
             },
         )
-        .h(px(12.0))
+        .h(px(DECK_SPAN - 4.0))
         .w_full();
-        let (lead, len) = (lead.to_string(), n);
-        let left = left.max(0.0);
-        let mut moving = false;
-        let body = if deck {
-            let (body, glides) =
-                Self::deck((this, t), (path, &lead), (&rows, pick), items, colors, p);
-            moving = glides;
-            body
-        } else {
-            let list = div()
-                .absolute()
-                .left_0()
-                .right_0()
-                .top(px(-scroll))
-                .flex()
-                .flex_col()
-                .gap_1()
-                .children(items)
-                .child(
-                    canvas(
-                        move |bounds, _, cx| {
-                            let h = f32::from(bounds.size.height);
-                            measure.update(cx, |t, cx| {
-                                t.want_cards(&want_path, &want_rows, cx);
-                                let s = t.chrono_stacks.entry(measured.clone()).or_default();
-                                if (s.1 - h).abs() > 0.5 {
-                                    s.1 = h;
-                                    cx.notify();
-                                }
-                            });
-                        },
-                        |_, _, _, _| {},
-                    )
-                    .absolute()
-                    .inset_0(),
-                );
-            div()
-                .relative()
-                .flex_1()
-                .overflow_hidden()
-                .child(list)
-                .into_any_element()
+        let (body, moving) = Self::deck((this, t), (path, &lead), (rows, pick), items, colors, p);
+        // Named by its slot; one that opens says so.
+        let offset = local_offset();
+        let opens = slot.filter(|r| inner(r.level).is_some());
+        let title = match slot {
+            Some(r) => {
+                let (words, _, span) = slot_words(r.level, r.start, offset);
+                if span.is_empty() {
+                    words
+                } else {
+                    format!("{words} · {span}")
+                }
+            }
+            None => String::new(),
         };
         let head = div()
             .h(px(STACK_HEAD))
@@ -2389,102 +2167,69 @@ impl Timelines {
             .px(px(CARD_PAD))
             .text_xs()
             .text_color(p.muted)
-            .child(div().flex_1().child(format!(
-                "{title} · {n} commit{}",
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .child(title),
+            )
+            .child(div().flex_none().child(format!(
+                "{n} commit{}",
                 if n == 1 { "" } else { "s" }
             )))
-            .when(main, |d| d.child(
-                div()
-                    .id("stack-mode")
-                    .px_1()
-                    .h(px(18.0))
-                    .flex()
-                    .items_center()
-                    .rounded_sm()
-                    .cursor_pointer()
-                    .hover(|d| d.bg(p.hover).text_color(p.text))
-                    .child(if deck { "Deck" } else { "List" })
-                    .tooltip(crate::view::tip(
-                        vec![("A deck: the picked commit in front. A list: every commit open, scrolled".to_string(), p.text)],
-                        p,
-                    ))
-                    .on_click(move |_, _, cx| {
-                        moder.update(cx, |t, cx| {
-                            t.chrono_deck = !t.chrono_deck;
-                            cx.notify();
-                        });
-                    }),
-            ))
-            .when(main, |d| d.child(
-                div()
-                    .id("stack-close")
-                    .size(px(18.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded_sm()
-                    .cursor_pointer()
-                    .hover(|d| d.bg(p.hover).text_color(p.text))
-                    .child("✕")
-                    .on_click(move |_, _, cx| {
-                        closer.update(cx, |t, cx| t.shut_any_big(cx));
-                    }),
-            ));
-        let column = div()
-            .id(ElementId::Name(format!("stack-column-{lead}").into()))
+            .when(opens.is_some(), |d| d.child(div().flex_none().child("▸")));
+        let (opener, scroller, flip_lead) = (this.clone(), this.clone(), lead.clone());
+        let card = div()
+            .id(ElementId::Name(format!("deck-{lead}").into()))
             .absolute()
             .left(px(left))
-            .top(px(CARD_PAD + (1.0 - e) * 12.0))
-            .bottom(px(CARD_PAD))
+            .top(px(top))
             .w(px(CARD_W))
+            .h(px(h))
             .flex()
             .flex_col()
-            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_scroll_wheel(move |ev: &ScrollWheelEvent, window, cx: &mut App| {
-                cx.stop_propagation();
-                let d = f32::from(ev.delta.pixel_delta(px(FLIP_NOTCH)).y);
-                scroller.update(cx, |t, cx| {
-                    // The wheel flips the stack under it, the picked commit
-                    // kept in sight; with Ctrl it scrolls the column.
-                    if t.chrono_deck {
-                        // A deck stands still but for its frame's content:
-                        // there is nothing to scroll.
-                        t.flip(&lead, len, d, cx);
-                    } else if !ev.modifiers.control {
-                        t.flip(&lead, len, d, cx);
-                        let k = t.chrono_pick.get(&lead).copied().unwrap_or(0) as f32;
-                        // About where it is down the list.
-                        let h = t.chrono_stacks.get(&lead).map_or(0.0, |s| s.1);
-                        let top = h * k / len.max(1) as f32;
-                        let view = f32::from(window.viewport_size().height) * 0.5;
-                        let s = t.chrono_stacks.entry(lead.clone()).or_default();
-                        if top < s.0 || top > s.0 + view {
-                            s.0 = (top - STACK_LINE).max(0.0);
-                        }
-                    } else {
-                        let s = t.chrono_stacks.entry(lead.clone()).or_default();
-                        let most = (s.1 - STACK_LINE * 2.0).max(0.0);
-                        s.0 = (s.0 - d).clamp(0.0, most);
+            .pb(px(CARD_PAD))
+            .rounded_md()
+            .border_1()
+            .border_color(p.border)
+            .bg(p.surface)
+            .overflow_hidden()
+            .opacity(alpha)
+            .when(opens.is_some(), |d| d.cursor_pointer())
+            .on_scroll_wheel(move |ev: &ScrollWheelEvent, _, cx: &mut App| {
+                // Ctrl+wheel flips the deck; the plain wheel is the panel's.
+                if ev.modifiers.control {
+                    cx.stop_propagation();
+                    let d = f32::from(ev.delta.pixel_delta(px(FLIP_NOTCH)).y);
+                    scroller.update(cx, |t, cx| t.flip(&flip_lead, n, d, cx));
+                }
+            })
+            .on_click(move |_, _, cx| {
+                let Some(r) = opens else {
+                    return;
+                };
+                opener.update(cx, |t, cx| {
+                    if !t.chrono_was_drag() {
+                        t.toggle_stack(Axis::Panel, r.level, r.start, cx);
                     }
-                    cx.notify();
                 });
             })
             .child(head)
-            .when(n > 1, |d| {
-                d.child(div().px(px(CARD_PAD)).pb_1().child(span))
-            })
+            .child(div().h(px(DECK_SPAN)).px(px(CARD_PAD)).child(span))
             .child(body)
             .into_any_element();
-        (column, moving)
+        (card, moving)
     }
 
-    /// A stack as a deck: the picked commit open in one frame whose top
+    /// A deck: the picked commit open in a frame of fixed height whose top
     /// never moves, three lines down under the three newer commits'
     /// lines, the older ones' lines under it. A flip only swaps what the
-    /// frame shows, its height easing to the new commit's, at most what
-    /// leaves three lines in view under it; the lines glide to their new
-    /// places, under the frame where they cross it. A commit too long for
-    /// it fades out at its foot: a click on the frame shows it whole.
+    /// frame shows; the lines glide to their new places, under the frame
+    /// where they cross it. A commit too long for the frame fades out at
+    /// its foot, and the wheel on the frame reads on down it.
     fn deck(
         (this, t): (&Entity<Timelines>, &Timelines),
         (path, lead): (&Path, &str),
@@ -2496,8 +2241,8 @@ impl Timelines {
         let now = Instant::now();
         let row = STACK_LINE + DECK_GAP;
         let top = DECK_AROUND * row;
-        let body = t.chrono_body.get(lead).copied().unwrap_or(0.0);
-        let cap = (body - top - DECK_AROUND * row).max(2.0 * STACK_LINE);
+        let height = DECK_FRAME;
+        let body = top + height + DECK_GAP + DECK_AROUND * row;
         let id = rows
             .get(pick)
             .and_then(|&r| t.slots.get(path)?.graph.as_ref()?.commits.get(r))
@@ -2505,33 +2250,26 @@ impl Timelines {
         let whole = id
             .as_ref()
             .and_then(|id| t.chrono_heights.get(id).copied())
-            .unwrap_or(CARD_H);
-        let want = whole.min(cap);
-        let (shown, height, moving) = if body <= 0.0 {
-            // Not laid out yet: nothing to glide from.
-            (pick as f32, want, false)
-        } else {
+            .unwrap_or(height);
+        let max = (whole - height).max(0.0);
+        let scroll = id
+            .as_ref()
+            .and_then(|id| t.chrono_cards.get(id))
+            .map_or(0.0, |s| s.0)
+            .min(max);
+        let (shown, moving) = {
             let mut glides = t.chrono_glides.borrow_mut();
             let gl = glides.entry(lead.to_string()).or_insert(Glide {
                 from: pick as f32,
                 to: pick,
                 start: now,
-                h_from: want,
-                h_to: want,
-                h_start: now,
             });
             if gl.to != pick {
                 gl.from = gl.pick(now).0;
                 gl.to = pick;
                 gl.start = now;
             }
-            if (gl.h_to - want).abs() > 0.5 {
-                gl.h_from = gl.height(now).0;
-                gl.h_to = want;
-                gl.h_start = now;
-            }
-            let ((at, a), (h, b)) = (gl.pick(now), gl.height(now));
-            (at, h, a || b)
+            gl.pick(now)
         };
         let mut lines = Vec::new();
         let mut card = None;
@@ -2565,17 +2303,11 @@ impl Timelines {
             .get(pick)
             .and_then(|&r| Some(colors.node(t.slots.get(path)?.graph.as_ref()?, r)))
             .unwrap_or(p.border);
-        let cut = whole > height + 1.0;
-        let (measure, measured, focus) = (this.clone(), id.clone(), this.clone());
-        let (sizer, sized, want_path, want_rows) = (
-            this.clone(),
-            lead.to_string(),
-            path.to_path_buf(),
-            rows.to_vec(),
-        );
+        let (measure, measured, reader, read) = (this.clone(), id.clone(), this.clone(), id.clone());
+        let (wanter, want_path, want_rows) = (this.clone(), path.to_path_buf(), rows.to_vec());
         let frame = card.map(|card| {
             div()
-                .id(ElementId::Name(format!("stack-frame-{lead}").into()))
+                .id(ElementId::Name(format!("deck-frame-{lead}").into()))
                 .absolute()
                 .left_0()
                 .right_0()
@@ -2587,11 +2319,30 @@ impl Timelines {
                 .border_color(edge.opacity(0.7))
                 .bg(p.bg)
                 .shadow_md()
-                .cursor_pointer()
+                .on_scroll_wheel(move |ev: &ScrollWheelEvent, _, cx: &mut App| {
+                    // The plain wheel reads on down a commit too long for
+                    // the frame; past its ends, it is the panel's again.
+                    if ev.modifiers.control || max < 0.5 {
+                        return;
+                    }
+                    let d = f32::from(ev.delta.pixel_delta(px(FLIP_NOTCH)).y);
+                    let to = (scroll - d).clamp(0.0, max);
+                    if (to - scroll).abs() < 0.01 {
+                        return;
+                    }
+                    cx.stop_propagation();
+                    let Some(id) = read.clone() else {
+                        return;
+                    };
+                    reader.update(cx, |t, cx| {
+                        t.chrono_cards.entry(id).or_default().0 = to;
+                        cx.notify();
+                    });
+                })
                 .child(
                     div()
                         .absolute()
-                        .top_0()
+                        .top(px(-scroll))
                         .left_0()
                         .right_0()
                         .child(card)
@@ -2615,7 +2366,7 @@ impl Timelines {
                             .inset_0(),
                         ),
                 )
-                .when(cut, |d| {
+                .when(max - scroll > 0.5, |d| {
                     d.child(
                         div()
                             .absolute()
@@ -2623,45 +2374,24 @@ impl Timelines {
                             .right_0()
                             .bottom_0()
                             .h(px(DECK_FADE))
-                            .flex()
-                            .items_end()
-                            .justify_center()
-                            .pb(px(3.0))
-                            .text_xs()
-                            .text_color(p.muted)
                             .bg(gpui::linear_gradient(
                                 180.,
                                 gpui::linear_color_stop(p.bg.opacity(0.0), 0.),
-                                gpui::linear_color_stop(p.bg, 0.6),
-                            ))
-                            .child("Click for all of it"),
+                                gpui::linear_color_stop(p.bg, 0.8),
+                            )),
                     )
-                })
-                .on_click(move |_, _, cx| {
-                    let id = id.clone();
-                    focus.update(cx, |t, cx| {
-                        t.chrono_focus = id;
-                        cx.notify();
-                    });
                 })
         });
         let deck = div()
             .relative()
-            .flex_1()
+            .h(px(body))
             .overflow_hidden()
             .children(lines)
             .children(frame)
             .child(
                 canvas(
-                    move |bounds, _, cx| {
-                        let h = f32::from(bounds.size.height);
-                        sizer.update(cx, |t, cx| {
-                            t.want_cards(&want_path, &want_rows, cx);
-                            let was = t.chrono_body.insert(sized.clone(), h);
-                            if was.is_none_or(|w| (w - h).abs() > 0.5) {
-                                cx.notify();
-                            }
-                        });
+                    move |_, _, cx| {
+                        wanter.update(cx, |t, cx| t.want_cards(&want_path, &want_rows, cx));
                     },
                     |_, _, _, _| {},
                 )
@@ -2671,243 +2401,22 @@ impl Timelines {
             .into_any_element();
         (deck, moving)
     }
-
-    /// One commit alone over the stack view, its whole card scrolling:
-    /// ← or a click beside it goes back to the deck.
-    fn focus_view(
-        this: &Entity<Timelines>,
-        t: &Timelines,
-        g: &RepoGraph,
-        path: &Path,
-        row: usize,
-        colors: &Colors,
-        p: &Palette,
-    ) -> AnyElement {
-        let lines = t
-            .commit_card(g, row, path, colors, p, true)
-            .unwrap_or_default();
-        let c = &g.commits[row];
-        let stat = t.stats.get(&c.id).copied();
-        let web = g.info.web.clone().map(|web| {
-            let url = format!("{web}/commit/{}", c.id);
-            div()
-                .id("stack-focus-web")
-                .text_color(colors.trunk)
-                .cursor_pointer()
-                .hover(|d| d.underline())
-                .on_click(move |_, _, cx| cx.open_url(&url))
-                .child(if web.contains("github.com") {
-                    "Open on GitHub ↗"
-                } else {
-                    "Open in the browser ↗"
-                })
-        });
-        let (back, beside) = (this.clone(), this.clone());
-        div()
-            .id("stack-focus")
-            .absolute()
-            .inset_0()
-            .occlude()
-            .bg(p.surface)
-            .flex()
-            .flex_col()
-            .on_mouse_down(gpui::MouseButton::Left, move |_, _, cx| {
-                cx.stop_propagation();
-                beside.update(cx, |t, cx| {
-                    t.chrono_focus = None;
-                    cx.notify();
-                });
-            })
-            .child(
-                div()
-                    .h(px(STACK_HEAD))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .px(px(CARD_PAD))
-                    .text_xs()
-                    .text_color(p.muted)
-                    .child(
-                        div()
-                            .id("stack-focus-back")
-                            .px_1()
-                            .h(px(18.0))
-                            .flex()
-                            .items_center()
-                            .rounded_sm()
-                            .cursor_pointer()
-                            .hover(|d| d.bg(p.hover).text_color(p.text))
-                            .child("← Back")
-                            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-                                cx.stop_propagation()
-                            })
-                            .on_click(move |_, _, cx| {
-                                back.update(cx, |t, cx| {
-                                    t.chrono_focus = None;
-                                    cx.notify();
-                                });
-                            }),
-                    ),
-            )
-            .child(
-                div()
-                    .id("stack-focus-body")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .px(px(CARD_PAD))
-                    .pb(px(CARD_PAD))
-                    .child(
-                        div()
-                            .w_full()
-                            .max_w(px(FOCUS_W))
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .p(px(CARD_PAD))
-                            .rounded_md()
-                            .border_1()
-                            .border_color(colors.node(g, row).opacity(0.7))
-                            .bg(p.bg)
-                            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-                                cx.stop_propagation()
-                            })
-                            .child(diff_blocks(stat, 10, 8.0, colors, p))
-                            .children(lines)
-                            .children(web),
-                    ),
-            )
-            .into_any_element()
-    }
-
-    pub fn stack_view(
-        this: &Entity<Timelines>,
-        p: &Palette,
-        dark: bool,
-        cx: &App,
-    ) -> Option<AnyElement> {
-        let t = this.read(cx);
-        let b = t.chrono_big.as_ref()?;
-        let (e, moving) = b.morph.shown(Instant::now());
-        if e <= 0.0 {
-            return None;
-        }
-        let g = t.slots.get(&b.path)?.graph.clone()?;
-        let colors = Colors::new(dark, p);
-        let name = b
-            .path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        // Grouped by day, week, month or year, its neighbours open with it,
-        // each over its own slot, named by it.
-        let level = t.ruler.level.filter(|&l| l != Level::Each);
-        let slots = level.map(|l| t.slots_for(Axis::Panel, l));
-        let offset = local_offset();
-        // Named by the slot it is in, however deep in the slots open.
-        let title = |ids: &[String]| match (level, &slots) {
-            (Some(level), Some(slots)) => {
-                let time = ids
-                    .first()
-                    .and_then(|id| g.commits.iter().position(|c| &c.id == id))
-                    .map_or(0.0, |r| moment(&g, r));
-                let level = slots.row_of(time).map_or(level, |r| r.level);
-                slot_words(level, level.start(time, offset), offset).0
-            }
-            _ => name.clone(),
-        };
-        let (main, mut moving_cols) = Self::stack_column(
-            this,
-            t,
-            &g,
-            &b.path,
-            (&b.lead, &b.ids, b.left),
-            (e, true),
-            title(&b.ids),
-            &colors,
-            p,
-        );
-        let mut columns = vec![main];
-        for (lead, ids, left) in &b.others {
-            let (column, glides) = Self::stack_column(
-                this,
-                t,
-                &g,
-                &b.path,
-                (lead, ids, *left),
-                (e, false),
-                title(ids),
-                &colors,
-                p,
-            );
-            columns.push(column);
-            moving_cols |= glides;
-        }
-        let moving = moving || moving_cols;
-        // A commit the deck's frame was clicked on, alone over it all.
-        let focus = t
-            .chrono_focus
-            .as_ref()
-            .and_then(|id| g.commits.iter().position(|c| &c.id == id))
-            .map(|row| Self::focus_view(this, t, &g, &b.path, row, &colors, p));
-        let outside = this.clone();
-        Some(
-            div()
-                .id("stack-view")
-                .size_full()
-                .relative()
-                .occlude()
-                .opacity(e)
-                .bg(p.surface)
-                .on_mouse_down(gpui::MouseButton::Left, move |_, _, cx| {
-                    outside.update(cx, |t, cx| t.shut_any_big(cx));
-                })
-                .children(columns)
-                .children(focus)
-                // Drawn again each frame while it fades in or out.
-                .child(
-                    canvas(
-                        |_, _, _| (),
-                        move |_, _, window, _| {
-                            if moving {
-                                window.request_animation_frame();
-                            }
-                        },
-                    )
-                    .absolute()
-                    .size_0(),
-                )
-                .into_any_element(),
-        )
-    }
-
-    /// The open stack shuts.
-    pub(super) fn shut_any_big(&mut self, cx: &mut Context<Self>) {
-        if let Some(path) = self.chrono_big.as_ref().map(|b| b.path.clone()) {
-            self.shut_big(&path, cx);
-        }
-    }
 }
 
 /// A deck: px between its lines, how many show on each side of its
-/// frame, how tall its fade is, and how long its lines and its frame's
-/// height take to glide on a flip.
+/// frame, how tall its fade is, how tall the line of where its commits
+/// fall in its slot is, and how long its lines take to glide on a flip.
 const DECK_GAP: f32 = 4.0;
 const DECK_AROUND: f32 = 3.0;
 const DECK_FADE: f32 = 34.0;
+const DECK_SPAN: f32 = 16.0;
 const DECK_GLIDE: Duration = Duration::from_millis(180);
-/// The widest a commit shows alone.
-const FOCUS_W: f32 = 640.0;
 
-/// A deck's glide on a flip: from which pick to which, and its frame's
-/// height from what to what, each since when.
+/// A deck's glide on a flip: from which pick to which, since when.
 pub(super) struct Glide {
     from: f32,
     to: usize,
     start: Instant,
-    h_from: f32,
-    h_to: f32,
-    h_start: Instant,
 }
 
 impl Glide {
@@ -2915,12 +2424,6 @@ impl Glide {
     fn pick(&self, now: Instant) -> (f32, bool) {
         let (e, moving) = ease(self.start, now);
         (self.from + (self.to as f32 - self.from) * e, moving)
-    }
-
-    /// How tall the frame is at `now`, and whether it changes.
-    fn height(&self, now: Instant) -> (f32, bool) {
-        let (e, moving) = ease(self.h_start, now);
-        (self.h_from + (self.h_to - self.h_from) * e, moving)
     }
 }
 
@@ -2931,8 +2434,6 @@ fn ease(start: Instant, now: Instant) -> (f32, bool) {
     (l * l * (3.0 - 2.0 * l), l < 1.0)
 }
 
-/// How long a card takes to expand over its row, or shrink back.
-const EXPAND: Duration = Duration::from_millis(220);
 /// Px of wheel that flip a stack by one commit.
 const FLIP_NOTCH: f32 = 20.0;
 
