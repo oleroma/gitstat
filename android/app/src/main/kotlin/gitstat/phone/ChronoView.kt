@@ -400,7 +400,7 @@ fun ChronoStrip(
     }
 }
 
-/** One card under an open row: the commit its stack shows, its count and ⤢ in the corner. */
+/** One card under an open row: the commit its stack shows, its count top right and ⤢ bottom right. */
 @Composable
 private fun ChronoCard(
     repo: Repo,
@@ -453,12 +453,6 @@ private fun ChronoCard(
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 if (n > 1) {
-                    Text(
-                        "⤢",
-                        color = c.muted,
-                        fontSize = 14.sp,
-                        modifier = Modifier.clip(RoundedCornerShape(4.dp)).clickable(onClick = open).padding(horizontal = 4.dp),
-                    )
                     // Its place in the stack; tapped, it zooms in on the stack.
                     Text(
                         "${l.shown + 1}/$n",
@@ -470,6 +464,19 @@ private fun ChronoCard(
                             .padding(horizontal = 4.dp),
                     )
                 }
+            }
+            if (n > 1) {
+                // Bottom right, over the card's fade: opens the stack as a deck.
+                Text(
+                    "⤢",
+                    color = c.text,
+                    fontSize = 15.sp,
+                    modifier = Modifier.align(Alignment.BottomEnd).padding(4.dp)
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(c.border.copy(alpha = 0.5f))
+                        .clickable(onClick = open)
+                        .padding(horizontal = 6.dp, vertical = 1.dp),
+                )
             }
         }
     }
