@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -485,7 +486,7 @@ private fun ChronoCard(
  * over their names: weekends shaded while days show, a tier of coarse labels (each held at the
  * left while its span is in view) and a tier of fine ticks, where the open rows' commits fall
  * along its foot, and now; beside it, the span in view, a tick's step and how many commits it
- * holds. Under it, the layouts: in time, or a card for each commit, day, week, month or year.
+ * holds, and the layout (timeline or side by side, and how much a card holds) above it.
  */
 @Composable
 fun RulerBar(state: ChronoState, strip: Dp) {
@@ -499,9 +500,6 @@ fun RulerBar(state: ChronoState, strip: Dp) {
     val scale = state.scale(state.frame)
     val h = (RULER + INFO + LAYOUTS) * t
     Column(Modifier.fillMaxWidth().height(h).clipToBounds().background(c.bg).graphicsLayer { alpha = t }) {
-        Canvas(Modifier.fillMaxWidth().height(RULER).chronoGestures(state)) {
-            ruler(this, measurer, scale, times, strip.toPx(), c)
-        }
         val stripPx = with(density) { strip.toPx() }
         // What is in view: its span, a tick's step, and how many commits it holds.
         val fullPx = with(density) { LocalConfiguration.current.screenWidthDp.dp.toPx() }
@@ -517,26 +515,46 @@ fun RulerBar(state: ChronoState, strip: Dp) {
             Spacer(Modifier.width(10.dp))
             Text("$what · $count commit" + if (count == 1) "" else "s", color = c.muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
-        // The layouts, about the middle of the strip.
+        // The layout, about the middle of the strip: a button toggles the timeline and side by
+        // side, and side by side, how much each card holds.
         Row(
-            Modifier.fillMaxWidth().height(LAYOUTS).padding(horizontal = 8.dp),
+            Modifier.fillMaxWidth().height(LAYOUTS).horizontalScroll(rememberScrollState()).padding(horizontal = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             val now = state.layout
-            (listOf<Level?>(null) + Level.entries).forEach { level ->
-                val on = level == now
-                Text(
-                    level?.label ?: "time",
-                    color = if (on) c.text else c.muted,
-                    fontSize = 13.sp,
-                    fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal,
-                    modifier = Modifier.clip(RoundedCornerShape(50))
-                        .background(if (on) c.text.copy(alpha = 0.1f) else Color.Transparent)
-                        .clickable { state.layOut(level, stripPx / 2) }
-                        .padding(horizontal = 9.dp, vertical = 4.dp),
-                )
+            Text(
+                if (now == null) "⏱ timeline" else "▥ side by side",
+                color = c.text,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                modifier = Modifier.clip(RoundedCornerShape(50))
+                    .border(1.dp, c.muted, RoundedCornerShape(50))
+                    .clickable { state.toggleSide(stripPx / 2) }
+                    .padding(horizontal = 10.dp, vertical = 4.dp),
+            )
+            if (now != null) {
+                Spacer(Modifier.width(4.dp))
+                Level.entries.forEach { level ->
+                    val on = level == now
+                    Text(
+                        level.label,
+                        color = if (on) c.text else c.muted,
+                        fontSize = 13.sp,
+                        fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal,
+                        maxLines = 1,
+                        modifier = Modifier.clip(RoundedCornerShape(50))
+                            .background(if (on) c.text.copy(alpha = 0.1f) else Color.Transparent)
+                            .clickable { state.side(level, stripPx / 2) }
+                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                    )
+                }
             }
+        }
+        // The ruler itself under them, over the trees.
+        Canvas(Modifier.fillMaxWidth().height(RULER).chronoGestures(state)) {
+            ruler(this, measurer, scale, times, strip.toPx(), c)
         }
         Box(Modifier.fillMaxWidth().height(1.dp).background(c.border))
     }

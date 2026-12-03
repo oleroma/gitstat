@@ -26,9 +26,10 @@ import kotlin.math.pow
  * The horizontal view's chronology, as the PC's panel has it (src/timeline/chrono.rs): a row
  * opened grows into a strip laid out in time on a ruler every open row shares. Its dots glide
  * from their even steps to when their commits were made; a pinch zooms the ruler about the
- * point between the fingers, which stays exactly put on every frame; a drag pans it. Zoomed in
- * past a second a card wide, the strip lays each commit out in its own slot, and coarser slots
- * group them by day, week, month or year; the layouts morph into each other. Times are
+ * point between the fingers, which stays exactly put on every frame, down to a second a card
+ * wide; a drag pans it. A button lays the strip out side by side instead, each commit in its
+ * own slot, or each hour, day, week, month or year in one; a pinch there goes finer or
+ * coarser. The layouts morph into each other. Times are
  * System.nanoTime(), as frames are.
  */
 
@@ -38,7 +39,7 @@ private const val MORPH_NS = 340_000_000L
 private const val ZOOM_NS = 160_000_000L
 /** How long a stack takes to open over its row, or shut. */
 const val EXPAND_NS = 220_000_000L
-/** One step of zoom (a pinch this much past the deepest zoom changes the layout). */
+/** One step of zoom (side by side, a pinch this much goes a level finer or coarser). */
 const val ZOOM_STEP = 1.3
 /** The farthest the ruler zooms out: seconds per px, a month a px. */
 private const val MAX_SPP = 86_400.0 * 30
@@ -241,6 +242,21 @@ class ChronoState {
         changed()
     }
 
+    /** The level side by side lays the strip out at, kept while the timeline shows. */
+    var sideLevel by mutableStateOf(Level.EACH)
+        private set
+
+    /** Side by side at [level], about [x]. */
+    fun side(level: Level, x: Float) {
+        sideLevel = level
+        layOut(level, x)
+    }
+
+    /** The button: the timeline, or side by side at the level it had, about [x]. */
+    fun toggleSide(x: Float) {
+        if (ruler.level == null) layOut(sideLevel, x) else layOut(null, x)
+    }
+
     private fun shifting(now: Long) = shift?.morph?.shown(now)?.second == true
 
     /** Zooms by [notches] steps (in: positive) about [x], gliding (a stack's count tapped). */
@@ -248,14 +264,13 @@ class ChronoState {
         val now = System.nanoTime()
         if (shifting(now)) return
         ruler.level?.let { level ->
-            if (notches > 0) level.finer()?.let { layOut(it, x) } else if (notches < 0) layOut(null, x)
+            // Side by side, a step in goes finer and a step out coarser; it never leaves for the timeline.
+            (if (notches > 0) level.finer() else level.coarser())?.let { side(it, x) }
             return
         }
+        // In the timeline, it stops at the deepest zoom.
         val to = snap(ruler.spp, (ruler.spp / ZOOM_STEP.pow(notches)).coerceIn(minSpp, MAX_SPP), maxOf(right - 2 * pad, 1f))
-        if (abs(to - ruler.spp) < 1e-9) {
-            if (notches > 0 && ruler.spp <= minSpp * 1.001) layOut(Level.EACH, x)
-            return
-        }
+        if (abs(to - ruler.spp) < 1e-9) return
         glideTo(to, x, now)
     }
 
@@ -284,22 +299,18 @@ class ChronoState {
         if (shifting(now)) return
         val level = ruler.level
         if (level != null) {
+            // Side by side: a step's worth of pinch goes finer or coarser.
             gathered *= zoom
             when {
-                gathered > ZOOM_STEP -> level.finer()?.let { layOut(it, x) } ?: run { gathered = ZOOM_STEP }
-                gathered < 1 / ZOOM_STEP -> layOut(null, x)
+                gathered > ZOOM_STEP -> level.finer()?.let { side(it, x) } ?: run { gathered = ZOOM_STEP }
+                gathered < 1 / ZOOM_STEP -> level.coarser()?.let { side(it, x) } ?: run { gathered = 1 / ZOOM_STEP }
                 else -> panTo(ruler.pan + dx)
             }
             return
         }
+        // In the timeline, the ruler follows the fingers down to the deepest zoom, and stops there.
         val time = scale(now).time(right, x)
-        val wanted = ruler.spp / zoom
-        val to = wanted.coerceIn(minSpp, MAX_SPP)
-        gathered = if (wanted < minSpp) gathered * zoom.coerceAtLeast(1f) else 1.0
-        if (gathered > ZOOM_STEP) {
-            layOut(Level.EACH, x)
-            return
-        }
+        val to = (ruler.spp / zoom).coerceIn(minSpp, MAX_SPP)
         val new = Scale(to, 0.0, ruler.anchor, pad, slot)
         ruler = ruler.copy(spp = to, pan = (x - new.x(right, time)).toDouble() + dx, glide = null, pivot = null)
         changed()

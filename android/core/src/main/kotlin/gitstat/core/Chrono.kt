@@ -18,6 +18,7 @@ import kotlin.math.roundToLong
  */
 enum class Level(val label: String) {
     EACH("each"),
+    HOUR("hour"),
     DAY("day"),
     WEEK("week"),
     MONTH("month"),
@@ -26,16 +27,28 @@ enum class Level(val label: String) {
     /** The next finer level, which a zoom in goes to. */
     fun finer(): Level? = when (this) {
         EACH -> null
-        DAY -> EACH
+        HOUR -> EACH
+        DAY -> HOUR
         WEEK -> DAY
         MONTH -> WEEK
         YEAR -> MONTH
+    }
+
+    /** The next coarser level, which a zoom out goes to. */
+    fun coarser(): Level? = when (this) {
+        EACH -> HOUR
+        HOUR -> DAY
+        DAY -> WEEK
+        WEEK -> MONTH
+        MONTH -> YEAR
+        YEAR -> null
     }
 
     /** Where the slot holding [time] starts (local time [offset] seconds ahead of UTC): for [EACH], the commit's own moment. */
     fun start(time: Double, offset: Long): Double {
         if (this == EACH) return time
         val local = floor(time).toLong() + offset
+        if (this == HOUR) return (Math.floorDiv(local, 3_600L) * 3_600 - offset).toDouble()
         val days = Math.floorDiv(local, 86_400L)
         val day = when (this) {
             DAY -> days
@@ -414,6 +427,7 @@ fun slotWords(level: Level, start: Double, offset: Long): Triple<String, Long, S
     val mon = MONTHS[(m - 1).toInt()]
     return when (level) {
         Level.EACH -> Triple(clock(Math.floorMod(local, 86_400L), true), days, "${DAYS[weekday(days)]} $mon $d, $y")
+        Level.HOUR -> Triple(clock(Math.floorMod(local, 86_400L), false), days, "${DAYS[weekday(days)]} $mon $d, $y")
         Level.DAY -> Triple("${DAYS[weekday(days)]} $d", y * 12 + m, "$mon $y")
         Level.WEEK -> Triple("$mon $d", y * 12 + m, "$mon $y")
         Level.MONTH -> Triple(mon, y, y.toString())

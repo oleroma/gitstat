@@ -537,10 +537,11 @@ aren't on the default branch yet, and green when everything is merged.
   up or down to flip through it, and grouped by day, week, month or year
   its neighbours open beside it. The repo's name rides just past its
   newest commit. Drag sideways to pan, pinch to zoom about the
-  point between your fingers. Zoomed in past a second a card wide, each
-  commit gets a slot of its own; the ruler's buttons lay the strip out in
-  time or a card for each commit, day, week, month or year. A double tap
-  closes the row.
+  point between your fingers, down to a second a card wide. The button
+  above the ruler toggles the timeline and **side by side**, where each
+  commit gets a slot of its own, or each hour, day, week, month or year
+  one card (chosen beside the button; a pinch there goes finer or
+  coarser). A double tap closes the row.
 - **The widget** lists a row per repo, red ones first, each with its dot,
   name and tree as a strip, newest commit on the right, as in the tray.
 - **In the background** it refreshes every 15 minutes while online and
