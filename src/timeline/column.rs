@@ -181,11 +181,18 @@ impl Timelines {
 
     /// A press on `path`'s column, on commit `row` if any: it opens the
     /// row when let go where it was, or grabs the table when it moves.
-    fn press(&mut self, path: &Path, row: Option<usize>, ctrl: bool, at: Point<Pixels>) {
+    fn press(
+        &mut self,
+        path: &Path,
+        row: Option<usize>,
+        (ctrl, clicks): (bool, usize),
+        at: Point<Pixels>,
+    ) {
         self.press = Some(Press {
             path: path.to_path_buf(),
             row,
             ctrl,
+            clicks,
             start: at,
             last: at,
             dragging: false,
@@ -226,11 +233,12 @@ impl Timelines {
         if p.dragging {
             return;
         }
-        // Side by side a click on a stack's card opens it into the stacks
-        // under it, across the table; one holding a single commit shows
-        // all it has already.
+        // Side by side a double click on a stack's card opens it into the
+        // stacks under it, across the table; one holding a single commit
+        // shows all it has already.
         if self.table_on() && !p.ctrl && self.layout(Axis::Table).is_some() {
-            if let Some(stack) = self.stack_here(&p.path, f32::from(p.start.y))
+            if p.clicks >= 2
+                && let Some(stack) = self.stack_here(&p.path, f32::from(p.start.y))
                 && stack.opens()
             {
                 self.open_stack(Axis::Table, &p.path, stack.level, stack.start, cx);
@@ -381,6 +389,7 @@ impl Timelines {
         let (scale, ruling) = t.scale_on(Axis::Table, now);
         let len = t.length(Axis::Table);
         let moving = gliding
+            || t.focus_moving(now)
             || grow.going()
             || t.open_moving(now)
             || health_moving
@@ -702,7 +711,8 @@ impl Timelines {
                         _ => None,
                     };
                     let ctrl = e.modifiers.control;
-                    e2.update(cx, |t, _| t.press(&path2, row, ctrl, e.position));
+                    let clicks = e.click_count;
+                    e2.update(cx, |t, _| t.press(&path2, row, (ctrl, clicks), e.position));
                 });
             },
         )
@@ -938,12 +948,26 @@ impl Timelines {
             parts.insert(1, pill(format!("{}{more} commits", f.count), p.muted));
         }
         let lines = self.short_card(g, f.row, path, colors, p, 1);
+        let glow = self.focus_glow(&g.commits[f.row].id, Instant::now());
         div()
             .absolute()
             .top(px(top))
             .left(px(left))
             .right(px(8.))
             .h(px(h))
+            .when(glow > 0.0, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .top(px(-2.0))
+                        .bottom(px(-2.0))
+                        .left(px(-6.0))
+                        .right(px(-10.0))
+                        .rounded_md()
+                        .border_2()
+                        .border_color(colors.node(g, f.row).opacity(glow)),
+                )
+            })
             .when_some(ground, |d, ground| {
                 d.child(
                     div()
@@ -1138,6 +1162,8 @@ pub(super) struct Press {
     path: PathBuf,
     row: Option<usize>,
     ctrl: bool,
+    /// Which click of a run it is: a double click opens a stack.
+    clicks: usize,
     start: Point<Pixels>,
     last: Point<Pixels>,
     dragging: bool,

@@ -1441,7 +1441,26 @@ impl Timelines {
                 let c = rows[k];
                 Some((path.to_path_buf(), g.commits[c].id.clone(), moment(g, c)))
             });
+        if let Some((_, id, _)) = &focus {
+            self.chrono_focus = Some((id.clone(), Instant::now()));
+        }
         self.toggle_stack_at(a, level, start, focus, cx);
+    }
+
+    /// How strongly commit `id`'s card glows at `now`: the commit the
+    /// last stack opened around, fading over [`FOCUS_GLOW`].
+    pub(super) fn focus_glow(&self, id: &str, now: Instant) -> f32 {
+        match &self.chrono_focus {
+            Some((f, at)) if f == id => 1.0 - progress(*at, now, FOCUS_GLOW),
+            _ => 0.0,
+        }
+    }
+
+    /// Whether a card still glows.
+    pub(super) fn focus_moving(&self, now: Instant) -> bool {
+        self.chrono_focus
+            .as_ref()
+            .is_some_and(|(_, at)| now.saturating_duration_since(*at) < FOCUS_GLOW)
     }
 
     fn toggle_stack_at(
@@ -2425,14 +2444,14 @@ impl Timelines {
                 cx.stop_propagation();
                 maxer.update(cx, |t, cx| t.toggle_maxed(&max_path, ids.clone(), cx));
             })
-            .on_click(move |_, _, cx| {
-                let Some(r) = opens else {
+            // A double click opens its slot, around the commit on top.
+            .on_mouse_down(gpui::MouseButton::Left, move |e, _, cx| {
+                let Some(r) = opens.filter(|_| e.click_count >= 2) else {
                     return;
                 };
+                cx.stop_propagation();
                 opener.update(cx, |t, cx| {
-                    if !t.chrono_was_drag() {
-                        t.open_stack(Axis::Panel, &open_path, r.level, r.start, cx);
-                    }
+                    t.open_stack(Axis::Panel, &open_path, r.level, r.start, cx);
                 });
             })
             .child(head)
@@ -2508,6 +2527,21 @@ impl Timelines {
             .get(pick)
             .and_then(|&r| Some(colors.node(t.slots.get(path)?.graph.as_ref()?, r)))
             .unwrap_or(p.border);
+        let glow = rows
+            .get(pick)
+            .and_then(|&r| {
+                Some(
+                    t.slots
+                        .get(path)?
+                        .graph
+                        .as_ref()?
+                        .commits
+                        .get(r)?
+                        .id
+                        .clone(),
+                )
+            })
+            .map_or(0.0, |id| t.focus_glow(&id, now));
         let (wanter, want_path, want_rows) = (this.clone(), path.to_path_buf(), rows.to_vec());
         let frame = card.map(|card| {
             div()
@@ -2524,6 +2558,17 @@ impl Timelines {
                 .bg(p.bg)
                 .shadow_md()
                 .child(card)
+                // Opened around it: a ring that fades.
+                .when(glow > 0.0, |d| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .rounded_md()
+                            .border_2()
+                            .border_color(edge.opacity(glow)),
+                    )
+                })
         });
         let deck = div()
             .relative()
@@ -2578,6 +2623,9 @@ fn ease(start: Instant, now: Instant) -> (f32, bool) {
 
 /// Px of wheel that flip a stack by one commit.
 pub(super) const FLIP_NOTCH: f32 = 20.0;
+
+/// How long the card a stack opened around glows.
+const FOCUS_GLOW: Duration = Duration::from_millis(1600);
 
 /// Px inside a card's edge.
 const CARD_PAD: f32 = 8.0;

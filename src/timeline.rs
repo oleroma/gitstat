@@ -350,6 +350,9 @@ pub struct Timelines {
     /// The files each commit opened whole changed, by id, read once.
     files: HashMap<String, Arc<Vec<history::FileStat>>>,
     files_pending: HashSet<String>,
+    /// The commit the last stack opened around, and when: its card glows
+    /// a moment, so the eye finds it in its finer stack.
+    chrono_focus: Option<(String, Instant)>,
     /// Each deck's glide, by its stack's lead.
     chrono_glides: std::cell::RefCell<HashMap<String, chrono::Glide>>,
     /// The last press on an open row was a drag, not a click.
@@ -479,6 +482,7 @@ impl Timelines {
             chrono_flip: 0.0,
             chrono_dragged: false,
             maxed: None,
+            chrono_focus: None,
             files: HashMap::new(),
             files_pending: HashSet::new(),
             chrono_glides: Default::default(),
@@ -1294,8 +1298,12 @@ impl Timelines {
         let painted_groups = groups.clone();
         let stem_fades: Vec<f32> = vec![1.0; groups.len()];
         let is_open = !float && t.chrono_open(&path);
-        let moving =
-            gliding || grow.going() || opening || decks_moving || (time.is_some() && zooming);
+        let moving = gliding
+            || grow.going()
+            || opening
+            || decks_moving
+            || t.focus_moving(Instant::now())
+            || (time.is_some() && zooming);
         let strip_bounds = std::rc::Rc::new(std::cell::Cell::new(None::<Bounds<Pixels>>));
         let painted_bounds = strip_bounds.clone();
         // The dots as last painted, for Ctrl+wheel on one.
@@ -1863,10 +1871,14 @@ impl Timelines {
                     }
                 });
             })
-            // Side by side, a click on a slot's words opens it into the
-            // slots under it; one anywhere else on an open slot's shade
-            // closes it.
+            // Side by side, a double click on a slot's words opens it into
+            // the slots under it; one anywhere else on an open slot's
+            // stretch closes it.
             .on_mouse_down(gpui::MouseButton::Left, move |e, _, cx| {
+                // Levels change on a double click.
+                if e.click_count < 2 {
+                    return;
+                }
                 click.update(cx, |t, cx| {
                     if t.layout(Axis::Panel).is_none() {
                         return;

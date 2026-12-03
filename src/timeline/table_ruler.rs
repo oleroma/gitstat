@@ -441,6 +441,10 @@ impl Timelines {
                 });
             })
             .on_mouse_down(gpui::MouseButton::Left, move |e, _, cx| {
+                // Levels change on a double click.
+                if e.click_count < 2 {
+                    return;
+                }
                 click.update(cx, |t, cx| {
                     let (x, y) = (f32::from(e.position.x), f32::from(e.position.y));
                     if let Some(r) = t.table_band_at(x - t.table_ruler_left, y) {
