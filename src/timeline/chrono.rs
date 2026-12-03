@@ -12,9 +12,19 @@ use gpui::{
     ParentElement, Pixels, ScrollWheelEvent, StatefulInteractiveElement, Styled, canvas, div,
     prelude::FluentBuilder, px,
 };
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+pub use gitstat_core::chrono::{
+    Level, days_from_civil, slot_words, snap, tiers, unit, unit_words, weekday,
+};
+
+/// When the commit at `row` of `g` was made: see [`gitstat_core::chrono::moment`].
+pub(super) fn moment(g: &RepoGraph, row: usize) -> f64 {
+    gitstat_core::chrono::moment(&g.commits, row)
+}
 
 /// Logical px the time ruler under the panel's top bar takes: a tier of
 /// coarse labels (the month or year), a tier of fine ones, and a band
@@ -30,10 +40,9 @@ const MORPH: Duration = Duration::from_millis(340);
 const ZOOM_GLIDE: Duration = Duration::from_millis(160);
 /// One wheel notch zooms by this much.
 const ZOOM_STEP: f32 = 1.3;
-/// The closest and the farthest the ruler zooms: seconds per px. Closest,
-/// a second is a card wide; side by side (the ruler's toggle) lays each
-/// commit out in its own slot.
-const MIN_SPP: f32 = 1.0 / SLOT;
+/// The farthest the ruler zooms: seconds per px. The closest is a second
+/// a slot ([`Ruler::min_spp`]); side by side (the ruler's toggle) lays
+/// each commit out in its own slot.
 const MAX_SPP: f32 = 86_400.0 * 30.0;
 /// Opened alone, a row's newest this many commits fill its strip.
 const FIT: usize = 20;
@@ -48,9 +57,23 @@ const PLATES: f32 = 2.0;
 pub const STEM: f32 = 16.0;
 /// Px between two cards side by side.
 const CARD_GAP: f32 = 8.0;
+/// A deck's frame, where its picked commit shows, at its fixed height.
+const DECK_FRAME: f32 = 200.0;
+/// A card side by side, a deck: its head, its span, three lines over its
+/// frame and three under it.
+pub const DECK_H: f32 = STACK_HEAD
+    + DECK_SPAN
+    + 2.0 * DECK_AROUND * (STACK_LINE + DECK_GAP)
+    + DECK_FRAME
+    + DECK_GAP
+    + 2.0 * CARD_PAD;
+
 /// What an open row takes below its tree: the stems, the cards and a
-/// margin under them.
-pub const BELOW: f32 = STEM + CARD_H + 10.0;
+/// margin under them, laid out `slotted` of the way side by side, where
+/// each card is a deck.
+pub fn below(slotted: f32) -> f32 {
+    STEM + CARD_H + (DECK_H - CARD_H) * slotted.clamp(0.0, 1.0) + 10.0
+}
 /// Stems drawn into one stack, at most.
 pub const STEMS: usize = 8;
 
@@ -67,6 +90,16 @@ pub(super) struct Chrono {
 }
 
 impl Chrono {
+    /// Shut, and at rest.
+    pub(super) fn closed() -> Self {
+        Self {
+            open: false,
+            from: 0.0,
+            start: Instant::now(),
+            over: MORPH,
+        }
+    }
+
     /// How far open it is at `now` along a straight time line.
     fn linear(&self, now: Instant) -> f32 {
         let d = now.saturating_duration_since(self.start).as_secs_f32() / self.over.as_secs_f32();
@@ -87,7 +120,7 @@ impl Chrono {
 }
 
 /// The time ruler every open row shares.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) struct Ruler {
     /// Seconds per logical px.
     spp: f32,
@@ -109,75 +142,17 @@ pub(super) struct Ruler {
     shift: Option<Shift>,
     /// The level side by side lays out at, kept while in time.
     side: Level,
+    /// Px a slot takes side by side: a card along the panel's strips, a
+    /// row down the table's columns.
+    slot: f32,
 }
 
-/// How the strip lays its commits out side by side: each commit in its
-/// own slot, a card wide, or each hour, day, week, month or year in one,
-/// its commits stacked there.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Level {
-    Each,
-    Hour,
-    Day,
-    Week,
-    Month,
-    Year,
-}
-
-impl Level {
-    pub const ALL: [Level; 6] = [
-        Level::Each,
-        Level::Hour,
-        Level::Day,
-        Level::Week,
-        Level::Month,
-        Level::Year,
-    ];
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Level::Each => "each",
-            Level::Hour => "hour",
-            Level::Day => "day",
-            Level::Week => "week",
-            Level::Month => "month",
-            Level::Year => "year",
-        }
-    }
-
-    /// The next finer level, which a zoom in goes to.
-    fn finer(self) -> Option<Level> {
-        let i = Level::ALL.iter().position(|&l| l == self)?;
-        i.checked_sub(1).map(|i| Level::ALL[i])
-    }
-
-    /// The next coarser level, which a zoom out goes to.
-    fn coarser(self) -> Option<Level> {
-        let i = Level::ALL.iter().position(|&l| l == self)?;
-        Level::ALL.get(i + 1).copied()
-    }
-
-    /// Where the slot holding `time` starts (local time `offset` seconds
-    /// ahead of UTC): for `Each`, the commit's own moment.
-    fn start(self, time: f64, offset: i64) -> f64 {
-        let local = time.floor() as i64 + offset;
-        let days = local.div_euclid(86_400);
-        let day = match self {
-            Level::Each => return time,
-            Level::Hour => return (local.div_euclid(3_600) * 3_600 - offset) as f64,
-            Level::Day => days,
-            Level::Week => days - ((weekday(days) + 6) % 7) as i64,
-            Level::Month => {
-                let (y, m, _) = civil(days);
-                days_from_civil(y, m, 1)
-            }
-            Level::Year => {
-                let (y, _, _) = civil(days);
-                days_from_civil(y, 1, 1)
-            }
-        };
-        (day * 86_400 - offset) as f64
-    }
+/// Which ruler: the panel's, along its rows opened into their chronology,
+/// or the big window's, down every column of its table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Axis {
+    Panel,
+    Table,
 }
 
 /// The slots of the open rows at each level, and what they were made
@@ -185,46 +160,10 @@ impl Level {
 pub(super) type Layouts =
     std::cell::RefCell<std::collections::HashMap<Level, (Vec<(usize, i64)>, Arc<Slots>)>>;
 
-/// What a slot of `level` starting at `start` (local time `offset`
-/// seconds ahead of UTC) says on the ruler, and the span around it the
-/// ruler's coarse tier marks: its key, and what it says.
-pub(super) fn slot_words(level: Level, start: f64, offset: i64) -> (String, i64, String) {
-    let local = start.floor() as i64 + offset;
-    let days = local.div_euclid(86_400);
-    let (y, m, d) = civil(days);
-    let mon = MONTHS[(m - 1) as usize];
-    let secs = local.rem_euclid(86_400);
-    match level {
-        Level::Each => (
-            format!(
-                "{:02}:{:02}:{:02}",
-                secs / 3_600,
-                secs % 3_600 / 60,
-                secs % 60
-            ),
-            days,
-            format!("{} {mon} {d}, {y}", DAYS[weekday(days)]),
-        ),
-        Level::Hour => (
-            format!("{:02}:00", secs / 3_600),
-            days,
-            format!("{} {mon} {d}, {y}", DAYS[weekday(days)]),
-        ),
-        Level::Day => (
-            format!("{} {d}", DAYS[weekday(days)]),
-            y * 12 + m,
-            format!("{mon} {y}"),
-        ),
-        Level::Week => (format!("{mon} {d}"), y * 12 + m, format!("{mon} {y}")),
-        Level::Month => (mon.to_string(), y, y.to_string()),
-        Level::Year => (y.to_string(), 0, String::new()),
-    }
-}
-
 /// A change of layout: from `from` (None: in time) at `pan`, how far.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Shift {
-    from: Option<Level>,
+    from: Option<Arc<Slots>>,
     pan: f64,
     morph: Chrono,
 }
@@ -234,19 +173,258 @@ struct Shift {
 pub const SLOT: f32 = CARD_W + CARD_GAP + 2.0;
 
 /// The slots of a strip laid out side by side: where each starts,
-/// oldest first.
+/// oldest first, and how many slots back from the newest end each is.
+/// The table's are rows of stacks, some open into the stacks of the
+/// level under them ([`SlotRow`]): those hold no commits of their own.
 #[derive(Debug, PartialEq)]
 pub struct Slots {
     pub level: Level,
     pub starts: Vec<f64>,
+    pub at: Vec<f32>,
+    /// The table's rows, newest first, open ones too; empty along the
+    /// panel's strips.
+    pub rows: Vec<SlotRow>,
+    /// The row each start is, in `rows`.
+    pub leaf: Vec<usize>,
+    /// Where each row is in `rows`, by its level and start.
+    pub place: HashMap<(Level, u64), usize>,
+    /// How many slots back from the newest end each row is. The table
+    /// gives an open row a place of its own, its words heading the rows
+    /// under it; along the panel's strips an open slot gives its place up
+    /// to the slots under it, so the cards stay side by side with no gap,
+    /// and stands at its newest one.
+    pub backs: Vec<f32>,
+    /// The open rows, in `rows`.
+    pub opened: Vec<usize>,
+}
+
+/// A row of the table (a slot of the panel) laid out side by side: an
+/// interval at its level, how many commits it holds, and whether it is
+/// open into the intervals under it. One holding a single commit never
+/// opens.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SlotRow {
+    pub level: Level,
+    pub start: f64,
+    pub depth: u8,
+    pub open: bool,
+    pub count: usize,
+}
+
+impl SlotRow {
+    /// Whether it can open into the intervals under it.
+    pub fn opens(&self) -> bool {
+        inner(self.level).is_some() && (self.open || self.count > 1)
+    }
 }
 
 impl Slots {
+    /// Slots each a start, oldest first, the newest at the end.
+    #[cfg(test)]
+    pub fn even(level: Level, starts: Vec<f64>) -> Self {
+        let n = starts.len();
+        Self {
+            level,
+            at: (0..n).map(|i| (n - 1 - i) as f32).collect(),
+            starts,
+            rows: Vec::new(),
+            leaf: Vec::new(),
+            place: HashMap::new(),
+            backs: Vec::new(),
+            opened: Vec::new(),
+        }
+    }
+
+    /// The row the slot `time` falls in starts, in the table's rows.
+    pub fn row_of(&self, time: f64) -> Option<&SlotRow> {
+        if self.starts.is_empty() {
+            return None;
+        }
+        self.leaf
+            .get(self.index(time))
+            .and_then(|&k| self.rows.get(k))
+    }
+
+    /// Where `row` is in `rows`, how many slots back from the newest end;
+    /// else where the slot its start falls in is. A row opening or
+    /// closing, or the level changing, moves each row between the two: a
+    /// row coming out of its stack or going back in moves from or to the
+    /// row that holds it.
+    pub fn place_of(&self, row: &SlotRow) -> f32 {
+        if let Some(&k) = self.place.get(&(row.level, row.start.to_bits())) {
+            return self.backs.get(k).copied().unwrap_or(k as f32);
+        }
+        if self.starts.is_empty() {
+            return 0.0;
+        }
+        self.at.get(self.index(row.start)).copied().unwrap_or(0.0)
+    }
+
+    /// The last row under the open row `k` (itself when it holds none).
+    pub fn last_under(&self, k: usize) -> usize {
+        let depth = self.rows[k].depth;
+        let mut j = k;
+        while self.rows.get(j + 1).is_some_and(|r| r.depth > depth) {
+            j += 1;
+        }
+        j
+    }
+
+    /// The row at `back` slots from the newest end: a slot holding
+    /// commits, or in the table an open row too.
+    pub fn row_at(&self, back: f32) -> Option<&SlotRow> {
+        let mut i = self.backs.partition_point(|&b| b < back - 0.5);
+        while self
+            .rows
+            .get(i)
+            .is_some_and(|r| r.open && self.backs.get(i + 1) == self.backs.get(i))
+        {
+            i += 1;
+        }
+        self.rows
+            .get(i)
+            .filter(|_| (self.backs[i] - back).abs() < 0.5)
+    }
+
     /// The slot `time` falls in.
-    fn index(&self, time: f64) -> usize {
+    pub fn index(&self, time: f64) -> usize {
         self.starts
             .partition_point(|&t| t <= time)
             .saturating_sub(1)
+    }
+}
+
+/// A stack's top in a column side by side: the commit that shows, how
+/// many the stack holds, and whether that is all of them (else its
+/// interval reaches past the history read so far).
+pub(super) struct Face {
+    pub row: usize,
+    pub count: usize,
+    pub whole: bool,
+}
+
+/// Whether two rows are one interval.
+fn same(a: &SlotRow, b: &SlotRow) -> bool {
+    a.level == b.level && a.start == b.start
+}
+
+/// Whether `row`'s interval holds the moment `time`.
+fn holds(row: &SlotRow, time: f64) -> bool {
+    row.level.start(time, local_offset()) == row.start
+}
+
+/// An open row's band on the table's ruler: its bar's left, px from the
+/// ruler's left, and how far each level in sets it.
+pub(super) const BAND_LEFT: f32 = 0.0;
+pub(super) const BAND_INDENT: f32 = 12.0;
+
+/// Where an open row's name sits on the table's ruler, its band's top at
+/// `top`: the deeper, the lower, so nested names don't meet.
+pub(super) fn band_name_y(top: f32, depth: u8) -> f32 {
+    top + 10.0 + depth as f32 * 15.0
+}
+
+/// The panel's ruler side by side: where its first lane's middle is and
+/// how far apart its lanes are, a level a lane, logical px at full
+/// height; how tall a row's pill is, holding its name, and how far in from
+/// its slot's ends.
+pub const LANE_TOP: f32 = 4.0 + LANE / 2.0;
+pub const LANE: f32 = 16.0;
+pub const PILL: f32 = 14.0;
+pub const PILL_IN: f32 = 4.0;
+
+/// How tall the panel's ruler is: in time, [`RULER`]; side by side, a
+/// lane for each level open, the coarsest on top; on the way between
+/// two layouts, between the two.
+pub(super) fn ruler_height(s: &Scale) -> f32 {
+    let lanes = |slots: &Slots| {
+        slots
+            .rows
+            .iter()
+            .map(|r| r.depth)
+            .max()
+            .map_or(1.0, |d| d as f32 + 1.0)
+    };
+    let side = |n: f32| (8.0 + n * LANE).max(RULER_SIDE_MIN);
+    let now = s.slots.as_deref().map_or(1.0, lanes);
+    let n = match &s.was {
+        Some(w) if w.e < 1.0 => {
+            let was = w.slots.as_deref().map_or(now, lanes);
+            was + (now - was) * w.e
+        }
+        _ => now,
+    };
+    let slotted = s.slotted();
+    RULER + (side(n) - RULER) * slotted
+}
+
+/// How far in from its card's ends a slot's dots spread.
+const SPREAD_IN: f32 = 14.0;
+
+/// The cell beside the panel's ruler: its buttons' height, the first's
+/// top, the gap between them, and the top of the words under them.
+pub const BUTTON: f32 = 14.0;
+pub const CELL_TOP: f32 = 4.0;
+pub const CELL_GAP: f32 = 3.0;
+pub const CELL_WORDS: f32 = CELL_TOP + BUTTON + CELL_GAP;
+/// A lane button's width, beside the panel's ruler.
+pub const LANE_BUTTON: f32 = 26.0;
+
+/// A level's short name on its lane's button.
+pub fn lane_name(level: Level) -> &'static str {
+    match level {
+        Level::Year => "Ye",
+        Level::Month => "Mo",
+        Level::Week => "We",
+        Level::Day => "Da",
+        Level::Hour => "Ho",
+        Level::Minute => "Mi",
+        Level::Each => "",
+    }
+}
+
+/// Side by side, the ruler keeps room for the layout buttons beside it.
+const RULER_SIDE_MIN: f32 = 40.0;
+
+/// How dark a level's dots and pills are on a ruler: the finer, the
+/// darker.
+pub fn ink(level: Level) -> f32 {
+    match level {
+        Level::Year => 0.35,
+        Level::Month => 0.5,
+        Level::Week => 0.55,
+        Level::Day => 0.65,
+        Level::Hour => 0.8,
+        Level::Minute => 0.85,
+        Level::Each => 0.9,
+    }
+}
+
+/// How strongly a level's pill on the panel's ruler is filled: the year
+/// lightest, each finer level clearly darker, a single commit's darkest.
+pub fn pill_fill(level: Level) -> f32 {
+    match level {
+        Level::Year => 0.12,
+        Level::Month => 0.22,
+        Level::Week => 0.28,
+        Level::Day => 0.34,
+        Level::Hour => 0.46,
+        Level::Minute => 0.56,
+        Level::Each => 0.66,
+    }
+}
+
+/// The level a table's stack opens into: year into months, a month into
+/// days, a day into hours, an hour into minutes, a minute into its
+/// commits. Weeks don't nest.
+pub fn inner(level: Level) -> Option<Level> {
+    match level {
+        Level::Year => Some(Level::Month),
+        Level::Month | Level::Week => Some(Level::Day),
+        Level::Day => Some(Level::Hour),
+        Level::Hour => Some(Level::Minute),
+        Level::Minute => Some(Level::Each),
+        Level::Each => None,
     }
 }
 
@@ -274,10 +452,33 @@ impl Default for Ruler {
             anchor: 0.0,
             glide: None,
             pivot: None,
-            level: None,
+            // A row opens side by side, a deck a month.
+            level: Some(Level::Month),
             shift: None,
-            side: Level::Each,
+            side: Level::Month,
+            slot: SLOT,
         }
+    }
+}
+
+impl Ruler {
+    /// The table's ruler: side by side a month a row, as the panel's, a
+    /// row a stack's card tall with room under it for its plates.
+    pub(super) fn table() -> Self {
+        Self {
+            slot: super::column::STACK_SLOT,
+            ..Self::default()
+        }
+    }
+
+    /// The closest it zooms: a second a slot.
+    fn min_spp(&self) -> f32 {
+        1.0 / self.slot
+    }
+
+    /// Its scale at `spp` and `pan`, from its anchor.
+    fn at(&self, spp: f32, pan: f64) -> Scale {
+        Scale::plain(spp, pan, self.anchor).with_slot(self.slot)
     }
 }
 
@@ -290,6 +491,8 @@ pub(super) struct Scale {
     pub anchor: f64,
     pub slots: Option<Arc<Slots>>,
     pub was: Option<Was>,
+    /// Px a slot takes.
+    pub slot: f32,
 }
 
 impl Scale {
@@ -300,7 +503,13 @@ impl Scale {
             anchor,
             slots: None,
             was: None,
+            slot: SLOT,
         }
+    }
+
+    pub fn with_slot(mut self, slot: f32) -> Self {
+        self.slot = slot;
+        self
     }
 
     fn lay(&self, slots: Option<&Slots>, pan: f64, right: f32, time: f64) -> f32 {
@@ -310,12 +519,56 @@ impl Scale {
             Some(s) => {
                 // The newest slot's card ends at the strip's end, so no
                 // card is pushed into its neighbour's place.
-                let end = (right - SLOT / 2.0) as f64 + pan;
-                let n = s.starts.len();
-                let i = s.index(time);
-                (end - SLOT as f64 * n.saturating_sub(1 + i) as f64) as f32
+                let end = (right - self.slot / 2.0) as f64 + pan;
+                let back = s.at.get(s.index(time)).copied().unwrap_or(0.0);
+                (end - self.slot as f64 * back as f64) as f32
             }
         }
+    }
+
+    /// Where each of `g`'s commits sits on a strip whose right end is at
+    /// `right`, by row: in time, at its time; side by side, a slot's
+    /// commits evenly spread over its card's width in order, the newest
+    /// at the right; on the way between two layouts, between the two.
+    pub fn row_xs(&self, right: f32, g: &RepoGraph) -> Vec<f32> {
+        let times: Vec<f64> = (0..g.commits.len()).map(|r| moment(g, r)).collect();
+        let to = self.spread(self.slots.as_deref(), self.pan, right, &times);
+        match &self.was {
+            Some(w) if w.e < 1.0 => {
+                let from = self.spread(w.slots.as_deref(), w.pan, right, &times);
+                from.iter()
+                    .zip(&to)
+                    .map(|(a, b)| a + (b - a) * w.e)
+                    .collect()
+            }
+            _ => to,
+        }
+    }
+
+    fn spread(&self, slots: Option<&Slots>, pan: f64, right: f32, times: &[f64]) -> Vec<f32> {
+        let mut xs: Vec<f32> = times
+            .iter()
+            .map(|&t| self.lay(slots, pan, right, t))
+            .collect();
+        let Some(slots) = slots.filter(|s| !s.starts.is_empty()) else {
+            return xs;
+        };
+        let mut by_slot: HashMap<usize, Vec<usize>> = HashMap::new();
+        for (r, &t) in times.iter().enumerate() {
+            by_slot.entry(slots.index(t)).or_default().push(r);
+        }
+        let wide = CARD_W - 2.0 * SPREAD_IN;
+        for rows in by_slot.values_mut() {
+            let n = rows.len() as f32;
+            if n < 2.0 {
+                continue;
+            }
+            rows.sort_by(|&a, &b| times[b].total_cmp(&times[a]).then(a.cmp(&b)));
+            for (i, &r) in rows.iter().enumerate() {
+                xs[r] += wide / 2.0 - (i as f32 + 0.5) * wide / n;
+            }
+        }
+        xs
     }
 
     /// Where `time` sits on a strip whose right end is at `right`: on the
@@ -338,13 +591,59 @@ impl Scale {
         match &self.slots {
             None => self.anchor - back * self.spp as f64,
             Some(s) if !s.starts.is_empty() => {
-                let back = (right - SLOT / 2.0 - x) as f64 + self.pan;
-                let n = s.starts.len() as f64;
-                let i = ((n - 1.0) - (back / SLOT as f64).round()).clamp(0.0, n - 1.0);
-                s.starts[i as usize]
+                let back = (right - self.slot / 2.0 - x) as f64 + self.pan;
+                let back = (back / self.slot as f64).round() as f32;
+                // `at` runs down from the oldest: the first at or past it.
+                let i = s.at.partition_point(|&a| a > back).min(s.starts.len() - 1);
+                s.starts[i]
             }
             Some(_) => self.anchor,
         }
+    }
+
+    /// Where the middle of the row (the panel's slot) of stacks `row` is
+    /// on a strip whose right end is at `right`: on the way between two
+    /// layouts, between where each puts it (in time, where its interval
+    /// starts).
+    pub fn row_x(&self, right: f32, row: &SlotRow) -> f32 {
+        let place = |slots: Option<&Slots>, pan: f64| match slots {
+            Some(s) if !s.rows.is_empty() => {
+                let back = s.place_of(row) as f64;
+                ((right - self.slot / 2.0) as f64 + pan - self.slot as f64 * back) as f32
+            }
+            _ => self.lay(None, pan, right, row.start),
+        };
+        let to = place(self.slots.as_deref(), self.pan);
+        match &self.was {
+            Some(w) if w.e < 1.0 => {
+                let from = place(w.slots.as_deref(), w.pan);
+                from + (to - from) * w.e
+            }
+            _ => to,
+        }
+    }
+
+    /// Which of `slots`' rows (newest first) may have their middles
+    /// between `lo` and `hi` px along a strip whose right end is at
+    /// `right`, so that only those are drawn: all of them while the
+    /// layout changes.
+    pub fn rows_near(&self, slots: &Slots, right: f32, lo: f32, hi: f32) -> std::ops::Range<usize> {
+        let n = slots.rows.len();
+        if self.was.as_ref().is_some_and(|w| w.e < 1.0) {
+            return 0..n;
+        }
+        let end = (right - self.slot / 2.0) as f64 + self.pan;
+        let slot = self.slot as f64;
+        let near = ((end - hi as f64) / slot).floor() as f32 - 1.0;
+        let far = ((end - lo as f64) / slot).ceil() as f32 + 1.0;
+        let a = slots.backs.partition_point(|&b| b < near);
+        let b = slots.backs.partition_point(|&b| b <= far);
+        a.min(n)..b.min(n)
+    }
+
+    /// [`Scale::row_x`] down a table whose time runs `len` px.
+    pub fn row_y(&self, len: f32, row: &SlotRow) -> f32 {
+        TABLE_HEAD + len - self.row_x(len, row)
     }
 
     /// How far it is laid out in slots: 0 in time, 1 in slots.
@@ -360,25 +659,9 @@ impl Scale {
     }
 }
 
-/// When the commit at `row` of `g` was made, to the second, and placed
-/// within its second: commits made in the same second share it evenly,
-/// in their order (the oldest first), so a zoom into the second parts
-/// them.
-pub(super) fn moment(g: &RepoGraph, row: usize) -> f64 {
-    let Some(c) = g.commits.get(row) else {
-        return 0.0;
-    };
-    let same = |r: &usize| g.commits[*r].time == c.time;
-    // Newer rows come first.
-    let newer = (0..row).rev().take_while(same).count();
-    let older = (row + 1..g.commits.len()).take_while(same).count();
-    let n = newer + older + 1;
-    c.time as f64 + older as f64 / n as f64
-}
-
 impl Ruler {
     pub(super) fn shown(&self, now: Instant) -> (Scale, bool) {
-        let to = Scale::plain(self.spp, self.pan, self.anchor);
+        let to = self.at(self.spp, self.pan);
         let Some((spp, pan, anchor, start, over)) = self.glide else {
             return (to, false);
         };
@@ -389,7 +672,8 @@ impl Ruler {
         // Zoomed in steps of a ratio: glides evenly in its log.
         let spp = (spp.ln() + (self.spp.ln() - spp.ln()) * t).exp();
         let anchor = anchor + (self.anchor - anchor) * t as f64;
-        let mut s = Scale::plain(spp, pan + (self.pan - pan) * t as f64, anchor);
+        let mut s =
+            Scale::plain(spp, pan + (self.pan - pan) * t as f64, anchor).with_slot(self.slot);
         // A zoom: its pivot stays exactly where it is on every frame, not
         // only where the glide ends.
         if let Some(p) = self.pivot {
@@ -441,24 +725,75 @@ impl Timelines {
     }
 
     pub(super) fn chrono_moving(&self, now: Instant) -> bool {
+        let ruler =
+            |r: &Ruler| r.shown(now).1 || r.shift.as_ref().is_some_and(|s| s.morph.shown(now).1);
         self.chrono.values().any(|c| c.shown(now).1)
-            || self.ruler.shown(now).1
-            || self.ruler.shift.is_some_and(|s| s.morph.shown(now).1)
-            || self.big_moving(now)
+            || ruler(&self.ruler)
+            || ruler(&self.table_ruler)
+            || self.table_chrono.shown(now).1
+    }
+
+    pub(super) fn ruler_of(&self, a: Axis) -> &Ruler {
+        match a {
+            Axis::Panel => &self.ruler,
+            Axis::Table => &self.table_ruler,
+        }
+    }
+
+    fn ruler_mut(&mut self, a: Axis) -> &mut Ruler {
+        match a {
+            Axis::Panel => &mut self.ruler,
+            Axis::Table => &mut self.table_ruler,
+        }
+    }
+
+    /// How long the ruler's strip is, logical px: the panel's rows' width,
+    /// or the table's height under the columns' headers.
+    pub(super) fn length(&self, a: Axis) -> f32 {
+        match a {
+            Axis::Panel => self.chrono_width,
+            Axis::Table => self.table_len,
+        }
+    }
+
+    /// The trees laid out on the ruler: the panel's rows open into their
+    /// chronology, or every column of the table.
+    fn ruled(&self, a: Axis) -> Vec<(&PathBuf, &RepoGraph)> {
+        let mut out: Vec<(&PathBuf, &RepoGraph)> = match a {
+            Axis::Panel => self
+                .chrono
+                .iter()
+                .filter(|(_, c)| c.open)
+                .filter_map(|(p, _)| Some((p, self.slots.get(p)?.graph.as_deref()?)))
+                .collect(),
+            Axis::Table => self
+                .slots
+                .iter()
+                .filter_map(|(p, s)| Some((p, s.graph.as_deref()?)))
+                .collect(),
+        };
+        // In one order, for the layouts' keys.
+        out.sort_by(|a, b| a.0.cmp(b.0));
+        out
     }
 
     /// The ruler as it shows now: side by side in slots, and on
     /// its way from one layout to another.
     pub(super) fn scale(&self, now: Instant) -> (Scale, bool) {
-        let (mut s, moving) = self.ruler.shown(now);
-        s.slots = self.ruler.level.map(|l| self.slots_for(l));
+        self.scale_on(Axis::Panel, now)
+    }
+
+    pub(super) fn scale_on(&self, a: Axis, now: Instant) -> (Scale, bool) {
+        let r = self.ruler_of(a);
+        let (mut s, moving) = r.shown(now);
+        s.slots = r.level.map(|l| self.slots_for(a, l));
         let mut shifting = false;
-        if let Some(sh) = self.ruler.shift {
+        if let Some(sh) = &r.shift {
             let (e, going) = sh.morph.shown(now);
             shifting = going;
             if e < 1.0 {
                 s.was = Some(Was {
-                    slots: sh.from.map(|l| self.slots_for(l)),
+                    slots: sh.from.clone(),
                     pan: sh.pan,
                     e,
                 });
@@ -467,57 +802,92 @@ impl Timelines {
         (s, moving || shifting)
     }
 
-    /// The slots of the open rows' commits at `level`, kept until their
+    /// The slots of the ruled trees' commits at `level`, kept until their
     /// history changes.
-    fn slots_for(&self, level: Level) -> Arc<Slots> {
-        let rows: Vec<&RepoGraph> = self
-            .chrono
+    fn slots_for(&self, a: Axis, level: Level) -> Arc<Slots> {
+        let rows = self.ruled(a);
+        let layouts = match a {
+            Axis::Panel => &self.chrono_layouts,
+            Axis::Table => &self.table_layouts,
+        };
+        let mut key: Vec<(usize, i64)> = rows
             .iter()
-            .filter(|(_, c)| c.open)
-            .filter_map(|(p, _)| self.slots.get(p)?.graph.as_deref())
+            .map(|(_, g)| (g.commits.len(), g.commits.first().map_or(0, |c| c.time)))
             .collect();
-        let key: Vec<(usize, i64)> = rows
-            .iter()
-            .map(|g| (g.commits.len(), g.commits.first().map_or(0, |c| c.time)))
-            .collect();
-        if let Some((k, s)) = self.chrono_layouts.borrow().get(&level)
+        // The stacks open change it too.
+        key.push((self.stacks_of(a).1 as usize, 0));
+        if let Some((k, s)) = layouts.borrow().get(&level)
             && *k == key
         {
             return s.clone();
         }
         let offset = local_offset();
-        let mut starts: Vec<f64> = rows
+        let mut moments: Vec<f64> = rows
             .iter()
-            .flat_map(|g| (0..g.commits.len()).map(|r| level.start(moment(g, r), offset)))
+            .flat_map(|(_, g)| (0..g.commits.len()).map(|r| moment(g, r)))
             .collect();
-        starts.sort_by(f64::total_cmp);
-        starts.dedup();
-        let s = Arc::new(Slots { level, starts });
-        self.chrono_layouts
-            .borrow_mut()
-            .insert(level, (key, s.clone()));
+        moments.sort_by(|a, b| b.total_cmp(a));
+        let mut out = Vec::new();
+        self.stack_rows(a, level, &moments, 0, offset, &mut out);
+        // The rows holding commits, oldest first.
+        let mut leaves: Vec<(f64, usize)> = out
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| !r.open)
+            .map(|(k, r)| (r.start, k))
+            .collect();
+        leaves.sort_by(|a, b| a.0.total_cmp(&b.0));
+        leaves.dedup_by(|a, b| a.0 == b.0);
+        // An open slot takes no place of its own: its slots lie side by
+        // side in its stead, between its neighbours.
+        let mut backs = Vec::with_capacity(out.len());
+        let mut back = 0.0;
+        for r in &out {
+            backs.push(back);
+            if !r.open {
+                back += 1.0;
+            }
+        }
+        let s = Arc::new(Slots {
+            level,
+            starts: leaves.iter().map(|l| l.0).collect(),
+            at: leaves.iter().map(|l| backs[l.1]).collect(),
+            opened: (0..out.len()).filter(|&k| out[k].open).collect(),
+            backs,
+            leaf: leaves.iter().map(|l| l.1).collect(),
+            place: out
+                .iter()
+                .enumerate()
+                .map(|(k, r)| ((r.level, r.start.to_bits()), k))
+                .collect(),
+            rows: out,
+        });
+        layouts.borrow_mut().insert(level, (key, s.clone()));
         s
     }
 
     /// The layout: in time (None), or in slots at a level; changed about
-    /// `x` px along a strip `right` px wide, where what shows stays put.
-    fn lay_out(&mut self, to: Option<Level>, x: f32, right: f32, cx: &mut Context<Self>) {
-        if self.ruler.level == to {
+    /// `x` px along a strip `right` px long, where what shows stays put.
+    fn lay_out(&mut self, a: Axis, to: Option<Level>, x: f32, right: f32, cx: &mut Context<Self>) {
+        if self.ruler_of(a).level == to {
             return;
         }
         let now = Instant::now();
-        let (shown, _) = self.scale(now);
+        let (shown, _) = self.scale_on(a, now);
         let time = shown.time(right, x);
-        self.ruler.settle(now);
-        let from = (self.ruler.level, self.ruler.pan);
-        self.ruler.level = to;
+        let slots = to.map(|l| self.slots_for(a, l));
+        let was = shown.slots.clone();
+        let r = self.ruler_mut(a);
+        r.settle(now);
+        let from = (was, r.pan);
+        r.level = to;
         if let Some(l) = to {
-            self.ruler.side = l;
+            r.side = l;
         }
-        let mut new = Scale::plain(self.ruler.spp, 0.0, self.ruler.anchor);
-        new.slots = to.map(|l| self.slots_for(l));
-        self.ruler.pan = (x - new.x(right, time)) as f64;
-        self.ruler.shift = Some(Shift {
+        let mut new = r.at(r.spp, 0.0);
+        new.slots = slots;
+        r.pan = (x - new.x(right, time)) as f64;
+        r.shift = Some(Shift {
             from: from.0,
             pan: from.1,
             morph: Chrono {
@@ -527,34 +897,38 @@ impl Timelines {
                 over: MORPH,
             },
         });
-        self.ruler_pivot = None;
-        self.chrono_more(cx);
+        match a {
+            Axis::Panel => self.ruler_pivot = None,
+            Axis::Table => self.table_pivot = None,
+        }
+        self.chrono_more(a, cx);
         self.unhover();
         cx.notify();
     }
 
     /// The strip laid out in time, or side by side, at the level it had
     /// there: the ruler's toggle, about the middle of the strip.
-    pub(super) fn toggle_side(&mut self, cx: &mut Context<Self>) {
-        let to = match self.ruler.level {
+    pub(super) fn toggle_side(&mut self, a: Axis, cx: &mut Context<Self>) {
+        let r = self.ruler_of(a);
+        let to = match r.level {
             Some(_) => None,
-            None => Some(self.ruler.side),
+            None => Some(r.side),
         };
-        self.set_layout(to, cx);
+        self.set_layout(a, to, cx);
     }
 
     /// The strip laid out in time, or in slots at `level`, from the ruler's
     /// buttons: about the middle of the strip.
-    pub(super) fn set_layout(&mut self, to: Option<Level>, cx: &mut Context<Self>) {
-        let width = self.chrono_width;
+    pub(super) fn set_layout(&mut self, a: Axis, to: Option<Level>, cx: &mut Context<Self>) {
+        let width = self.length(a);
         if width > 0.0 {
-            self.lay_out(to, width / 2.0, width, cx);
+            self.lay_out(a, to, width / 2.0, width, cx);
         }
     }
 
     /// The layout the strip has, or goes to.
-    pub(super) fn layout(&self) -> Option<Level> {
-        self.ruler.level
+    pub(super) fn layout(&self, a: Axis) -> Option<Level> {
+        self.ruler_of(a).level
     }
 
     /// Whether `path`'s row is open, or opening.
@@ -564,10 +938,9 @@ impl Timelines {
 
     /// The newest commit among the open rows.
     fn open_newest(&self) -> Option<i64> {
-        self.chrono
-            .iter()
-            .filter(|(_, c)| c.open)
-            .filter_map(|(p, _)| self.slots.get(p)?.graph.as_deref().and_then(newest))
+        self.ruled(Axis::Panel)
+            .into_iter()
+            .filter_map(|(_, g)| newest(g))
             .max()
     }
 
@@ -599,14 +972,13 @@ impl Timelines {
                 let room = (width - 2.0 * PAD).max(STEP);
                 let span = (top - oldest).max(60) as f32;
                 self.ruler = Ruler {
-                    spp: (span / room).clamp(MIN_SPP, MAX_SPP),
+                    spp: (span / room).clamp(self.ruler.min_spp(), MAX_SPP),
                     pan: 0.0,
                     anchor: top as f64,
                     glide: None,
                     pivot: None,
-                    level: self.ruler.level,
-                    side: self.ruler.side,
                     shift: None,
+                    ..self.ruler.clone()
                 };
             }
         } else if let Some(top) = self.open_newest() {
@@ -616,7 +988,7 @@ impl Timelines {
                 self.ruler.anchor = top as f64;
             }
         }
-        self.chrono_more(cx);
+        self.chrono_more(Axis::Panel, cx);
         self.unhover();
         cx.notify();
     }
@@ -637,7 +1009,6 @@ impl Timelines {
         }
         self.ruler.glide = None;
         self.ruler_lit = false;
-        self.chrono_big = None;
     }
 
     /// Every open row closes, the way a double click closes it, all the
@@ -667,7 +1038,7 @@ impl Timelines {
         // Over the words beside the trees, it zooms about the newest end.
         let x = (f32::from(x) - left).min(width);
         self.ruler_pivot = None;
-        self.zoom(notches, x, width, cx);
+        self.zoom(Axis::Panel, notches, x, width, cx);
     }
 
     /// Zooms the ruler by `notches` about the commit made at `time` (the
@@ -702,7 +1073,7 @@ impl Timelines {
         } else {
             home.clamp(0.0, width)
         };
-        self.zoom(notches, x, width, cx);
+        self.zoom(Axis::Panel, notches, x, width, cx);
     }
 
     /// Ctrl+wheel on a dot: zooms about its commit, at `time` (its
@@ -716,79 +1087,85 @@ impl Timelines {
         let now = Instant::now();
         self.ruler_pivot = Some((time, now));
         let (at, _) = self.scale(now);
-        self.zoom(notches, at.x(width, time), width, cx);
+        self.zoom(Axis::Panel, notches, at.x(width, time), width, cx);
     }
 
     /// Zooms the ruler by `notches` of the wheel (up zooms in), keeping the
-    /// time at `x` (px from the left end of a strip `right` px wide) put.
-    pub(super) fn zoom(&mut self, notches: f32, x: f32, right: f32, cx: &mut Context<Self>) {
+    /// time at `x` (px from the left end of a strip `right` px long) put.
+    pub(super) fn zoom(
+        &mut self,
+        a: Axis,
+        notches: f32,
+        x: f32,
+        right: f32,
+        cx: &mut Context<Self>,
+    ) {
         let now = Instant::now();
-        self.chrono_width = right;
+        match a {
+            Axis::Panel => self.chrono_width = right,
+            Axis::Table => self.table_len = right,
+        }
+        let r = self.ruler_of(a).clone();
         // Not while the layout changes: one notch, one step.
-        if self.ruler.shift.is_some_and(|s| s.morph.shown(now).1) {
+        if r.shift.as_ref().is_some_and(|s| s.morph.shown(now).1) {
             return;
         }
-        if let Some(level) = self.ruler.level {
-            // Side by side, zooming in goes finer, down to each commit, and
-            // zooming out coarser, up to a year: never back to time, which
-            // only the toggle does.
-            let to = if notches > 0.0 {
-                level.finer()
-            } else if notches < 0.0 {
-                level.coarser()
-            } else {
-                None
+        if r.level.is_some() {
+            // Side by side the wheel only scrolls: the level changes by its
+            // buttons alone.
+            let by = match a {
+                Axis::Panel => notches * STEP * 3.0,
+                Axis::Table => -notches * super::column::ROW,
             };
-            if let Some(to) = to {
-                self.lay_out(Some(to), x, right, cx);
-            }
+            self.pan_by(a, by, cx);
             return;
         }
-        let to = (self.ruler.spp / ZOOM_STEP.powf(notches)).clamp(MIN_SPP, MAX_SPP);
-        let mut to = snap(self.ruler.spp, to, (right - 2.0 * PAD).max(STEP));
-        if to > self.ruler.spp {
+        let to = (r.spp / ZOOM_STEP.powf(notches)).clamp(r.min_spp(), MAX_SPP);
+        let mut to = snap(r.spp, to, (right - 2.0 * PAD).max(STEP));
+        if to > r.spp {
             // Zoomed out no further than the whole history across the strip.
-            to = to.min(self.max_spp(right).max(self.ruler.spp));
+            to = to.min(self.max_spp(a, right).max(r.spp));
         }
-        if (to - self.ruler.spp).abs() < f32::EPSILON {
-            // The deepest zoom (a second a card) or the widest: it stays.
+        if (to - r.spp).abs() < f32::EPSILON {
+            // The deepest zoom (a second a slot) or the widest: it stays.
             return;
         }
         // The time shown at `x` now stays there, through the glide and
         // after: past the newest end too, rather than move.
-        let (shown, _) = self.scale(now);
+        let (shown, _) = self.scale_on(a, now);
         let time = shown.time(right, x);
-        let new = Scale::plain(to, 0.0, self.ruler.anchor);
-        self.ruler.glide_from(now, ZOOM_GLIDE);
-        self.ruler.pivot = Some(Pivot { time, x, right });
-        self.ruler.spp = to;
-        self.ruler.pan = (x - new.x(right, time)) as f64;
-        let (_, hi) = self.pan_bounds();
-        if self.ruler.pan > hi {
+        let new = r.at(to, 0.0);
+        {
+            let r = self.ruler_mut(a);
+            r.glide_from(now, ZOOM_GLIDE);
+            r.pivot = Some(Pivot { time, x, right });
+            r.spp = to;
+            r.pan = (x - new.x(right, time)) as f64;
+        }
+        let (_, hi) = self.pan_bounds(a);
+        let r = self.ruler_mut(a);
+        if r.pan > hi {
             // Kept from going past the first commit: the pan glides there
             // with the zoom, rather than the pivot holding still and the
             // strip jumping back when it lands.
-            self.ruler.pan = hi;
-            self.ruler.pivot = None;
+            r.pan = hi;
+            r.pivot = None;
         }
-        self.chrono_more(cx);
+        self.chrono_more(a, cx);
         self.unhover();
         cx.notify();
     }
 
-    /// The pan the ruler may have: the open rows' newest commit kept in
+    /// The pan the ruler may have: the ruled trees' newest commit kept in
     /// view on its left, and their oldest commit read so far on its right,
     /// so the strip never shows time before a repo's first commit (older
     /// history loads as that end comes near, and the bound moves with it).
     /// Past the newest end only as far as a zoom has already left it.
-    fn pan_bounds(&self) -> (f64, f64) {
-        let right = self.chrono_width;
+    fn pan_bounds(&self, a: Axis) -> (f64, f64) {
+        let right = self.length(a);
         let mut top = None::<f64>;
         let mut oldest = None::<f64>;
-        for (p, _) in self.chrono.iter().filter(|(_, c)| c.open) {
-            let Some(g) = self.slots.get(p).and_then(|s| s.graph.as_deref()) else {
-                continue;
-            };
+        for (_, g) in self.ruled(a) {
             if let Some(n) = newest(g) {
                 let n = n as f64 + 0.999;
                 top = Some(top.map_or(n, |t: f64| t.max(n)));
@@ -799,9 +1176,10 @@ impl Timelines {
             }
         }
         // Where they are, unpanned, in the layout the ruler goes to.
-        let mut at = Scale::plain(self.ruler.spp, 0.0, self.ruler.anchor);
-        at.slots = self.ruler.level.map(|l| self.slots_for(l));
-        let floor = self.ruler.pan.min(0.0);
+        let r = self.ruler_of(a);
+        let mut at = r.at(r.spp, 0.0);
+        at.slots = r.level.map(|l| self.slots_for(a, l));
+        let floor = r.pan.min(0.0);
         let lo = top.map_or(floor, |n| floor.max((PAD - at.x(right, n)) as f64));
         let hi = oldest.map_or(f64::INFINITY, |o| {
             ((right - PAD - at.x(right, o)) as f64).max(lo)
@@ -809,15 +1187,13 @@ impl Timelines {
         (lo, hi)
     }
 
-    /// The widest zoom, seconds per px, on a strip `right` px wide: once
-    /// the open rows' whole history is loaded, all of it from their first
-    /// commit to their newest fits the strip, and no wider.
-    fn max_spp(&self, right: f32) -> f32 {
+    /// The widest zoom, seconds per px, on a strip `right` px long: once
+    /// the ruled trees' whole history is loaded, all of it from their
+    /// first commit to their newest fits the strip, and no wider.
+    fn max_spp(&self, a: Axis, right: f32) -> f32 {
+        let min = self.ruler_of(a).min_spp();
         let mut span = None::<(i64, i64)>;
-        for (p, _) in self.chrono.iter().filter(|(_, c)| c.open) {
-            let Some(g) = self.slots.get(p).and_then(|s| s.graph.as_deref()) else {
-                continue;
-            };
+        for (_, g) in self.ruled(a) {
             if !g.end {
                 return MAX_SPP;
             }
@@ -830,51 +1206,169 @@ impl Timelines {
             span = Some(span.map_or((lo, hi), |(a, b)| (a.min(lo), b.max(hi))));
         }
         span.map_or(MAX_SPP, |(lo, hi)| {
-            ((hi - lo) as f32 / (right - 2.0 * PAD).max(STEP)).clamp(MIN_SPP, MAX_SPP)
+            ((hi - lo) as f32 / (right - 2.0 * PAD).max(STEP)).clamp(min, MAX_SPP)
         })
     }
 
     /// Pans the ruler to `pan` px into the past, at once (a drag).
-    pub(super) fn pan_to(&mut self, pan: f64, cx: &mut Context<Self>) {
+    pub(super) fn pan_to(&mut self, a: Axis, pan: f64, cx: &mut Context<Self>) {
+        self.seek_oldest = None;
         let now = Instant::now();
-        let (shown, gliding) = self.ruler.shown(now);
+        let (lo, hi) = self.pan_bounds(a);
+        let r = self.ruler_mut(a);
+        let (shown, gliding) = r.shown(now);
         if gliding {
             // Whatever glides finishes where it shows now.
-            self.ruler.spp = shown.spp;
-            self.ruler.anchor = shown.anchor;
-            self.ruler.glide = None;
+            r.spp = shown.spp;
+            r.anchor = shown.anchor;
+            r.glide = None;
         }
-        let (lo, hi) = self.pan_bounds();
-        self.ruler.pan = pan.clamp(lo, hi);
+        r.pan = pan.clamp(lo, hi);
         // Not held by a zoom's pivot any more.
-        self.ruler.pivot = None;
-        self.chrono_more(cx);
+        r.pivot = None;
+        self.chrono_more(a, cx);
+        self.unhover();
+        cx.notify();
+    }
+
+    /// The panel ruler's lanes that have a button, side by side: each
+    /// lane's depth, its level, and whether every slot on it is open.
+    pub(super) fn lane_buttons(&self, now: Instant) -> Vec<(u8, Level, bool)> {
+        let (s, _) = self.scale_on(Axis::Panel, now);
+        let Some(slots) = s.slots.as_deref() else {
+            return Vec::new();
+        };
+        let mut out: Vec<(u8, Level, bool)> = Vec::new();
+        for r in slots.rows.iter().filter(|r| r.opens()) {
+            match out.iter_mut().find(|o| o.0 == r.depth) {
+                Some(o) => o.2 &= r.open,
+                None => out.push((r.depth, r.level, r.open)),
+            }
+        }
+        out.sort_by_key(|o| o.0);
+        out
+    }
+
+    /// A lane's button: every slot at `level` that opens opens, or, when
+    /// all are open, every one folds back. What is in the middle of the
+    /// strip stays there.
+    pub(super) fn toggle_lane(&mut self, a: Axis, level: Level, cx: &mut Context<Self>) {
+        let Some(base) = self.ruler_of(a).level else {
+            return;
+        };
+        let now = Instant::now();
+        let (shown, _) = self.scale_on(a, now);
+        let Some(old) = shown.slots.clone() else {
+            return;
+        };
+        let rows: Vec<SlotRow> = old
+            .rows
+            .iter()
+            .filter(|r| r.level == level && r.opens())
+            .copied()
+            .collect();
+        if rows.is_empty() {
+            return;
+        }
+        let open = rows.iter().any(|r| !r.open);
+        let right = self.length(a);
+        let mid = shown.time(right, right / 2.0);
+        let (stacks, changes) = match a {
+            Axis::Panel => (&mut self.panel_stacks, &mut self.panel_stacks_gen),
+            Axis::Table => (&mut self.table_stacks, &mut self.table_stacks_gen),
+        };
+        for r in rows.iter().filter(|r| r.open != open) {
+            let key = (r.level, r.start as i64);
+            if !stacks.remove(&key) {
+                stacks.insert(key);
+            }
+            if !open {
+                stacks.retain(|&(l, t)| !((l as u8) < (level as u8) && holds(r, t as f64)));
+            }
+        }
+        *changes += 1;
+        if !open {
+            self.stack_trail
+                .retain(|t| !(t.0 == a && (t.1.0 as u8) <= (level as u8)));
+        }
+        let new = self.slots_for(a, base);
+        let r = self.ruler_mut(a);
+        r.settle(now);
+        let pan = r.pan;
+        // The slot in the middle keeps its place, or the one it went into.
+        if let (Some(from), Some(to)) = (old.row_of(mid).copied(), new.row_of(mid).copied()) {
+            let (i, j) = (old.place_of(&from), new.place_of(&to));
+            r.pan += (j as f64 - i as f64) * r.slot as f64;
+        }
+        r.shift = Some(Shift {
+            from: Some(old),
+            pan,
+            morph: Chrono {
+                open: true,
+                from: 0.0,
+                start: now,
+                over: MORPH,
+            },
+        });
+        let (lo, hi) = self.pan_bounds(a);
+        let r = self.ruler_mut(a);
+        r.pan = r.pan.clamp(lo, hi);
+        self.chrono_more(a, cx);
+        self.unhover();
+        cx.notify();
+    }
+
+    /// Glides axis `a`'s ruler to its newest end, or to its oldest: then
+    /// the trees' history loads to its first commit, the ruler following
+    /// each page in, until a pan or a scroll takes over.
+    pub(super) fn seek_end(&mut self, a: Axis, oldest: bool, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        let (lo, hi) = self.pan_bounds(a);
+        let r = self.ruler_mut(a);
+        r.glide_from(now, MORPH);
+        r.pivot = None;
+        r.pan = if oldest { hi } else { lo };
+        self.seek_oldest = None;
+        if oldest {
+            let more: Vec<PathBuf> = self
+                .ruled(a)
+                .into_iter()
+                .filter(|(_, g)| !g.end)
+                .map(|(p, _)| p.clone())
+                .collect();
+            if !more.is_empty() {
+                self.seek_oldest = Some(a);
+            }
+            for p in more {
+                self.load_more(&p, cx);
+            }
+        }
         self.unhover();
         cx.notify();
     }
 
     /// Pans the ruler by `dx` px into the past, gliding (the wheel).
-    pub(super) fn pan_by(&mut self, dx: f32, cx: &mut Context<Self>) {
+    pub(super) fn pan_by(&mut self, a: Axis, dx: f32, cx: &mut Context<Self>) {
+        self.seek_oldest = None;
         let now = Instant::now();
-        self.ruler.glide_from(now, ZOOM_GLIDE);
-        let (lo, hi) = self.pan_bounds();
-        self.ruler.pan = (self.ruler.pan + dx as f64).clamp(lo, hi);
-        self.chrono_more(cx);
+        let (lo, hi) = self.pan_bounds(a);
+        let r = self.ruler_mut(a);
+        r.glide_from(now, ZOOM_GLIDE);
+        r.pan = (r.pan + dx as f64).clamp(lo, hi);
+        self.chrono_more(a, cx);
         self.unhover();
         cx.notify();
     }
 
-    /// Loads older history for open rows whose loaded commits end within
+    /// Loads older history for ruled trees whose loaded commits end within
     /// reach of the strip's left end.
-    fn chrono_more(&mut self, cx: &mut Context<Self>) {
-        let (s, _) = self.scale(Instant::now());
-        let width = self.chrono_width;
+    fn chrono_more(&mut self, a: Axis, cx: &mut Context<Self>) {
+        let (s, _) = self.scale_on(a, Instant::now());
+        let width = self.length(a);
         let more: Vec<PathBuf> = self
-            .chrono
-            .iter()
-            .filter(|(_, c)| c.open)
-            .filter_map(|(p, _)| {
-                let g = self.slots.get(p)?.graph.as_deref()?;
+            .ruled(a)
+            .into_iter()
+            .filter_map(|(p, g)| {
                 let oldest = g.commits.last()?.time as f64;
                 // In strip units: the right end at `width`.
                 (!g.end && s.x(width, oldest) > -PRELOAD).then(|| p.clone())
@@ -887,6 +1381,7 @@ impl Timelines {
 
     /// A press on an open row at `x`.
     pub(super) fn chrono_press(&mut self, path: &Path, x: f32) {
+        self.chrono_dragged = false;
         self.chrono_press = Some(Press {
             path: path.to_path_buf(),
             x,
@@ -906,13 +1401,21 @@ impl Timelines {
         }
         press.moved = true;
         let pan = press.pan + (x - press.x) as f64;
-        self.pan_to(pan, cx);
+        self.pan_to(Axis::Panel, pan, cx);
         true
     }
 
     /// The button went up: whether the press was a click (it didn't drag).
     pub(super) fn chrono_release(&mut self) -> Option<bool> {
-        self.chrono_press.take().map(|p| !p.moved)
+        let p = self.chrono_press.take()?;
+        self.chrono_dragged = p.moved;
+        Some(!p.moved)
+    }
+
+    /// Whether the press going up now dragged the ruler: then it is no
+    /// click on what it went down on.
+    pub(super) fn chrono_was_drag(&self) -> bool {
+        self.chrono_dragging() || self.chrono_dragged
     }
 
     pub(super) fn chrono_dragging(&self) -> bool {
@@ -920,25 +1423,854 @@ impl Timelines {
     }
 }
 
-/// Spans the zoom settles on, seconds: the strip showing a day, a week or
-/// a year.
-const SNAPS: [f32; 3] = [86_400.0, 7.0 * 86_400.0, 365.25 * 86_400.0];
-/// How near a snap a zoom has to land to settle on it, as a ratio.
-const SNAP_NEAR: f32 = 1.15;
+/// Logical px down from the table's top where its time starts: under the
+/// columns' headers, where the newest commit sits unpanned.
+pub const TABLE_HEAD: f32 = 92.0;
+/// The table's time ruler's width, logical px.
+pub const TABLE_RULER: f32 = 112.0;
 
-/// Where a zoom from `from` to `to` seconds per px settles, on a strip
-/// whose ruler shows `room` px: on a day, a week or a year across it when
-/// it passes one or lands near one, unless it starts there (the next
-/// step goes on past it).
-fn snap(from: f32, to: f32, room: f32) -> f32 {
-    let (lo, hi) = (from.min(to), from.max(to));
-    SNAPS
-        .iter()
-        .map(|span| span / room)
-        .filter(|&at| (from / at).ln().abs() > 1e-3)
-        .filter(|&at| (lo..=hi).contains(&at) || (to / at).ln().abs() < SNAP_NEAR.ln())
-        .min_by(|a, b| (to / a).ln().abs().total_cmp(&(to / b).ln().abs()))
-        .unwrap_or(to)
+/// Where `time` sits down the table laid out on `s`, logical px from the
+/// table's top, the ruler `len` px long under [`TABLE_HEAD`]: newest at
+/// the top. Its length cancels out unless the ruler is laid out side by
+/// side from its other end, so a column needs no more than the ruler.
+pub(super) fn table_y(s: &Scale, len: f32, time: f64) -> f32 {
+    TABLE_HEAD + len - s.x(len, time)
+}
+
+/// The time at `y` px down the table: [`table_y`]'s inverse.
+pub(super) fn table_time(s: &Scale, len: f32, y: f32) -> f64 {
+    s.time(len, TABLE_HEAD + len - y)
+}
+
+impl Timelines {
+    /// How far the table is laid out in time at `now`, 0 in rows to 1 in
+    /// time, and whether it is on its way.
+    pub fn table_shown(&self, now: Instant) -> (f32, bool) {
+        self.table_chrono.shown(now)
+    }
+
+    /// Whether the table is laid out in time, or on its way there.
+    pub fn table_on(&self) -> bool {
+        self.table_chrono.open
+    }
+
+    /// Whether the table is to be laid out in time: on, or turned back
+    /// into rows by the flip until the window opens again.
+    pub fn table_chosen(&self) -> bool {
+        self.table_chrono.open || self.table_parked
+    }
+
+    /// Lays the table out in time, or back in rows: the top bar's button.
+    pub fn toggle_table(&mut self, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        let from = self.table_chrono.linear(now);
+        let open = !self.table_chrono.open;
+        self.table_chrono = Chrono {
+            open,
+            from,
+            start: now,
+            over: MORPH,
+        };
+        self.table_parked = false;
+        // Open rows push the rows under them down, which time can't: they
+        // close as the table turns, either way.
+        self.close_all(MORPH, cx);
+        if open && from <= 0.0 {
+            self.fit_table();
+        }
+        self.chrono_more(Axis::Table, cx);
+        self.unhover();
+        cx.notify();
+    }
+
+    /// Sets the table's ruler as it turns on: its newest commit at the
+    /// top, zoomed so that a column of the usual pace shows about as many
+    /// commits as it did in rows.
+    fn fit_table(&mut self) {
+        let len = if self.table_len > 0.0 {
+            self.table_len
+        } else {
+            600.0
+        };
+        let room = (len - 2.0 * PAD).max(STEP);
+        let fit = ((room / super::column::ROW) as usize).max(2);
+        let mut top = None::<i64>;
+        let mut spps: Vec<f32> = Vec::new();
+        for (_, g) in self.ruled(Axis::Table) {
+            let Some(n) = newest(g) else { continue };
+            top = Some(top.map_or(n, |t| t.max(n)));
+            let k = g.commits.len().min(fit);
+            if k < 2 {
+                continue;
+            }
+            let oldest = g.commits[..k].iter().map(|c| c.time).min().unwrap_or(n);
+            spps.push((n - oldest).max(60) as f32 / room);
+        }
+        let Some(top) = top else { return };
+        spps.sort_by(f32::total_cmp);
+        let r = &mut self.table_ruler;
+        let spp = spps.get(spps.len() / 2).copied().unwrap_or(r.spp);
+        *r = Ruler {
+            spp: spp.clamp(r.min_spp(), MAX_SPP),
+            pan: 0.0,
+            anchor: top as f64,
+            glide: None,
+            pivot: None,
+            shift: None,
+            ..r.clone()
+        };
+        self.table_pivot = None;
+    }
+
+    /// The table turns back into rows over `over` at most, as the flip
+    /// starts from them: true when it was in time. It turns back as the
+    /// window next opens.
+    pub fn close_table(&mut self, over: Duration) -> bool {
+        if !self.table_chrono.open {
+            return false;
+        }
+        let now = Instant::now();
+        self.table_parked = true;
+        self.table_chrono = Chrono {
+            open: false,
+            from: self.table_chrono.linear(now),
+            start: now,
+            over: over.min(MORPH),
+        };
+        true
+    }
+
+    /// The table, laid out in time, is in rows at once until the window
+    /// next opens: the flip that opens it starts from rows.
+    pub fn park_table(&mut self) {
+        if self.table_chrono.open {
+            self.table_parked = true;
+            self.table_chrono = Chrono::closed();
+        }
+    }
+
+    /// The table the flip turned into rows lays out in time again: as it
+    /// turned (`glide`), or at once.
+    pub fn resume_table(&mut self, glide: bool, cx: &mut Context<Self>) {
+        if !std::mem::take(&mut self.table_parked) {
+            return;
+        }
+        let now = Instant::now();
+        self.table_chrono = Chrono {
+            open: true,
+            from: if glide { 0.0 } else { 1.0 },
+            start: now,
+            over: MORPH,
+        };
+        self.table_lit = false;
+        self.chrono_more(Axis::Table, cx);
+        cx.notify();
+    }
+
+    /// The table's rows of stacks at `level` for `moments` (newest
+    /// first, all in the interval of the row over them), the open ones
+    /// followed by the rows of the level under them.
+    /// The stacks open on axis `a`'s ruler, and a count of their changes.
+    fn stacks_of(&self, a: Axis) -> (&HashSet<(Level, i64)>, u64) {
+        match a {
+            Axis::Panel => (&self.panel_stacks, self.panel_stacks_gen),
+            Axis::Table => (&self.table_stacks, self.table_stacks_gen),
+        }
+    }
+
+    /// Whether axis `a`'s stack `key` is open: the newest month starts
+    /// open, into its days, and a click on any stack turns it over.
+    fn is_open(&self, a: Axis, key: (Level, i64)) -> bool {
+        let newest = self
+            .ruled(a)
+            .iter()
+            .filter(|(_, g)| !g.commits.is_empty())
+            .map(|(_, g)| moment(g, 0))
+            .reduce(f64::max);
+        let first = newest
+            .is_some_and(|t| key == (Level::Month, Level::Month.start(t, local_offset()) as i64));
+        self.stacks_of(a).0.contains(&key) != first
+    }
+
+    fn stack_rows(
+        &self,
+        a: Axis,
+        level: Level,
+        moments: &[f64],
+        depth: u8,
+        offset: i64,
+        out: &mut Vec<SlotRow>,
+    ) {
+        let mut i = 0;
+        while i < moments.len() {
+            let start = level.start(moments[i], offset);
+            let mut j = i + 1;
+            while j < moments.len() && level.start(moments[j], offset) == start {
+                j += 1;
+            }
+            let open =
+                inner(level).is_some() && j - i > 1 && self.is_open(a, (level, start as i64));
+            out.push(SlotRow {
+                level,
+                start,
+                depth,
+                open,
+                count: j - i,
+            });
+            if let (true, Some(under)) = (open, inner(level)) {
+                self.stack_rows(a, under, &moments[i..j], depth + 1, offset, out);
+            }
+            i = j;
+        }
+    }
+
+    /// The row (the panel's slot) of stacks at `level` starting at `start`
+    /// on axis `a`'s ruler opens into the stacks under it, or closes: it
+    /// stays where it is, and those past it glide to make room, or close
+    /// up.
+    pub(super) fn toggle_stack(
+        &mut self,
+        a: Axis,
+        level: Level,
+        start: f64,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_stack_at(a, level, start, None, cx);
+    }
+
+    /// A click on `path`'s stack: opens it (or closes it) as
+    /// [`Timelines::toggle_stack`] does, around the commit on its top,
+    /// which stays where it was, on top of its finer stack.
+    pub(super) fn open_stack(
+        &mut self,
+        a: Axis,
+        path: &Path,
+        level: Level,
+        start: f64,
+        cx: &mut Context<Self>,
+    ) {
+        let focus = self.top_of(path, level, start);
+        if let Some((_, id, _)) = &focus {
+            self.chrono_focus = Some((id.clone(), Instant::now()));
+        }
+        self.toggle_stack_at(a, level, start, focus, cx);
+    }
+
+    /// Esc: closes the level last opened on axis `a` that is still open,
+    /// folding back onto the commit it was opened around. False when none
+    /// is.
+    pub(super) fn escape_level(&mut self, a: Axis, cx: &mut Context<Self>) -> bool {
+        if self.layout(a).is_none() {
+            return false;
+        }
+        let (s, _) = self.scale_on(a, Instant::now());
+        let Some(slots) = s.slots else {
+            return false;
+        };
+        let open = |key: &(Level, i64)| {
+            slots
+                .place
+                .get(&(key.0, (key.1 as f64).to_bits()))
+                .and_then(|&k| slots.rows.get(k))
+                .is_some_and(|r| r.open)
+        };
+        while let Some(&(axis, key, _)) = self.stack_trail.iter().rev().find(|t| t.0 == a) {
+            if open(&key) {
+                self.toggle_stack_at(a, key.0, key.1 as f64, None, cx);
+                return true;
+            }
+            self.stack_trail.retain(|t| !(t.0 == axis && t.1 == key));
+        }
+        // Else the deepest open row, the newest first.
+        let Some(r) = slots
+            .opened
+            .iter()
+            .map(|&o| slots.rows[o])
+            .max_by_key(|r| r.depth)
+        else {
+            return false;
+        };
+        self.toggle_stack_at(a, r.level, r.start, None, cx);
+        true
+    }
+
+    /// How strongly commit `id`'s card glows at `now`: the commit the
+    /// last stack opened around, fading over [`FOCUS_GLOW`].
+    pub(super) fn focus_glow(&self, id: &str, now: Instant) -> f32 {
+        match &self.chrono_focus {
+            Some((f, at)) if f == id => 1.0 - progress(*at, now, FOCUS_GLOW),
+            _ => 0.0,
+        }
+    }
+
+    /// Whether a card still glows.
+    pub(super) fn focus_moving(&self, now: Instant) -> bool {
+        self.chrono_focus
+            .as_ref()
+            .is_some_and(|(_, at)| now.saturating_duration_since(*at) < FOCUS_GLOW)
+    }
+
+    /// The commit on top of `path`'s stack in the interval `level` from
+    /// `start`, and when it was made.
+    fn top_of(&self, path: &Path, level: Level, start: f64) -> Option<(PathBuf, String, f64)> {
+        let row = SlotRow {
+            level,
+            start,
+            depth: 0,
+            open: false,
+            count: 0,
+        };
+        let g = self.slots.get(path)?.graph.as_deref()?;
+        let rows: Vec<usize> = (0..g.commits.len())
+            .filter(|&r| holds(&row, moment(g, r)))
+            .collect();
+        let lead = &g.commits[*rows.first()?].id;
+        let k = self
+            .chrono_pick
+            .get(lead)
+            .copied()
+            .unwrap_or(0)
+            .min(rows.len() - 1);
+        let c = rows[k];
+        Some((path.to_path_buf(), g.commits[c].id.clone(), moment(g, c)))
+    }
+
+    /// A double click on `path`'s stack in the interval `level` from
+    /// `start`: one that opens opens around its top commit; one that
+    /// doesn't (a single commit) folds the row holding it back, onto that
+    /// commit, and the next double click opens it again.
+    pub(super) fn stack_double(
+        &mut self,
+        a: Axis,
+        path: &Path,
+        level: Level,
+        start: f64,
+        cx: &mut Context<Self>,
+    ) {
+        let (s, _) = self.scale_on(a, Instant::now());
+        let Some(slots) = s.slots else {
+            return;
+        };
+        let Some(row) = slots
+            .place
+            .get(&(level, start.to_bits()))
+            .and_then(|&k| slots.rows.get(k))
+            .copied()
+        else {
+            return;
+        };
+        if row.opens() {
+            self.open_stack(a, path, level, start, cx);
+            return;
+        }
+        let parent = slots
+            .opened
+            .iter()
+            .map(|&o| slots.rows[o])
+            .filter(|p| p.depth < row.depth && holds(p, row.start))
+            .max_by_key(|p| p.depth);
+        if let Some(p) = parent {
+            let focus = self.top_of(path, level, start);
+            self.toggle_stack_at(a, p.level, p.start, focus, cx);
+        }
+    }
+
+    /// A double click on commit `row` of `path`'s tree, `x` px along its
+    /// strip: the row opens if it is closed, and side by side every stack
+    /// holding that commit opens, down to the level where it is alone, on
+    /// top of its stack, glowing, where the mouse is. In time, the ruler
+    /// puts it under the mouse.
+    pub(super) fn dive_to(
+        &mut self,
+        path: &Path,
+        row: usize,
+        x: f32,
+        width: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let now = Instant::now();
+        let Some(g) = self.slots.get(path).and_then(|s| s.graph.clone()) else {
+            return;
+        };
+        let Some(c) = g.commits.get(row) else {
+            return;
+        };
+        let (id, time) = (c.id.clone(), moment(&g, row));
+        // Its press ends here, not as a click or a drag.
+        self.chrono_press = None;
+        let (shown, _) = self.scale_on(Axis::Panel, now);
+        let (old, old_pan) = (shown.slots.clone(), self.ruler.pan);
+        if !self.chrono_open(path) {
+            self.toggle_chrono(path, width, cx);
+        } else {
+            self.chrono_width = width;
+        }
+        self.chrono_focus = Some((id.clone(), now));
+        let right = self.length(Axis::Panel);
+        let Some(base) = self.ruler.level else {
+            // In time: the commit comes under the mouse.
+            let r = &mut self.ruler;
+            r.glide_from(now, MORPH);
+            r.pivot = None;
+            r.pan = (x - (right - PAD)) as f64 + (r.anchor - time) / r.spp as f64;
+            let (lo, hi) = self.pan_bounds(Axis::Panel);
+            self.ruler.pan = self.ruler.pan.clamp(lo, hi);
+            self.chrono_more(Axis::Panel, cx);
+            cx.notify();
+            return;
+        };
+        // Each stack holding it opens, from the coarsest down, until it
+        // is alone in its slot.
+        let offset = local_offset();
+        let mut level = base;
+        loop {
+            let slots = self.slots_for(Axis::Panel, base);
+            let start = level.start(time, offset);
+            let Some(r) = slots
+                .place
+                .get(&(level, start.to_bits()))
+                .and_then(|&k| slots.rows.get(k))
+                .copied()
+            else {
+                break;
+            };
+            if !r.opens() {
+                break;
+            }
+            let key = (level, start as i64);
+            if !r.open {
+                if !self.panel_stacks.remove(&key) {
+                    self.panel_stacks.insert(key);
+                }
+                self.panel_stacks_gen += 1;
+            }
+            if !self
+                .stack_trail
+                .iter()
+                .any(|t| t.0 == Axis::Panel && t.1 == key)
+            {
+                self.stack_trail
+                    .push((Axis::Panel, key, Some((path.to_path_buf(), id.clone()))));
+            }
+            match inner(level) {
+                Some(l) => level = l,
+                None => break,
+            }
+        }
+        let new = self.slots_for(Axis::Panel, base);
+        let Some(&to) = new.row_of(time) else {
+            return;
+        };
+        // On top of its stack.
+        let rows: Vec<usize> = (0..g.commits.len())
+            .filter(|&r| holds(&to, moment(&g, r)))
+            .collect();
+        if let (Some(&lead), Some(k)) = (rows.first(), rows.iter().position(|&r| r == row)) {
+            self.chrono_pick.insert(g.commits[lead].id.clone(), k);
+        }
+        // Its slot under the mouse.
+        let r = &mut self.ruler;
+        r.settle(now);
+        let slot = r.slot;
+        r.pivot = None;
+        r.pan = (x - (right - slot / 2.0)) as f64 + slot as f64 * new.place_of(&to) as f64;
+        let (lo, hi) = self.pan_bounds(Axis::Panel);
+        self.ruler.pan = self.ruler.pan.clamp(lo, hi);
+        self.ruler.shift = Some(Shift {
+            from: old,
+            pan: old_pan,
+            morph: Chrono {
+                open: true,
+                from: 0.0,
+                start: now,
+                over: MORPH,
+            },
+        });
+        self.chrono_more(Axis::Panel, cx);
+        self.unhover();
+        cx.notify();
+    }
+
+    fn toggle_stack_at(
+        &mut self,
+        a: Axis,
+        level: Level,
+        start: f64,
+        focus: Option<(PathBuf, String, f64)>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(base) = self.ruler_of(a).level else {
+            return;
+        };
+        if inner(level).is_none() {
+            return;
+        }
+        let now = Instant::now();
+        let (shown, _) = self.scale_on(a, now);
+        let Some(old) = shown.slots.clone() else {
+            return;
+        };
+        let key = (level, start as i64);
+        let Some(row) = old
+            .place
+            .get(&(level, start.to_bits()))
+            .and_then(|&k| old.rows.get(k))
+            .copied()
+            .filter(SlotRow::opens)
+        else {
+            return;
+        };
+        // Opened around a commit, it is kept to fold back onto it; closed,
+        // it folds back onto the commit it was opened around, and what
+        // was opened inside it is forgotten.
+        let mut focus = focus;
+        if row.open {
+            if focus.is_none() {
+                focus = self
+                    .stack_trail
+                    .iter()
+                    .rev()
+                    .find(|t| t.0 == a && t.1 == key)
+                    .and_then(|t| {
+                        let (path, id) = t.2.clone()?;
+                        let g = self.slots.get(&path)?.graph.as_deref()?;
+                        let r = g.commits.iter().position(|c| c.id == id)?;
+                        Some((path, id, moment(g, r)))
+                    });
+            }
+            self.stack_trail.retain(|t| {
+                !(t.0 == a
+                    && (t.1 == key || ((t.1.0 as u8) < (level as u8) && holds(&row, t.1.1 as f64))))
+            });
+        } else {
+            self.stack_trail.push((
+                a,
+                key,
+                focus.as_ref().map(|(p, id, _)| (p.clone(), id.clone())),
+            ));
+        }
+        if row.open
+            && let Some((_, id, _)) = &focus
+        {
+            self.chrono_focus = Some((id.clone(), now));
+        }
+        let (stacks, changes) = match a {
+            Axis::Panel => (&mut self.panel_stacks, &mut self.panel_stacks_gen),
+            Axis::Table => (&mut self.table_stacks, &mut self.table_stacks_gen),
+        };
+        // The set holds the stacks not as they start: the newest month
+        // starts open.
+        if !stacks.remove(&key) {
+            stacks.insert(key);
+        }
+        if row.open {
+            // What was open inside it closes with it.
+            stacks.retain(|&(l, t)| !((l as u8) < (level as u8) && holds(&row, t as f64)));
+        }
+        *changes += 1;
+        let new = self.slots_for(a, base);
+        let r = self.ruler_mut(a);
+        let slot = r.slot;
+        r.settle(now);
+        let pan = r.pan;
+        // The commit it opens around (or folds back onto) stays exactly
+        // where it is: opening, the finer row that holds it takes the
+        // row's place; closing, the row takes the place of the finer one
+        // that held it.
+        let (from, to) = match focus.as_ref().map(|f| f.2) {
+            Some(time) if row.open => (old.row_of(time).copied().unwrap_or(row), row),
+            Some(time) => (row, new.row_of(time).copied().unwrap_or(row)),
+            None => (row, row),
+        };
+        if new.place.contains_key(&(to.level, to.start.to_bits())) {
+            let (i, j) = (old.place_of(&from), new.place_of(&to));
+            r.pan += (j as f64 - i as f64) * slot as f64;
+        }
+        // And that commit is on top of its stack.
+        if let Some((path, id, _)) = focus.filter(|_| from != to)
+            && let Some(g) = self.slots.get(&path).and_then(|s| s.graph.clone())
+        {
+            let rows: Vec<usize> = (0..g.commits.len())
+                .filter(|&r| holds(&to, moment(&g, r)))
+                .collect();
+            if let (Some(&lead), Some(k)) = (
+                rows.first(),
+                rows.iter().position(|&r| g.commits[r].id == id),
+            ) {
+                self.chrono_pick.insert(g.commits[lead].id.clone(), k);
+            }
+        }
+        let r = self.ruler_mut(a);
+        r.shift = Some(Shift {
+            from: Some(old),
+            pan,
+            morph: Chrono {
+                open: true,
+                from: 0.0,
+                start: now,
+                over: MORPH,
+            },
+        });
+        self.chrono_more(a, cx);
+        self.unhover();
+        cx.notify();
+    }
+
+    /// The row of stacks (the panel's slot) at `back` slots from the newest
+    /// end of axis `a`'s ruler, side by side.
+    pub(super) fn stack_back(&self, a: Axis, back: f64) -> Option<SlotRow> {
+        let (s, _) = self.scale_on(a, Instant::now());
+        let slots = s.slots.as_ref()?;
+        slots.row_at(back.round() as f32).copied()
+    }
+
+    /// The tops of the stacks `g` makes in a column side by side on
+    /// `slots`: one for each row it has commits in.
+    pub(super) fn stack_faces(&self, path: &Path, g: &RepoGraph, slots: &Arc<Slots>) -> Vec<Face> {
+        if slots.starts.is_empty() {
+            return Vec::new();
+        }
+        // Which commits each stack holds, newest first, kept until the
+        // slots or the history change: drawn every frame, read once.
+        let key = (
+            Arc::as_ptr(slots) as usize,
+            g.commits.len(),
+            g.commits.first().map_or(0, |c| c.time),
+        );
+        let cached = self
+            .stack_groups
+            .borrow()
+            .get(path)
+            .filter(|(k, _)| *k == key)
+            .map(|(_, v)| v.clone());
+        let groups = cached.unwrap_or_else(|| {
+            let mut groups: Vec<(usize, Vec<usize>)> = Vec::new();
+            let mut at: HashMap<usize, usize> = HashMap::new();
+            for r in 0..g.commits.len() {
+                let i = slots.index(moment(g, r));
+                match at.get(&i) {
+                    Some(&k) => groups[k].1.push(r),
+                    None => {
+                        at.insert(i, groups.len());
+                        groups.push((i, vec![r]));
+                    }
+                }
+            }
+            let oldest = g.commits.iter().map(|c| c.time).min();
+            let groups = Arc::new((groups, oldest));
+            self.stack_groups
+                .borrow_mut()
+                .insert(path.to_path_buf(), (key, groups.clone()));
+            groups
+        });
+        let (groups, oldest) = &*groups;
+        groups
+            .iter()
+            .map(|(i, rows)| {
+                let lead = &g.commits[rows[0]].id;
+                let k = self
+                    .chrono_pick
+                    .get(lead)
+                    .copied()
+                    .unwrap_or(0)
+                    .min(rows.len() - 1);
+                // Whole once its history is read past the row's start.
+                let start = slots.starts.get(*i).copied().unwrap_or(f64::MIN);
+                let whole = g.end || oldest.is_some_and(|o| (o as f64) < start);
+                Face {
+                    row: rows[k],
+                    count: rows.len(),
+                    whole,
+                }
+            })
+            .collect()
+    }
+
+    /// Ctrl+wheel on a column side by side: flips the stack at window y
+    /// `y` by `dy` px of wheel, a commit a notch.
+    pub(super) fn flip_stack(&mut self, path: &Path, y: Pixels, dy: f32, cx: &mut Context<Self>) {
+        let (Some(row), Some(level)) = (self.stack_at(f32::from(y)), self.table_ruler.level) else {
+            return;
+        };
+        let Some(g) = self.slots.get(path).and_then(|s| s.graph.clone()) else {
+            return;
+        };
+        let slots = self.slots_for(Axis::Table, level);
+        let rows: Vec<usize> = (0..g.commits.len())
+            .filter(|&r| slots.row_of(moment(&g, r)).is_some_and(|x| same(x, &row)))
+            .collect();
+        if rows.len() < 2 {
+            return;
+        }
+        let lead = g.commits[rows[0]].id.clone();
+        self.flip(&lead, rows.len(), dy, cx);
+    }
+
+    /// The table's row of stacks at window y `y`, side by side.
+    pub(super) fn stack_at(&self, y: f32) -> Option<SlotRow> {
+        let (s, _) = self.scale_on(Axis::Table, Instant::now());
+        let back = (y - self.table_at - TABLE_HEAD - s.slot / 2.0) as f64 + s.pan;
+        self.stack_back(Axis::Table, back / s.slot as f64)
+    }
+
+    /// The panel's slot of stacks whose words on the ruler are at `x` px
+    /// along its strips, side by side: they start at the slot's middle.
+    /// The deepest open slot whose shade on the panel's ruler covers
+    /// `x`, from the ruler's left: its head there closes it.
+    pub(super) fn band_at(&self, x: f32, depth: Option<u8>) -> Option<SlotRow> {
+        let (s, _) = self.scale_on(Axis::Panel, Instant::now());
+        let slots = s.slots.as_deref()?;
+        let (strip, half) = (self.chrono_width, SLOT / 2.0);
+        slots
+            .opened
+            .iter()
+            .filter_map(|&o| {
+                let newest = slots.rows.get(o + 1)?;
+                let oldest = slots.rows.get(slots.last_under(o))?;
+                let a = s.row_x(strip, oldest) - half;
+                let b = s.row_x(strip, newest) + half;
+                (x >= a && x <= b).then_some(slots.rows[o])
+            })
+            .filter(|r| depth.is_none_or(|d| r.depth == d))
+            .max_by_key(|r| r.depth)
+    }
+
+    /// The ids of the commits of `path`'s stack at window y `y`, side by
+    /// side, newest first.
+    pub(super) fn stack_ids(&self, path: &Path, y: f32) -> Option<Vec<String>> {
+        let row = self.stack_at(y)?;
+        let g = self.slots.get(path)?.graph.as_deref()?;
+        let ids: Vec<String> = (0..g.commits.len())
+            .filter(|&r| holds(&row, moment(g, r)))
+            .map(|r| g.commits[r].id.clone())
+            .collect();
+        (!ids.is_empty()).then_some(ids)
+    }
+
+    /// The table's row of stacks at window y `y`, side by side, when
+    /// `path`'s column has a stack in it.
+    pub(super) fn stack_here(&self, path: &Path, y: f32) -> Option<SlotRow> {
+        let row = self.stack_at(y)?;
+        let g = self.slots.get(path)?.graph.as_deref()?;
+        (0..g.commits.len())
+            .any(|r| holds(&row, moment(g, r)))
+            .then_some(row)
+    }
+
+    /// The ruler's strip coordinate at window y `y`, logical px.
+    fn table_x(&self, y: f32) -> f32 {
+        self.table_len - (y - self.table_at - TABLE_HEAD)
+    }
+
+    /// The wheel on the table's ruler, or Ctrl+wheel on a column: zooms
+    /// by `notches` (up zooms in) about the mouse at window y `y`, whose
+    /// time stays put.
+    pub fn table_zoom(&mut self, notches: f32, y: Pixels, cx: &mut Context<Self>) {
+        let len = self.table_len;
+        if len <= 0.0 {
+            return;
+        }
+        let x = self.table_x(f32::from(y)).clamp(0.0, len);
+        let (s, _) = self.scale_on(Axis::Table, Instant::now());
+        self.table_pivot = Some((s.time(len, x), Instant::now()));
+        self.zoom(Axis::Table, notches, x, len, cx);
+    }
+
+    /// The wheel on a column: every column scrolls `dy` px through time,
+    /// down into the past, gliding.
+    pub fn table_scroll(&mut self, dy: f32, cx: &mut Context<Self>) {
+        self.seek_oldest = None;
+        self.pan_by(Axis::Table, dy, cx);
+    }
+
+    /// A drag on a column: every column follows the mouse `dy` px down,
+    /// at once.
+    pub fn table_drag(&mut self, dy: f32, cx: &mut Context<Self>) {
+        self.seek_oldest = None;
+        let pan = self.table_ruler.pan - dy as f64;
+        self.pan_to(Axis::Table, pan, cx);
+    }
+
+    /// Back to the newest commits, gliding: a double click on the health
+    /// bar.
+    pub fn table_home(&mut self, cx: &mut Context<Self>) {
+        let (lo, hi) = self.pan_bounds(Axis::Table);
+        let r = &mut self.table_ruler;
+        r.glide_from(Instant::now(), MORPH);
+        r.pan = 0.0f64.clamp(lo, hi);
+        self.unhover();
+        cx.notify();
+    }
+
+    /// Where the table's ruler is in its window: its top, and how tall it
+    /// is, logical px.
+    /// What is at `x`, `y` px from the panel ruler's left and top, side by
+    /// side: a slot's dot on its lane (false), or an open slot's pill
+    /// (true), each a button.
+    pub(super) fn panel_ruler_hit(&self, x: f32, y: f32) -> Option<(SlotRow, bool)> {
+        self.layout(Axis::Panel)?;
+        // On a lane, not between two.
+        let lane = ((y - LANE_TOP) / LANE).round().max(0.0);
+        if (y - (LANE_TOP + lane * LANE)).abs() > PILL / 2.0 + 1.0 {
+            return None;
+        }
+        let lane = lane as u8;
+        // A closed row's pill, as the ruler draws it: over its slot.
+        let (s, _) = self.scale_on(Axis::Panel, Instant::now());
+        let slots = s.slots.as_deref()?;
+        let (strip, half) = (self.chrono_width, s.slot / 2.0);
+        let near = s.rows_near(slots, strip, x - s.slot, x + s.slot);
+        if let Some(r) = slots.rows[near].iter().find(|r| {
+            let mid = s.row_x(strip, r);
+            !r.open && r.opens() && r.depth == lane && (x - mid).abs() <= half - PILL_IN
+        }) {
+            return Some((*r, false));
+        }
+        self.band_at(x, Some(lane)).map(|r| (r, true))
+    }
+
+    /// What is at `x` px from the table ruler's left and window y `y`,
+    /// side by side: an open row's pill (true), or a row's dot (false).
+    pub(super) fn table_ruler_hit(&self, x: f32, y: f32) -> Option<(SlotRow, bool)> {
+        self.layout(Axis::Table)?;
+        if let Some(r) = self.table_band_at(x, y) {
+            return Some((r, true));
+        }
+        self.stack_at(y).filter(SlotRow::opens).map(|r| (r, false))
+    }
+
+    /// The open row of stacks whose band on the table's ruler is at `x` px
+    /// from the ruler's left and window y `y`: on its bar, or its name at
+    /// its head. A click there closes it.
+    pub(super) fn table_band_at(&self, x: f32, y: f32) -> Option<SlotRow> {
+        let (s, _) = self.scale_on(Axis::Table, Instant::now());
+        let slots = s.slots.as_deref()?;
+        let (len, half) = (self.table_len, s.slot / 2.0);
+        let y = y - self.table_at;
+        slots
+            .opened
+            .iter()
+            .filter_map(|&o| {
+                let r = slots.rows[o];
+                let newest = slots.rows.get(o + 1)?;
+                let oldest = slots.rows.get(slots.last_under(o))?;
+                let (top, bottom) = (s.row_y(len, newest) - half, s.row_y(len, oldest) + half);
+                if !(top..bottom).contains(&y) {
+                    return None;
+                }
+                let d = r.depth as f32;
+                let bar =
+                    (BAND_LEFT + d * BAND_INDENT..BAND_LEFT + (d + 1.0) * BAND_INDENT).contains(&x);
+                let name = (y - band_name_y(top, r.depth)).abs() < 8.0;
+                (bar || name).then_some(r)
+            })
+            .max_by_key(|r| r.depth)
+    }
+
+    pub(super) fn place_table(&mut self, top: f32, height: f32) {
+        self.table_at = top;
+        self.table_len = (height - TABLE_HEAD).max(0.0);
+    }
 }
 
 /// A card under an open row's tree: the commits it holds, newest first
@@ -1032,114 +2364,6 @@ impl Timelines {
             .map_or(0, |&k| k.min(gr.rows.len().saturating_sub(1)))
     }
 
-    /// How far `path`'s card led by `lead` is expanded at `now`, and
-    /// whether it is on its way.
-    pub(super) fn big_shown(&self, path: &Path, lead: &str, now: Instant) -> (f32, bool) {
-        match &self.chrono_big {
-            Some(b) if b.path == path && b.lead == lead => b.morph.shown(now),
-            _ => (0.0, false),
-        }
-    }
-
-    /// How far any card of `path`'s row is expanded at `now`.
-    pub(super) fn row_big(&self, path: &Path, now: Instant) -> f32 {
-        match &self.chrono_big {
-            Some(b) if b.path == path => b.morph.shown(now).0,
-            _ => 0.0,
-        }
-    }
-
-    /// Px `path`'s row grows by while its stack is open: enough for the
-    /// stack's list to show whole, up to `cap` px tall (then it scrolls).
-    pub(super) fn big_extra(&self, path: &Path, cap: f32) -> f32 {
-        let Some(b) = self.chrono_big.as_ref().filter(|b| b.path == path) else {
-            return 0.0;
-        };
-        let (e, _) = b.morph.shown(Instant::now());
-        // A deck takes all the room it may, so that nothing in it moves
-        // as it flips; a list, what it needs.
-        let h = if self.chrono_deck {
-            f32::MAX / 4.0
-        } else {
-            self.chrono_stacks.get(&b.lead).map_or(0.0, |s| s.1)
-        };
-        let whole = (h + STACK_HEAD + 2.0 * CARD_PAD).min(cap.max(CARD_H));
-        e * (whole - CARD_H).max(0.0)
-    }
-
-    /// Expands the card led by `lead` over its row, or shuts it.
-    pub(super) fn toggle_big(
-        &mut self,
-        path: &Path,
-        lead: &str,
-        (ids, left): (Vec<String>, f32),
-        others: Vec<(String, Vec<String>, f32)>,
-        cx: &mut Context<Self>,
-    ) {
-        let now = Instant::now();
-        let same = self
-            .chrono_big
-            .as_ref()
-            .is_some_and(|b| b.path == path && b.lead == lead);
-        match &mut self.chrono_big {
-            Some(b) if same => {
-                let l = b.morph.linear(now);
-                b.morph = Chrono {
-                    open: !b.morph.open,
-                    from: l,
-                    start: now,
-                    over: EXPAND,
-                };
-            }
-            _ => {
-                self.chrono_big = Some(Big {
-                    path: path.to_path_buf(),
-                    lead: lead.to_string(),
-                    morph: Chrono {
-                        open: true,
-                        from: 0.0,
-                        start: now,
-                        over: EXPAND,
-                    },
-                    ids,
-                    left,
-                    others,
-                });
-                self.chrono_stacks.clear();
-                self.chrono_glides.borrow_mut().clear();
-                self.chrono_focus = None;
-            }
-        }
-        cx.notify();
-    }
-
-    /// The expanded card of `path`'s row, if any, shuts: it shows only
-    /// while it is read. True when one did.
-    pub(super) fn shut_big(&mut self, path: &Path, cx: &mut Context<Self>) -> bool {
-        let now = Instant::now();
-        match &mut self.chrono_big {
-            Some(b) if b.morph.open && b.path == path => {
-                self.chrono_focus = None;
-                let l = b.morph.linear(now);
-                b.morph = Chrono {
-                    open: false,
-                    from: l,
-                    start: now,
-                    over: EXPAND,
-                };
-                cx.notify();
-                true
-            }
-            _ => false,
-        }
-    }
-
-    pub(super) fn big_moving(&self, now: Instant) -> bool {
-        self.chrono_big
-            .as_ref()
-            .is_some_and(|b| b.morph.shown(now).1)
-    }
-
     /// Puts the `k`th commit of the stack led by `lead` on top.
     pub(super) fn pick(&mut self, lead: &str, k: usize, cx: &mut Context<Self>) {
         if self.chrono_pick.get(lead).copied().unwrap_or(0) != k {
@@ -1150,7 +2374,7 @@ impl Timelines {
 
     /// Ctrl+wheel on a card: flips its stack by `dy` px of wheel, a
     /// commit a notch, newer up.
-    fn flip(&mut self, lead: &str, len: usize, dy: f32, cx: &mut Context<Self>) {
+    pub(super) fn flip(&mut self, lead: &str, len: usize, dy: f32, cx: &mut Context<Self>) {
         self.chrono_flip += dy;
         let steps = (self.chrono_flip / FLIP_NOTCH).trunc();
         if steps == 0.0 {
@@ -1166,10 +2390,10 @@ impl Timelines {
     }
 
     /// The cards under `path`'s open row: `top` px down the strip, at
-    /// `alpha`. Each shows one commit of its stack, flipped by Ctrl+wheel;
-    /// its ⤢ expands it over the row, `extra` px taller, to focus on that
-    /// stack: there the wheel scrolls a message too long for it, and
-    /// Ctrl+wheel still flips. A stack's count zooms in on it.
+    /// `alpha`. Side by side each is a deck (see [`Timelines::deck_card`]),
+    /// growing from a card's height as the layout changes; in time each
+    /// shows one commit of its stack, flipped by Ctrl+wheel, and a stack's
+    /// count zooms in on it. Also whether a deck glides.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn chrono_cards(
         &self,
@@ -1177,36 +2401,41 @@ impl Timelines {
         g: &RepoGraph,
         path: &Path,
         groups: &[Group],
-        (top, width, alpha, extra): (f32, f32, f32, f32),
+        (top, width, alpha): (f32, f32, f32),
         web: Option<&str>,
         colors: &Colors,
         p: &Palette,
-    ) -> Vec<AnyElement> {
-        let now = Instant::now();
-        let w0 = CARD_W - PLATE * PLATES;
-        let h0 = CARD_H - PLATE * PLATES;
-        let others = 1.0 - self.row_big(path, now);
+    ) -> (Vec<AnyElement>, bool) {
+        let w = CARD_W - PLATE * PLATES;
+        let h = CARD_H - PLATE * PLATES;
         let mut out = Vec::new();
-        let mut big = None;
-        // Grouped by day, week, month or year, a stack opens with its
-        // neighbours in view.
-        let neighbours: std::rc::Rc<Vec<(String, Vec<String>, f32)>> =
-            std::rc::Rc::new(if self.ruler.level.is_some_and(|l| l != Level::Each) {
-                groups
-                    .iter()
-                    .filter(|gr| gr.rows.len() > 1 && gr.left < width && gr.left + CARD_W > 0.0)
-                    .filter_map(|gr| {
-                        let ids: Vec<String> = gr
-                            .rows
-                            .iter()
-                            .filter_map(|&r| g.commits.get(r).map(|c| c.id.clone()))
-                            .collect();
-                        Some((ids.first()?.clone(), ids, gr.left))
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            });
+        let mut moving = false;
+        // Side by side, decks, as tall as the layout has come.
+        let (scale, _) = self.scale(Instant::now());
+        if self.ruler.level.is_some()
+            && let Some(slots) = scale.slots.clone()
+        {
+            let tall = CARD_H + (DECK_H - CARD_H) * scale.slotted();
+            for gr in groups {
+                if gr.left >= width || gr.left + CARD_W <= 0.0 || gr.rows.is_empty() {
+                    continue;
+                }
+                let slot = slots.row_of(moment(g, gr.rows[0])).copied();
+                let (deck, glides) = Self::deck_card(
+                    this,
+                    self,
+                    g,
+                    path,
+                    (&gr.rows, slot),
+                    (gr.left, top, tall, alpha),
+                    colors,
+                    p,
+                );
+                out.push(deck);
+                moving |= glides;
+            }
+            return (out, moving);
+        }
         for gr in groups {
             if gr.left >= width || gr.left + CARD_W <= 0.0 {
                 continue;
@@ -1218,11 +2447,7 @@ impl Timelines {
                 continue;
             };
             let (lead, id) = (lead.id.clone(), c.id.clone());
-            // Its stack opens in the panel's stack view, not here.
-            let (e, expanded) = (0.0, false);
-            let Some(mut lines) = self.commit_card(g, row, path, colors, p, true) else {
-                continue;
-            };
+            let mut lines = self.short_card(g, row, path, colors, p, 2);
             if let Some(web) = web {
                 let url = format!("{web}/commit/{id}");
                 let words = if web.contains("github.com") {
@@ -1245,32 +2470,13 @@ impl Timelines {
                         .into_any_element(),
                 );
             }
-            let neighbours = neighbours.clone();
-            // Expanded, it grows from its place over the whole row and
-            // down to its whole message.
-            let left = gr.left * (1.0 - e);
-            let w = w0 + (width - w0) * e;
-            let h = h0 + if expanded { extra } else { 0.0 };
-            let (scroll, natural) = self.chrono_cards.get(&id).copied().unwrap_or_default();
+            let left = gr.left;
+            let (_, natural) = self.chrono_cards.get(&id).copied().unwrap_or_default();
             let max = (natural - (h - 2.0 * CARD_PAD)).max(0.0);
-            // Only an expanded card scrolls its message.
-            let scroll = if expanded { scroll.min(max) } else { 0.0 };
+            let scroll = 0.0;
             let n = gr.rows.len();
-            let (measure, scroller, zoomer, expander) =
-                (this.clone(), this.clone(), this.clone(), this.clone());
-            let (measured_id, scrolled_id, flip_lead, big_lead, big_path) = (
-                id.clone(),
-                id.clone(),
-                lead.clone(),
-                lead.clone(),
-                path.to_path_buf(),
-            );
-            let stack_ids: Vec<String> = gr
-                .rows
-                .iter()
-                .filter_map(|&r| g.commits.get(r).map(|c| c.id.clone()))
-                .collect();
-            let stack_left = gr.left;
+            let (measure, scroller, zoomer) = (this.clone(), this.clone(), this.clone());
+            let (measured_id, flip_lead) = (id.clone(), lead.clone());
             let attach = gr.attach;
             // The plates behind a stack, farthest first.
             let plates = (1..=(n - 1).min(PLATES as usize)).rev().map(|k| {
@@ -1330,7 +2536,7 @@ impl Timelines {
             )
             .absolute()
             .inset_0();
-            // Its corner: a stack's expand button, and its place in it.
+            // Its corner: its place in its stack.
             let corner = div()
                 .absolute()
                 .top(px(4.0))
@@ -1339,40 +2545,6 @@ impl Timelines {
                 .flex_col()
                 .items_end()
                 .gap_1()
-                .when(n > 1 || expanded, |d| {
-                    d.child(
-                        div()
-                            .id(ElementId::Name(format!("chrono-big-{lead}").into()))
-                            .size(px(16.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded_sm()
-                            .text_xs()
-                            .text_color(p.muted)
-                            .cursor_pointer()
-                            .hover(|d| d.bg(p.hover).text_color(p.text))
-                            .child(if expanded { "✕" } else { "⤢" })
-                            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-                                cx.stop_propagation()
-                            })
-                            .on_click(move |_, _, cx| {
-                                expander.update(cx, |t, cx| {
-                                    t.toggle_big(
-                                        &big_path,
-                                        &big_lead,
-                                        (stack_ids.clone(), stack_left),
-                                        neighbours
-                                            .iter()
-                                            .filter(|(l, _, _)| *l != big_lead)
-                                            .cloned()
-                                            .collect(),
-                                        cx,
-                                    )
-                                });
-                            }),
-                    )
-                })
                 .when(n > 1, |d| {
                     d.child(
                         div()
@@ -1388,7 +2560,9 @@ impl Timelines {
                                 cx.stop_propagation()
                             })
                             .on_click(move |_, _, cx| {
-                                zoomer.update(cx, |t, cx| t.zoom(3.0, attach, width, cx));
+                                zoomer.update(cx, |t, cx| {
+                                    t.zoom(Axis::Panel, 3.0, attach, width, cx)
+                                });
                             }),
                     )
                 });
@@ -1401,36 +2575,15 @@ impl Timelines {
                 .h(px(h))
                 .rounded_md()
                 .border_1()
-                .border_color(if expanded {
-                    colors.trunk.opacity(0.6)
-                } else {
-                    p.border
-                })
+                .border_color(p.border)
                 .bg(p.bg)
                 .overflow_hidden()
-                // Expanded, a press on it is for it: the row's drag and
-                // the press that shuts it are past it.
-                .when(expanded, |d| {
-                    d.on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                })
                 .on_scroll_wheel(move |ev: &ScrollWheelEvent, _, cx: &mut App| {
                     let d = f32::from(ev.delta.pixel_delta(px(FLIP_NOTCH)).y);
                     if ev.modifiers.control {
                         // Flips through the stack.
                         cx.stop_propagation();
                         scroller.update(cx, |t, cx| t.flip(&flip_lead, n, d, cx));
-                    } else if expanded && max > 0.5 {
-                        // Expanded and still too long, the wheel reads on
-                        // down its message.
-                        cx.stop_propagation();
-                        scroller.update(cx, |t, cx| {
-                            let entry = t.chrono_cards.entry(scrolled_id.clone()).or_default();
-                            let to = (entry.0 - d).clamp(0.0, max);
-                            if (to - entry.0).abs() > 0.01 {
-                                entry.0 = to;
-                                cx.notify();
-                            }
-                        });
                     }
                 })
                 .child(content)
@@ -1442,19 +2595,13 @@ impl Timelines {
                 .top(px(top))
                 .w(px(w + PLATE * PLATES))
                 .h(px(h + PLATE * PLATES))
-                .opacity(alpha * if expanded { 1.0 } else { others })
+                .opacity(alpha)
                 .children(plates)
                 .child(card)
                 .into_any_element();
-            // The expanded one over the rest.
-            if expanded {
-                big = Some(el);
-            } else {
-                out.push(el);
-            }
+            out.push(el);
         }
-        out.extend(big);
-        out
+        (out, moving)
     }
 
     /// The cards' commits' messages and line stats, asked for once.
@@ -1466,25 +2613,16 @@ impl Timelines {
     }
 }
 
-/// A card expanded over its row: whose row, the newest commit of its
-/// stack (which names it), and its growing or shrinking.
-pub(super) struct Big {
-    path: PathBuf,
-    lead: String,
-    morph: Chrono,
-    /// The stack's commits, newest first, and its card's left edge, px
-    /// from the strip's left end: where the stack opens.
-    ids: Vec<String>,
-    left: f32,
-    /// Its neighbours' stacks, open beside it: each one's newest commit's
-    /// id, its commits and its card's left edge.
-    others: Vec<(String, Vec<String>, f32)>,
-}
-
 /// A commit's lines added and removed as `n` blocks `size` px square, as
 /// GitHub shows them: green for added, red for removed, grey for the rest
 /// of a small change.
-fn diff_blocks(stat: Option<Stat>, n: u32, size: f32, colors: &Colors, p: &Palette) -> AnyElement {
+pub(super) fn diff_blocks(
+    stat: Option<Stat>,
+    n: u32,
+    size: f32,
+    colors: &Colors,
+    p: &Palette,
+) -> AnyElement {
     let (green, red) = match stat {
         Some(s) if s.added + s.removed > 0 => {
             let total = s.added + s.removed;
@@ -1518,34 +2656,30 @@ const STACK_HEAD: f32 = 26.0;
 const STACK_LINE: f32 = 22.0;
 
 impl Timelines {
-    /// One stack's column in the panel's stack view, newest first: as a
-    /// deck, the commit picked in a frame that stands still, the rest a
-    /// line each, the wheel flipping it; as a list, every commit open,
-    /// the wheel flipping and Ctrl+wheel scrolling. A click on a line
-    /// picks it; ✕ or a click beside the columns shuts the view.
-    /// It is `lead`'s stack, its commits `ids`, at `left` px along the
-    /// strip; the one the view was opened on has its mode and its close.
-    /// Also whether its deck glides.
+    /// A stack's card side by side, as a deck: its slot's name and how
+    /// many commits it holds, where in the slot each was made, then the
+    /// picked commit open in a frame of fixed height, the three newer
+    /// commits' lines over it and the older ones' under it, fading away
+    /// from it. Ctrl+wheel flips it, a click on a line picks that commit,
+    /// and a click anywhere else on it (not a drag) opens its slot into
+    /// the slots under it, right in the timeline. Also whether its deck
+    /// glides.
     #[allow(clippy::too_many_arguments)]
-    fn stack_column(
+    fn deck_card(
         this: &Entity<Timelines>,
         t: &Timelines,
         g: &RepoGraph,
         path: &Path,
-        (lead, ids, left): (&str, &[String], f32),
-        (e, main): (f32, bool),
-        title: String,
+        (rows, slot): (&[usize], Option<SlotRow>),
+        (left, top, h, alpha): (f32, f32, f32, f32),
         colors: &Colors,
         p: &Palette,
     ) -> (AnyElement, bool) {
-        let rows: Vec<usize> = ids
-            .iter()
-            .filter_map(|id| g.commits.iter().position(|c| &c.id == id))
-            .collect();
         let n = rows.len();
+        let lead = g.commits[rows[0]].id.clone();
         let pick = t
             .chrono_pick
-            .get(lead)
+            .get(&lead)
             .copied()
             .unwrap_or(0)
             .min(n.saturating_sub(1));
@@ -1553,7 +2687,6 @@ impl Timelines {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs() as i64);
         let web = g.info.web.clone();
-        let deck = t.chrono_deck;
         // The stack's biggest change, which each one's size is set beside.
         let biggest = rows
             .iter()
@@ -1565,11 +2698,8 @@ impl Timelines {
         for (k, &row) in rows.iter().enumerate() {
             let c = &g.commits[row];
             let color = colors.node(g, row);
-            // As a deck only the picked commit is open; as a list, all.
-            if k == pick || !deck {
-                let mut lines = t
-                    .commit_card(g, row, path, colors, p, true)
-                    .unwrap_or_default();
+            if k == pick {
+                let mut lines = t.short_card(g, row, path, colors, p, 3);
                 if let Some(web) = &web {
                     let url = format!("{web}/commit/{}", c.id);
                     lines.push(
@@ -1577,11 +2707,14 @@ impl Timelines {
                             .flex()
                             .child(
                                 div()
-                                    .id(ElementId::Name(format!("stack-web-{}", c.id).into()))
+                                    .id(ElementId::Name(format!("deck-web-{}", c.id).into()))
                                     .text_color(colors.trunk)
                                     .cursor_pointer()
                                     .hover(|d| d.underline())
-                                    .on_click(move |_, _, cx| cx.open_url(&url))
+                                    .on_click(move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        cx.open_url(&url);
+                                    })
                                     .child(if web.contains("github.com") {
                                         "Open on GitHub ↗"
                                     } else {
@@ -1632,38 +2765,26 @@ impl Timelines {
                             ),
                         )
                     });
-                let card = div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .p(px(CARD_PAD))
-                    .child(graphic)
-                    .children(lines);
-                // In a deck its frame draws its edge; in a list, it does.
-                items.push(if deck {
-                    card.into_any_element()
-                } else {
-                    card.rounded_md()
-                        .border_1()
-                        .border_color(if k == pick {
-                            color.opacity(0.7)
-                        } else {
-                            p.border
-                        })
-                        .bg(p.bg)
-                        .when(k == pick, |d| d.shadow_md())
-                        .into_any_element()
-                });
-            } else {
-                let picker = this.clone();
-                let lead = lead.to_string();
-                // Set back behind the front card: further and fainter the
-                // farther it is from it, its header still readable.
-                let far = (k as i64 - pick as i64).unsigned_abs() as f32;
-                let (inset, fade) = ((far * 4.0).min(16.0), (1.0 - 0.14 * far).max(0.4));
                 items.push(
                     div()
-                        .id(ElementId::Name(format!("stack-line-{}", c.id).into()))
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .p(px(CARD_PAD))
+                        .child(graphic)
+                        .children(lines)
+                        .into_any_element(),
+                );
+            } else {
+                let picker = this.clone();
+                let lead = lead.clone();
+                // Set back behind the frame: further in and fainter the
+                // farther it is from it, its words still readable.
+                let far = (k as i64 - pick as i64).unsigned_abs() as f32;
+                let (inset, fade) = ((far * 4.0).min(16.0), (1.0 - 0.18 * far).max(0.35));
+                items.push(
+                    div()
+                        .id(ElementId::Name(format!("deck-line-{}", c.id).into()))
                         .h(px(STACK_LINE))
                         .mx(px(inset))
                         .flex()
@@ -1698,19 +2819,17 @@ impl Timelines {
                                 .child(crate::history::ago(unix_now, c.time)),
                         )
                         .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
                             picker.update(cx, |t, cx| {
-                                t.chrono_pick.insert(lead.clone(), k);
-                                cx.notify();
+                                if !t.chrono_was_drag() {
+                                    t.pick(&lead, k, cx);
+                                }
                             });
                         })
                         .into_any_element(),
                 );
             }
         }
-        let scroll = t.chrono_stacks.get(lead).map_or(0.0, |s| s.0);
-        let (measure, scroller, closer, moder) =
-            (this.clone(), this.clone(), this.clone(), this.clone());
-        let (want_path, want_rows, measured) = (path.to_path_buf(), rows.clone(), lead.to_string());
         // Where in time each of its commits is, between its oldest and its
         // newest: the one picked lit.
         let times: Vec<(i64, Hsla)> = rows
@@ -1747,50 +2866,22 @@ impl Timelines {
                 }
             },
         )
-        .h(px(12.0))
+        .h(px(DECK_SPAN - 4.0))
         .w_full();
-        let (lead, len) = (lead.to_string(), n);
-        let left = left.max(0.0);
-        let mut moving = false;
-        let body = if deck {
-            let (body, glides) =
-                Self::deck((this, t), (path, &lead), (&rows, pick), items, colors, p);
-            moving = glides;
-            body
-        } else {
-            let list = div()
-                .absolute()
-                .left_0()
-                .right_0()
-                .top(px(-scroll))
-                .flex()
-                .flex_col()
-                .gap_1()
-                .children(items)
-                .child(
-                    canvas(
-                        move |bounds, _, cx| {
-                            let h = f32::from(bounds.size.height);
-                            measure.update(cx, |t, cx| {
-                                t.want_cards(&want_path, &want_rows, cx);
-                                let s = t.chrono_stacks.entry(measured.clone()).or_default();
-                                if (s.1 - h).abs() > 0.5 {
-                                    s.1 = h;
-                                    cx.notify();
-                                }
-                            });
-                        },
-                        |_, _, _, _| {},
-                    )
-                    .absolute()
-                    .inset_0(),
-                );
-            div()
-                .relative()
-                .flex_1()
-                .overflow_hidden()
-                .child(list)
-                .into_any_element()
+        let (body, moving) = Self::deck((this, t), (path, &lead), (rows, pick), items, colors, p);
+        // Named by its slot; one that opens says so.
+        let offset = local_offset();
+        let opens = slot.filter(SlotRow::opens);
+        let title = match slot {
+            Some(r) => {
+                let (words, _, span) = slot_words(r.level, r.start, offset);
+                if span.is_empty() {
+                    words
+                } else {
+                    format!("{words} · {span}")
+                }
+            }
+            None => String::new(),
         };
         let head = div()
             .h(px(STACK_HEAD))
@@ -1800,102 +2891,79 @@ impl Timelines {
             .px(px(CARD_PAD))
             .text_xs()
             .text_color(p.muted)
-            .child(div().flex_1().child(format!(
-                "{title} · {n} commit{}",
-                if n == 1 { "" } else { "s" }
-            )))
-            .when(main, |d| d.child(
+            .child(
                 div()
-                    .id("stack-mode")
-                    .px_1()
-                    .h(px(18.0))
-                    .flex()
-                    .items_center()
-                    .rounded_sm()
-                    .cursor_pointer()
-                    .hover(|d| d.bg(p.hover).text_color(p.text))
-                    .child(if deck { "Deck" } else { "List" })
-                    .tooltip(crate::view::tip(
-                        vec![("A deck: the picked commit in front. A list: every commit open, scrolled".to_string(), p.text)],
-                        p,
-                    ))
-                    .on_click(move |_, _, cx| {
-                        moder.update(cx, |t, cx| {
-                            t.chrono_deck = !t.chrono_deck;
-                            cx.notify();
-                        });
-                    }),
-            ))
-            .when(main, |d| d.child(
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .child(title),
+            )
+            .child(
                 div()
-                    .id("stack-close")
-                    .size(px(18.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded_sm()
-                    .cursor_pointer()
-                    .hover(|d| d.bg(p.hover).text_color(p.text))
-                    .child("✕")
-                    .on_click(move |_, _, cx| {
-                        closer.update(cx, |t, cx| t.shut_any_big(cx));
-                    }),
-            ));
-        let column = div()
-            .id(ElementId::Name(format!("stack-column-{lead}").into()))
+                    .flex_none()
+                    .child(format!("{n} commit{}", if n == 1 { "" } else { "s" })),
+            )
+            .when(opens.is_some(), |d| d.child(div().flex_none().child("▸")));
+        let (opener, scroller, flip_lead) = (this.clone(), this.clone(), lead.clone());
+        let (maxer, max_path) = (this.clone(), path.to_path_buf());
+        let open_path = path.to_path_buf();
+        let ids: Vec<String> = rows.iter().map(|&r| g.commits[r].id.clone()).collect();
+        let card = div()
+            .id(ElementId::Name(format!("deck-{lead}").into()))
             .absolute()
             .left(px(left))
-            .top(px(CARD_PAD + (1.0 - e) * 12.0))
-            .bottom(px(CARD_PAD))
+            .top(px(top))
             .w(px(CARD_W))
+            .h(px(h))
             .flex()
             .flex_col()
-            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_scroll_wheel(move |ev: &ScrollWheelEvent, window, cx: &mut App| {
+            .pb(px(CARD_PAD))
+            .rounded_md()
+            .border_1()
+            .border_color(p.border)
+            .bg(p.surface)
+            .overflow_hidden()
+            .opacity(alpha)
+            .when(opens.is_some(), |d| d.cursor_pointer())
+            .on_scroll_wheel(move |ev: &ScrollWheelEvent, _, cx: &mut App| {
+                // Ctrl+wheel flips the deck; the plain wheel is the panel's.
+                if ev.modifiers.control {
+                    cx.stop_propagation();
+                    let d = f32::from(ev.delta.pixel_delta(px(FLIP_NOTCH)).y);
+                    scroller.update(cx, |t, cx| t.flip(&flip_lead, n, d, cx));
+                }
+            })
+            // A right click opens its top commit whole, over the strip.
+            .on_mouse_down(gpui::MouseButton::Right, move |_, _, cx| {
                 cx.stop_propagation();
-                let d = f32::from(ev.delta.pixel_delta(px(FLIP_NOTCH)).y);
-                scroller.update(cx, |t, cx| {
-                    // The wheel flips the stack under it, the picked commit
-                    // kept in sight; with Ctrl it scrolls the column.
-                    if t.chrono_deck {
-                        // A deck stands still but for its frame's content:
-                        // there is nothing to scroll.
-                        t.flip(&lead, len, d, cx);
-                    } else if !ev.modifiers.control {
-                        t.flip(&lead, len, d, cx);
-                        let k = t.chrono_pick.get(&lead).copied().unwrap_or(0) as f32;
-                        // About where it is down the list.
-                        let h = t.chrono_stacks.get(&lead).map_or(0.0, |s| s.1);
-                        let top = h * k / len.max(1) as f32;
-                        let view = f32::from(window.viewport_size().height) * 0.5;
-                        let s = t.chrono_stacks.entry(lead.clone()).or_default();
-                        if top < s.0 || top > s.0 + view {
-                            s.0 = (top - STACK_LINE).max(0.0);
-                        }
-                    } else {
-                        let s = t.chrono_stacks.entry(lead.clone()).or_default();
-                        let most = (s.1 - STACK_LINE * 2.0).max(0.0);
-                        s.0 = (s.0 - d).clamp(0.0, most);
-                    }
-                    cx.notify();
+                maxer.update(cx, |t, cx| t.toggle_maxed(&max_path, ids.clone(), cx));
+            })
+            // A double click opens its slot, around the commit on top.
+            .on_mouse_down(gpui::MouseButton::Left, move |e, _, cx| {
+                let Some(r) = slot.filter(|_| e.click_count >= 2) else {
+                    return;
+                };
+                cx.stop_propagation();
+                opener.update(cx, |t, cx| {
+                    t.stack_double(Axis::Panel, &open_path, r.level, r.start, cx);
                 });
             })
             .child(head)
-            .when(n > 1, |d| {
-                d.child(div().px(px(CARD_PAD)).pb_1().child(span))
-            })
+            .child(div().h(px(DECK_SPAN)).px(px(CARD_PAD)).child(span))
             .child(body)
             .into_any_element();
-        (column, moving)
+        (card, moving)
     }
 
-    /// A stack as a deck: the picked commit open in one frame whose top
+    /// A deck: the picked commit open in a frame of fixed height whose top
     /// never moves, three lines down under the three newer commits'
     /// lines, the older ones' lines under it. A flip only swaps what the
-    /// frame shows, its height easing to the new commit's, at most what
-    /// leaves three lines in view under it; the lines glide to their new
-    /// places, under the frame where they cross it. A commit too long for
-    /// it fades out at its foot: a click on the frame shows it whole.
+    /// frame shows; the lines glide to their new places, under the frame
+    /// where they cross it. The commit shows cut to the frame, each line
+    /// ended with "…": the wheel is the panel's, and a right click opens
+    /// the commit whole.
     fn deck(
         (this, t): (&Entity<Timelines>, &Timelines),
         (path, lead): (&Path, &str),
@@ -1907,42 +2975,21 @@ impl Timelines {
         let now = Instant::now();
         let row = STACK_LINE + DECK_GAP;
         let top = DECK_AROUND * row;
-        let body = t.chrono_body.get(lead).copied().unwrap_or(0.0);
-        let cap = (body - top - DECK_AROUND * row).max(2.0 * STACK_LINE);
-        let id = rows
-            .get(pick)
-            .and_then(|&r| t.slots.get(path)?.graph.as_ref()?.commits.get(r))
-            .map(|c| c.id.clone());
-        let whole = id
-            .as_ref()
-            .and_then(|id| t.chrono_heights.get(id).copied())
-            .unwrap_or(CARD_H);
-        let want = whole.min(cap);
-        let (shown, height, moving) = if body <= 0.0 {
-            // Not laid out yet: nothing to glide from.
-            (pick as f32, want, false)
-        } else {
+        let height = DECK_FRAME;
+        let body = top + height + DECK_GAP + DECK_AROUND * row;
+        let (shown, moving) = {
             let mut glides = t.chrono_glides.borrow_mut();
             let gl = glides.entry(lead.to_string()).or_insert(Glide {
                 from: pick as f32,
                 to: pick,
                 start: now,
-                h_from: want,
-                h_to: want,
-                h_start: now,
             });
             if gl.to != pick {
                 gl.from = gl.pick(now).0;
                 gl.to = pick;
                 gl.start = now;
             }
-            if (gl.h_to - want).abs() > 0.5 {
-                gl.h_from = gl.height(now).0;
-                gl.h_to = want;
-                gl.h_start = now;
-            }
-            let ((at, a), (h, b)) = (gl.pick(now), gl.height(now));
-            (at, h, a || b)
+            gl.pick(now)
         };
         let mut lines = Vec::new();
         let mut card = None;
@@ -1976,17 +3023,25 @@ impl Timelines {
             .get(pick)
             .and_then(|&r| Some(colors.node(t.slots.get(path)?.graph.as_ref()?, r)))
             .unwrap_or(p.border);
-        let cut = whole > height + 1.0;
-        let (measure, measured, focus) = (this.clone(), id.clone(), this.clone());
-        let (sizer, sized, want_path, want_rows) = (
-            this.clone(),
-            lead.to_string(),
-            path.to_path_buf(),
-            rows.to_vec(),
-        );
+        let glow = rows
+            .get(pick)
+            .and_then(|&r| {
+                Some(
+                    t.slots
+                        .get(path)?
+                        .graph
+                        .as_ref()?
+                        .commits
+                        .get(r)?
+                        .id
+                        .clone(),
+                )
+            })
+            .map_or(0.0, |id| t.focus_glow(&id, now));
+        let (wanter, want_path, want_rows) = (this.clone(), path.to_path_buf(), rows.to_vec());
         let frame = card.map(|card| {
             div()
-                .id(ElementId::Name(format!("stack-frame-{lead}").into()))
+                .id(ElementId::Name(format!("deck-frame-{lead}").into()))
                 .absolute()
                 .left_0()
                 .right_0()
@@ -1998,81 +3053,29 @@ impl Timelines {
                 .border_color(edge.opacity(0.7))
                 .bg(p.bg)
                 .shadow_md()
-                .cursor_pointer()
-                .child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .right_0()
-                        .child(card)
-                        .child(
-                            canvas(
-                                move |bounds, _, cx| {
-                                    // Its edge's two px with it.
-                                    let h = f32::from(bounds.size.height) + 2.0;
-                                    if let Some(id) = &measured {
-                                        measure.update(cx, |t, cx| {
-                                            let was = t.chrono_heights.insert(id.clone(), h);
-                                            if was.is_none_or(|w| (w - h).abs() > 0.5) {
-                                                cx.notify();
-                                            }
-                                        });
-                                    }
-                                },
-                                |_, _, _, _| {},
-                            )
-                            .absolute()
-                            .inset_0(),
-                        ),
-                )
-                .when(cut, |d| {
+                .child(card)
+                // Opened around it: a ring that fades.
+                .when(glow > 0.0, |d| {
                     d.child(
                         div()
                             .absolute()
-                            .left_0()
-                            .right_0()
-                            .bottom_0()
-                            .h(px(DECK_FADE))
-                            .flex()
-                            .items_end()
-                            .justify_center()
-                            .pb(px(3.0))
-                            .text_xs()
-                            .text_color(p.muted)
-                            .bg(gpui::linear_gradient(
-                                180.,
-                                gpui::linear_color_stop(p.bg.opacity(0.0), 0.),
-                                gpui::linear_color_stop(p.bg, 0.6),
-                            ))
-                            .child("Click for all of it"),
+                            .inset_0()
+                            .rounded_md()
+                            .border_2()
+                            .border_color(edge.opacity(glow)),
                     )
-                })
-                .on_click(move |_, _, cx| {
-                    let id = id.clone();
-                    focus.update(cx, |t, cx| {
-                        t.chrono_focus = id;
-                        cx.notify();
-                    });
                 })
         });
         let deck = div()
             .relative()
-            .flex_1()
+            .h(px(body))
             .overflow_hidden()
             .children(lines)
             .children(frame)
             .child(
                 canvas(
-                    move |bounds, _, cx| {
-                        let h = f32::from(bounds.size.height);
-                        sizer.update(cx, |t, cx| {
-                            t.want_cards(&want_path, &want_rows, cx);
-                            let was = t.chrono_body.insert(sized.clone(), h);
-                            if was.is_none_or(|w| (w - h).abs() > 0.5) {
-                                cx.notify();
-                            }
-                        });
+                    move |_, _, cx| {
+                        wanter.update(cx, |t, cx| t.want_cards(&want_path, &want_rows, cx));
                     },
                     |_, _, _, _| {},
                 )
@@ -2082,240 +3085,21 @@ impl Timelines {
             .into_any_element();
         (deck, moving)
     }
-
-    /// One commit alone over the stack view, its whole card scrolling:
-    /// ← or a click beside it goes back to the deck.
-    fn focus_view(
-        this: &Entity<Timelines>,
-        t: &Timelines,
-        g: &RepoGraph,
-        path: &Path,
-        row: usize,
-        colors: &Colors,
-        p: &Palette,
-    ) -> AnyElement {
-        let lines = t
-            .commit_card(g, row, path, colors, p, true)
-            .unwrap_or_default();
-        let c = &g.commits[row];
-        let stat = t.stats.get(&c.id).copied();
-        let web = g.info.web.clone().map(|web| {
-            let url = format!("{web}/commit/{}", c.id);
-            div()
-                .id("stack-focus-web")
-                .text_color(colors.trunk)
-                .cursor_pointer()
-                .hover(|d| d.underline())
-                .on_click(move |_, _, cx| cx.open_url(&url))
-                .child(if web.contains("github.com") {
-                    "Open on GitHub ↗"
-                } else {
-                    "Open in the browser ↗"
-                })
-        });
-        let (back, beside) = (this.clone(), this.clone());
-        div()
-            .id("stack-focus")
-            .absolute()
-            .inset_0()
-            .occlude()
-            .bg(p.surface)
-            .flex()
-            .flex_col()
-            .on_mouse_down(gpui::MouseButton::Left, move |_, _, cx| {
-                cx.stop_propagation();
-                beside.update(cx, |t, cx| {
-                    t.chrono_focus = None;
-                    cx.notify();
-                });
-            })
-            .child(
-                div()
-                    .h(px(STACK_HEAD))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .px(px(CARD_PAD))
-                    .text_xs()
-                    .text_color(p.muted)
-                    .child(
-                        div()
-                            .id("stack-focus-back")
-                            .px_1()
-                            .h(px(18.0))
-                            .flex()
-                            .items_center()
-                            .rounded_sm()
-                            .cursor_pointer()
-                            .hover(|d| d.bg(p.hover).text_color(p.text))
-                            .child("← Back")
-                            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-                                cx.stop_propagation()
-                            })
-                            .on_click(move |_, _, cx| {
-                                back.update(cx, |t, cx| {
-                                    t.chrono_focus = None;
-                                    cx.notify();
-                                });
-                            }),
-                    ),
-            )
-            .child(
-                div()
-                    .id("stack-focus-body")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .px(px(CARD_PAD))
-                    .pb(px(CARD_PAD))
-                    .child(
-                        div()
-                            .w_full()
-                            .max_w(px(FOCUS_W))
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .p(px(CARD_PAD))
-                            .rounded_md()
-                            .border_1()
-                            .border_color(colors.node(g, row).opacity(0.7))
-                            .bg(p.bg)
-                            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-                                cx.stop_propagation()
-                            })
-                            .child(diff_blocks(stat, 10, 8.0, colors, p))
-                            .children(lines)
-                            .children(web),
-                    ),
-            )
-            .into_any_element()
-    }
-
-    pub fn stack_view(
-        this: &Entity<Timelines>,
-        p: &Palette,
-        dark: bool,
-        cx: &App,
-    ) -> Option<AnyElement> {
-        let t = this.read(cx);
-        let b = t.chrono_big.as_ref()?;
-        let (e, moving) = b.morph.shown(Instant::now());
-        if e <= 0.0 {
-            return None;
-        }
-        let g = t.slots.get(&b.path)?.graph.clone()?;
-        let colors = Colors::new(dark, p);
-        let name = b
-            .path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        // Grouped by day, week, month or year, its neighbours open with it,
-        // each over its own slot, named by it.
-        let level = t.ruler.level.filter(|&l| l != Level::Each);
-        let offset = local_offset();
-        let title = |ids: &[String]| match level {
-            Some(level) => {
-                let time = ids
-                    .first()
-                    .and_then(|id| g.commits.iter().position(|c| &c.id == id))
-                    .map_or(0.0, |r| moment(&g, r));
-                slot_words(level, level.start(time, offset), offset).0
-            }
-            None => name.clone(),
-        };
-        let (main, mut moving_cols) = Self::stack_column(
-            this,
-            t,
-            &g,
-            &b.path,
-            (&b.lead, &b.ids, b.left),
-            (e, true),
-            title(&b.ids),
-            &colors,
-            p,
-        );
-        let mut columns = vec![main];
-        for (lead, ids, left) in &b.others {
-            let (column, glides) = Self::stack_column(
-                this,
-                t,
-                &g,
-                &b.path,
-                (lead, ids, *left),
-                (e, false),
-                title(ids),
-                &colors,
-                p,
-            );
-            columns.push(column);
-            moving_cols |= glides;
-        }
-        let moving = moving || moving_cols;
-        // A commit the deck's frame was clicked on, alone over it all.
-        let focus = t
-            .chrono_focus
-            .as_ref()
-            .and_then(|id| g.commits.iter().position(|c| &c.id == id))
-            .map(|row| Self::focus_view(this, t, &g, &b.path, row, &colors, p));
-        let outside = this.clone();
-        Some(
-            div()
-                .id("stack-view")
-                .size_full()
-                .relative()
-                .occlude()
-                .opacity(e)
-                .bg(p.surface)
-                .on_mouse_down(gpui::MouseButton::Left, move |_, _, cx| {
-                    outside.update(cx, |t, cx| t.shut_any_big(cx));
-                })
-                .children(columns)
-                .children(focus)
-                // Drawn again each frame while it fades in or out.
-                .child(
-                    canvas(
-                        |_, _, _| (),
-                        move |_, _, window, _| {
-                            if moving {
-                                window.request_animation_frame();
-                            }
-                        },
-                    )
-                    .absolute()
-                    .size_0(),
-                )
-                .into_any_element(),
-        )
-    }
-
-    /// The open stack shuts.
-    pub(super) fn shut_any_big(&mut self, cx: &mut Context<Self>) {
-        if let Some(path) = self.chrono_big.as_ref().map(|b| b.path.clone()) {
-            self.shut_big(&path, cx);
-        }
-    }
 }
 
 /// A deck: px between its lines, how many show on each side of its
-/// frame, how tall its fade is, and how long its lines and its frame's
-/// height take to glide on a flip.
+/// frame, how tall the line of where its commits
+/// fall in its slot is, and how long its lines take to glide on a flip.
 const DECK_GAP: f32 = 4.0;
 const DECK_AROUND: f32 = 3.0;
-const DECK_FADE: f32 = 34.0;
+const DECK_SPAN: f32 = 16.0;
 const DECK_GLIDE: Duration = Duration::from_millis(180);
-/// The widest a commit shows alone.
-const FOCUS_W: f32 = 640.0;
 
-/// A deck's glide on a flip: from which pick to which, and its frame's
-/// height from what to what, each since when.
+/// A deck's glide on a flip: from which pick to which, since when.
 pub(super) struct Glide {
     from: f32,
     to: usize,
     start: Instant,
-    h_from: f32,
-    h_to: f32,
-    h_start: Instant,
 }
 
 impl Glide {
@@ -2323,12 +3107,6 @@ impl Glide {
     fn pick(&self, now: Instant) -> (f32, bool) {
         let (e, moving) = ease(self.start, now);
         (self.from + (self.to as f32 - self.from) * e, moving)
-    }
-
-    /// How tall the frame is at `now`, and whether it changes.
-    fn height(&self, now: Instant) -> (f32, bool) {
-        let (e, moving) = ease(self.h_start, now);
-        (self.h_from + (self.h_to - self.h_from) * e, moving)
     }
 }
 
@@ -2339,263 +3117,14 @@ fn ease(start: Instant, now: Instant) -> (f32, bool) {
     (l * l * (3.0 - 2.0 * l), l < 1.0)
 }
 
-/// How long a card takes to expand over its row, or shrink back.
-const EXPAND: Duration = Duration::from_millis(220);
 /// Px of wheel that flip a stack by one commit.
-const FLIP_NOTCH: f32 = 20.0;
+pub(super) const FLIP_NOTCH: f32 = 20.0;
+
+/// How long the card a stack opened around glows.
+const FOCUS_GLOW: Duration = Duration::from_millis(1600);
 
 /// Px inside a card's edge.
 const CARD_PAD: f32 = 8.0;
-
-/// A tick's step on the ruler, seconds, and how its labels read.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) enum Unit {
-    Seconds(i64),
-    Minutes(i64),
-    Hours(i64),
-    Days(i64),
-    Months(i64),
-    Years(i64),
-}
-
-/// The finest step whose ticks are at least `min_px` apart at `spp`.
-pub(super) fn unit(spp: f32, min_px: f32) -> Unit {
-    let secs = spp as f64 * min_px as f64;
-    const STEPS: [Unit; 21] = [
-        Unit::Seconds(1),
-        Unit::Seconds(5),
-        Unit::Seconds(15),
-        Unit::Seconds(30),
-        Unit::Minutes(1),
-        Unit::Minutes(5),
-        Unit::Minutes(15),
-        Unit::Minutes(30),
-        Unit::Hours(1),
-        Unit::Hours(3),
-        Unit::Hours(6),
-        Unit::Hours(12),
-        Unit::Days(1),
-        Unit::Days(2),
-        Unit::Days(7),
-        Unit::Months(1),
-        Unit::Months(3),
-        Unit::Months(6),
-        Unit::Years(1),
-        Unit::Years(5),
-        Unit::Years(10),
-    ];
-    STEPS
-        .into_iter()
-        .find(|u| u.approx_secs() >= secs)
-        .unwrap_or(Unit::Years(10))
-}
-
-impl Unit {
-    fn approx_secs(self) -> f64 {
-        match self {
-            Unit::Seconds(n) => n as f64,
-            Unit::Minutes(n) => n as f64 * 60.0,
-            Unit::Hours(n) => n as f64 * 3_600.0,
-            Unit::Days(n) => n as f64 * 86_400.0,
-            Unit::Months(n) => n as f64 * 30.44 * 86_400.0,
-            Unit::Years(n) => n as f64 * 365.25 * 86_400.0,
-        }
-    }
-}
-
-/// Days from 1970-01-01 to `y-m-d` (Howard Hinnant's days_from_civil).
-fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let mp = (m + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
-}
-
-/// `(y, m, d)` of day `days` from 1970-01-01.
-fn civil(days: i64) -> (i64, i64, i64) {
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    (yoe + era * 400 + i64::from(m <= 2), m, d)
-}
-
-const MONTHS: [&str; 12] = [
-    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-];
-
-/// The ticks of `unit` from `from` to `to` (Unix seconds, local time
-/// `offset` seconds ahead of UTC): each one's time and its label.
-pub(super) fn ticks(unit: Unit, from: f64, to: f64, offset: i64) -> Vec<(i64, String)> {
-    let mut out = Vec::new();
-    let (from, to) = (from.floor() as i64 + offset, to.ceil() as i64 + offset);
-    let label_day = |t: i64| {
-        let (_, m, d) = civil(t.div_euclid(86_400));
-        format!("{} {d}", MONTHS[(m - 1) as usize])
-    };
-    match unit {
-        Unit::Seconds(_) | Unit::Minutes(_) | Unit::Hours(_) | Unit::Days(_) => {
-            let step = unit.approx_secs() as i64;
-            // Days and weeks from midnight; a week from a Monday.
-            let base = match unit {
-                Unit::Days(7) => 4 * 86_400,
-                _ => 0,
-            };
-            let mut t = (from - base).div_euclid(step) * step + base;
-            while t <= to && out.len() < 400 {
-                if t >= from {
-                    let secs = t.rem_euclid(86_400);
-                    let label = if secs == 0 {
-                        label_day(t)
-                    } else if secs % 60 != 0 {
-                        format!(
-                            "{:02}:{:02}:{:02}",
-                            secs / 3_600,
-                            secs % 3_600 / 60,
-                            secs % 60
-                        )
-                    } else {
-                        format!("{:02}:{:02}", secs / 3_600, secs % 3_600 / 60)
-                    };
-                    out.push((t - offset, label));
-                }
-                t += step;
-            }
-        }
-        Unit::Months(n) | Unit::Years(n) => {
-            let months = if let Unit::Years(_) = unit { n * 12 } else { n };
-            let (y0, m0, _) = civil(from.div_euclid(86_400));
-            let mut k = (y0 * 12 + m0 - 1).div_euclid(months) * months;
-            loop {
-                let (y, m) = (k.div_euclid(12), k.rem_euclid(12) + 1);
-                let t = days_from_civil(y, m, 1) * 86_400;
-                if t > to || out.len() >= 400 {
-                    break;
-                }
-                if t >= from {
-                    let label = if m == 1 {
-                        y.to_string()
-                    } else {
-                        MONTHS[(m - 1) as usize].to_string()
-                    };
-                    out.push((t - offset, label));
-                }
-                k += months;
-            }
-        }
-    }
-    out
-}
-
-/// Ticks on the ruler: each one's time and its label.
-pub(super) type Ticks = Vec<(i64, String)>;
-
-const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-
-/// The weekday of local day `days` from 1970-01-01, 0 for Sunday.
-pub(super) fn weekday(days: i64) -> usize {
-    (days + 4).rem_euclid(7) as usize
-}
-
-/// The ruler's two tiers for fine ticks of `unit` from `from` to `to`
-/// (Unix seconds, local time `offset` seconds ahead of UTC): the fine
-/// ticks, labelled within the coarse ones, and the coarse ones (each
-/// day, month or year), with the one the view starts inside first.
-pub(super) fn tiers(unit: Unit, from: f64, to: f64, offset: i64) -> (Ticks, Ticks) {
-    let fine = ticks(unit, from, to, offset)
-        .into_iter()
-        .map(|(t, _)| {
-            let local = t + offset;
-            let (y, m, d) = civil(local.div_euclid(86_400));
-            let label = match unit {
-                Unit::Seconds(_) => {
-                    let secs = local.rem_euclid(86_400);
-                    format!(
-                        "{:02}:{:02}:{:02}",
-                        secs / 3_600,
-                        secs % 3_600 / 60,
-                        secs % 60
-                    )
-                }
-                Unit::Minutes(_) | Unit::Hours(_) => {
-                    let secs = local.rem_euclid(86_400);
-                    format!("{:02}:{:02}", secs / 3_600, secs % 3_600 / 60)
-                }
-                Unit::Days(_) => d.to_string(),
-                Unit::Months(_) => MONTHS[(m - 1) as usize].to_string(),
-                Unit::Years(_) => y.to_string(),
-            };
-            (t, label)
-        })
-        .collect();
-    let coarse = match unit {
-        Unit::Seconds(_) | Unit::Minutes(_) | Unit::Hours(_) => Unit::Days(1),
-        Unit::Days(_) => Unit::Months(1),
-        Unit::Months(_) => Unit::Years(1),
-        Unit::Years(_) => return (fine, Vec::new()),
-    };
-    let coarse = ticks(coarse, from - coarse.approx_secs() * 1.1, to, offset)
-        .into_iter()
-        .map(|(t, _)| {
-            let local = t + offset;
-            let days = local.div_euclid(86_400);
-            let (y, m, d) = civil(days);
-            let label = match unit {
-                Unit::Seconds(_) | Unit::Minutes(_) | Unit::Hours(_) => format!(
-                    "{} {} {d}, {y}",
-                    DAYS[weekday(days)],
-                    MONTHS[(m - 1) as usize]
-                ),
-                Unit::Days(_) => format!("{} {y}", MONTHS[(m - 1) as usize]),
-                _ => y.to_string(),
-            };
-            (t, label)
-        })
-        .collect();
-    (fine, coarse)
-}
-
-/// The span from `from` to `to` (Unix seconds, local time `offset`
-/// seconds ahead of UTC) in words: "Mar 12 – Jun 3, 2026".
-pub(super) fn span_words(from: f64, to: f64, offset: i64) -> String {
-    let day = |t: f64| civil((t.floor() as i64 + offset).div_euclid(86_400));
-    let ((y0, m0, d0), (y1, m1, d1)) = (day(from), day(to));
-    let (a, b) = (MONTHS[(m0 - 1) as usize], MONTHS[(m1 - 1) as usize]);
-    if (y0, m0, d0) == (y1, m1, d1) {
-        format!("{a} {d0}, {y0}")
-    } else if y0 == y1 {
-        format!("{a} {d0} – {b} {d1}, {y1}")
-    } else {
-        format!("{a} {d0}, {y0} – {b} {d1}, {y1}")
-    }
-}
-
-/// What one fine tick of `unit` is, in words.
-pub(super) fn unit_words(unit: Unit) -> String {
-    let n = |n: i64, one: &str, many: &str| {
-        if n == 1 {
-            one.to_string()
-        } else {
-            format!("{n} {many}")
-        }
-    };
-    match unit {
-        Unit::Seconds(k) => n(k, "second", "seconds"),
-        Unit::Minutes(k) => n(k, "minute", "minutes"),
-        Unit::Hours(k) => n(k, "hour", "hours"),
-        Unit::Days(7) => "week".to_string(),
-        Unit::Days(k) => n(k, "day", "days"),
-        Unit::Months(k) => n(k, "month", "months"),
-        Unit::Years(k) => n(k, "year", "years"),
-    }
-}
 
 /// Seconds local time is ahead of UTC now.
 #[cfg(windows)]
@@ -2626,22 +3155,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ruler_tiers() {
-        // 2025-12-02 12:00 UTC, an hour ahead locally.
-        let t = 1_764_676_800.0;
-        let (fine, coarse) = tiers(Unit::Days(1), t - 10.0 * 86_400.0, t, 3_600);
-        assert_eq!(fine[0].1, "23");
-        assert_eq!(coarse.last().unwrap().1, "Dec 2025");
-        let (_, coarse) = tiers(Unit::Hours(3), t - 86_400.0, t, 3_600);
-        assert_eq!(coarse.last().unwrap().1, "Tue Dec 2, 2025");
-        assert_eq!(
-            span_words(t - 4.0 * 86_400.0, t, 3_600),
-            "Nov 28 – Dec 2, 2025"
-        );
-        assert_eq!(unit_words(Unit::Days(7)), "week");
-    }
-
-    #[test]
     fn cards_stack_until_they_fit_side_by_side() {
         // Three commits close together, one far older.
         let g = groups(&[(0, 600.0), (1, 560.0), (2, 500.0), (3, 100.0)], 640.0);
@@ -2657,43 +3170,6 @@ mod tests {
     }
 
     #[test]
-    fn zoom_settles_on_a_day_then_goes_on_past_it() {
-        let room = 300.0;
-        let day = 86_400.0 / room;
-        // Zooming out across a day stops on it.
-        assert_eq!(snap(day / 1.5, day * 1.2, room), day);
-        // Landing near one settles on it.
-        assert_eq!(snap(day * 1.4, day * 1.1, room), day);
-        // From it, the next step leaves it.
-        assert_eq!(snap(day, day * 1.3, room), day * 1.3);
-        // Far from any, nothing changes.
-        assert_eq!(snap(day * 2.0, day * 2.6, room), day * 2.6);
-    }
-
-    #[test]
-    fn civil_round_trips() {
-        for days in [-1000, 0, 1, 59, 365, 10_957, 20_000, 20_789] {
-            let (y, m, d) = civil(days);
-            assert_eq!(days_from_civil(y, m, d), days);
-        }
-        assert_eq!(civil(0), (1970, 1, 1));
-    }
-
-    #[test]
-    fn levels_step_finer_and_coarser_and_hours_start_on_the_hour() {
-        assert_eq!(Level::Day.finer(), Some(Level::Hour));
-        assert_eq!(Level::Hour.finer(), Some(Level::Each));
-        assert_eq!(Level::Each.finer(), None);
-        assert_eq!(Level::Each.coarser(), Some(Level::Hour));
-        assert_eq!(Level::Year.coarser(), None);
-        let t = (days_from_civil(2025, 12, 3) * 86_400 + 14 * 3_600 + 1_234) as f64;
-        assert_eq!(Level::Hour.start(t, 0), t - 1_234.0);
-        // Half an hour ahead, 14:50 local: its hour began at 13:30 UTC.
-        assert_eq!(Level::Hour.start(t, 1_800), t - 1_234.0 - 1_800.0);
-        assert_eq!(slot_words(Level::Hour, t - 1_234.0, 0).0, "14:00");
-    }
-
-    #[test]
     fn slots_lay_commits_a_card_apart() {
         let noon = (days_from_civil(2025, 12, 3) * 86_400 + 43_200) as f64;
         let monday = (days_from_civil(2025, 12, 1) * 86_400) as f64;
@@ -2703,10 +3179,7 @@ mod tests {
             monday + 2.0 * 86_400.0 - 3_600.0
         );
         let mut s = Scale::plain(1.0, 0.0, 30.0);
-        s.slots = Some(Arc::new(Slots {
-            level: Level::Each,
-            starts: vec![10.0, 20.0, 30.0],
-        }));
+        s.slots = Some(Arc::new(Slots::even(Level::Each, vec![10.0, 20.0, 30.0])));
         assert_eq!(s.x(500.0, 30.0), 500.0 - SLOT / 2.0);
         assert_eq!(s.x(500.0, 20.0), 500.0 - SLOT / 2.0 - SLOT);
         assert_eq!(s.x(500.0, 25.0), s.x(500.0, 20.0));
@@ -2725,31 +3198,5 @@ mod tests {
         let x = s.x(400.0, 994_000.0);
         assert!((s.time(400.0, x) - 994_000.0).abs() < 1e-3);
         assert!((s.x(400.0, 1_000_000.0) - (400.0 - PAD + 30.0)).abs() < 1e-3);
-    }
-
-    #[test]
-    fn units_grow_with_zoom() {
-        assert_eq!(unit(1.0, 60.0), Unit::Minutes(1));
-        assert_eq!(unit(60.0, 60.0), Unit::Hours(1));
-        assert_eq!(unit(86_400.0, 60.0), Unit::Months(3));
-    }
-
-    #[test]
-    fn day_ticks_land_on_local_midnight() {
-        // 2026-12-01 00:00 UTC, an hour ahead.
-        let t0 = days_from_civil(2026, 12, 1) * 86_400;
-        let ticks = ticks(Unit::Days(1), t0 as f64, (t0 + 2 * 86_400) as f64, 3_600);
-        assert_eq!(ticks[0], (t0 + 86_400 - 3_600, "Dec 2".to_string()));
-    }
-
-    #[test]
-    fn month_ticks_say_the_year_in_january() {
-        let t0 = days_from_civil(2025, 11, 15) * 86_400;
-        let t1 = days_from_civil(2026, 2, 15) * 86_400;
-        let labels: Vec<String> = ticks(Unit::Months(1), t0 as f64, t1 as f64, 0)
-            .into_iter()
-            .map(|(_, l)| l)
-            .collect();
-        assert_eq!(labels, ["Dec", "2026", "Feb"]);
     }
 }

@@ -71,7 +71,10 @@ pub fn pr_changes(
         let before: Vec<_> = before.iter().map(facts).collect();
         let now: Vec<_> = prs.iter().map(facts).collect();
         for (number, what) in gitstat_core::news::pr_news(want, &before, &now) {
-            let title = prs.iter().find(|p| p.number == number).map_or("", |p| p.title.as_str());
+            let title = prs
+                .iter()
+                .find(|p| p.number == number)
+                .map_or("", |p| p.title.as_str());
             lines.push(format!("{name} #{number}: {} · {title}", what.words()));
         }
     }

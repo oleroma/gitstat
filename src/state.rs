@@ -564,6 +564,23 @@ impl AppState {
             .any(|p| crate::config::same_name(p, &name))
     }
 
+    /// Every cloned repo in the order the panel lists them: category by
+    /// category, each in its own order, then those no category picks. The
+    /// filter box is left out, so typing in it reorders nothing.
+    pub fn panel_order(&self) -> Vec<PathBuf> {
+        let mut all: Vec<&RepoStatus> = self.statuses.iter().collect();
+        self.sort_by(&mut all, self.config.sort, false);
+        let grouped = self.categorized(all.clone(), unix_now());
+        let mut out: Vec<PathBuf> = grouped.iter().flatten().map(|s| s.path.clone()).collect();
+        let picked: HashSet<&Path> = grouped.iter().flatten().map(|s| s.path.as_path()).collect();
+        out.extend(
+            all.iter()
+                .filter(|s| !picked.contains(s.path.as_path()))
+                .map(|s| s.path.clone()),
+        );
+        out
+    }
+
     /// The cloned repos in the configured order; the panel splits them
     /// into unsynced and synced keeping it.
     pub fn sorted_for_panel(&self) -> Vec<&RepoStatus> {

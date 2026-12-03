@@ -346,6 +346,11 @@ fn finish(cx: &mut App) {
                 win::to_front(big);
             }
             panel::close(cx);
+            // The table the flip turned into rows lays out in time again,
+            // the way it turned: the reverse of how the flip began.
+            if let Some(t) = cx.try_global::<Ui>().map(|ui| ui.timelines.clone()) {
+                t.update(cx, |t, cx| t.resume_table(true, cx));
+            }
         }
         Direction::Close => {
             // It goes anyway.
@@ -482,7 +487,18 @@ fn newest_first(direction: Direction, then: impl FnOnce(&mut App) + 'static, cx:
     // panel's list to its top or the window's table to its left edge (and
     // its pull requests to their top).
     let wait = SCROLL_HOME.mul_f32(length(cx).as_millis() as f32 / DEFAULT_MS);
-    let trees = t.update(cx, |t, cx| t.glide_newest(wait, cx));
+    let trees = t.update(cx, |t, cx| {
+        // The table laid out in time turns back into rows first: the flip
+        // turns rows. It turns back as the window opens again.
+        // Opening, the window isn't on the screen yet: it turns at once.
+        let time = if from_panel {
+            t.park_table();
+            false
+        } else {
+            t.close_table(wait)
+        };
+        t.glide_newest(wait, cx) || time
+    });
     let view = view::glide_to_start(from_panel, wait, cx);
     note(format!(
         "{direction:?}: glide home: trees {trees}, view {view}"
