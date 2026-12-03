@@ -32,7 +32,7 @@ The scripts print status lines for Olex: lines that start with `status: `. Post 
 
 Never post a bare URL: write each link with a word or two of text, such as [CI run](…). A status line is its emoji and a few words, plus one short sentence when Olex has to act, something failed, something is unusual, or it changes what he was last told.
 
-When Olex says "sup", reply with one line per piece of current work, the ones that need him first, each starting 👉 (needs Olex), ⏳ (in progress; for a running command, how long it has run) or ⚙️ (a running command), then its status line; 💤 alone when nothing is going on. When he says "wdyt", give your honest opinion.
+When Olex says "sup", reply with one line per piece of current work, the ones that need him first, each starting 👉 (needs Olex), ⏳ (in progress; for a running command, how long it has run) or ⚙️ (a running command), then its status line; 💤 alone when nothing is going on. When he says "wdyt", give your honest opinion. When he says "idk", he isn't sure of the topic: lay out the options in plain words, recommend one and say why.
 
 ## Builds
 - Everything made by building, testing or running the program (outputs, logs, screenshots, caches, downloads) goes in the repo's gitignored `build/` folder. Leave files other tools keep in the repo (such as `.delta/` and `.gitstat/`) alone.
