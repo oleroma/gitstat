@@ -68,6 +68,8 @@ dependencies {
     implementation("androidx.compose.foundation:foundation")
     implementation("androidx.compose.material3:material3")
     implementation("androidx.glance:glance-appwidget:1.1.1")
+    // The widget's own state (open rows, page, level) is Glance's preferences state.
+    implementation("androidx.datastore:datastore-preferences-core:1.0.0")
     implementation("androidx.work:work-runtime-ktx:2.10.1")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
     implementation("com.caverock:androidsvg-aar:1.4")

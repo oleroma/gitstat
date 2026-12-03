@@ -10,4 +10,6 @@
     android:targetCellWidth="5"
     android:targetCellHeight="3"
     android:updatePeriodMillis="0"
-    android:widgetCategory="home_screen" />
+    android:widgetCategory="home_screen"
+    android:configure="gitstat.phone.WidgetSettingsActivity"
+    android:widgetFeatures="reconfigurable|configuration_optional" />
