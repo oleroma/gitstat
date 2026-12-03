@@ -140,7 +140,9 @@ and another right click closes it. The ruler shades each row by its
 scale, the finer the darker: single commits darkest, years lightest. A click on a
 row's words on the ruler, or on a stack, opens it into the stacks
 under it: a year into months, a month into days, a day into hours, an
-hour into its commits. Weeks don't nest. Its rows take its place between
+hour into its commits. A stack opens around the commit on its top: the finer
+stack holding it takes its place, with that commit still on top, and the
+rest glide out around it. Weeks don't nest. Its rows take its place between
 its neighbours, with no gap, under a bar on the ruler with its name at
 their head; a click on the bar or the name closes it. Side by side the
 wheel (with Ctrl too, on the ruler) only scrolls; only the level

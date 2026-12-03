@@ -1402,6 +1402,56 @@ impl Timelines {
         start: f64,
         cx: &mut Context<Self>,
     ) {
+        self.toggle_stack_at(a, level, start, None, cx);
+    }
+
+    /// A click on `path`'s stack: opens it (or closes it) as
+    /// [`Timelines::toggle_stack`] does, around the commit on its top,
+    /// which stays where it was, on top of its finer stack.
+    pub(super) fn open_stack(
+        &mut self,
+        a: Axis,
+        path: &Path,
+        level: Level,
+        start: f64,
+        cx: &mut Context<Self>,
+    ) {
+        let row = SlotRow {
+            level,
+            start,
+            depth: 0,
+            open: false,
+            count: 0,
+        };
+        let focus = self
+            .slots
+            .get(path)
+            .and_then(|s| s.graph.as_deref())
+            .and_then(|g| {
+                let rows: Vec<usize> = (0..g.commits.len())
+                    .filter(|&r| holds(&row, moment(g, r)))
+                    .collect();
+                let lead = &g.commits[*rows.first()?].id;
+                let k = self
+                    .chrono_pick
+                    .get(lead)
+                    .copied()
+                    .unwrap_or(0)
+                    .min(rows.len() - 1);
+                let c = rows[k];
+                Some((path.to_path_buf(), g.commits[c].id.clone(), moment(g, c)))
+            });
+        self.toggle_stack_at(a, level, start, focus, cx);
+    }
+
+    fn toggle_stack_at(
+        &mut self,
+        a: Axis,
+        level: Level,
+        start: f64,
+        focus: Option<(PathBuf, String, f64)>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(base) = self.ruler_of(a).level else {
             return;
         };
@@ -1442,13 +1492,32 @@ impl Timelines {
         let slot = r.slot;
         r.settle(now);
         let pan = r.pan;
-        // The row stays put.
-        if old.place.contains_key(&(level, start.to_bits()))
-            && new.place.contains_key(&(level, start.to_bits()))
-        {
-            let (i, j) = (old.place_of(&row), new.place_of(&row));
+        // The row stays put; opened around the commit on its top, the
+        // finer row that holds it takes its place.
+        let to = focus
+            .as_ref()
+            .filter(|_| !row.open)
+            .and_then(|(_, _, time)| new.row_of(*time).copied())
+            .unwrap_or(row);
+        if new.place.contains_key(&(to.level, to.start.to_bits())) {
+            let (i, j) = (old.place_of(&row), new.place_of(&to));
             r.pan += (j as f64 - i as f64) * slot as f64;
         }
+        // And that commit stays on top of it.
+        if let Some((path, id, _)) = focus.filter(|_| !row.open && to != row)
+            && let Some(g) = self.slots.get(&path).and_then(|s| s.graph.clone())
+        {
+            let rows: Vec<usize> = (0..g.commits.len())
+                .filter(|&r| holds(&to, moment(&g, r)))
+                .collect();
+            if let (Some(&lead), Some(k)) = (
+                rows.first(),
+                rows.iter().position(|&r| g.commits[r].id == id),
+            ) {
+                self.chrono_pick.insert(g.commits[lead].id.clone(), k);
+            }
+        }
+        let r = self.ruler_mut(a);
         r.shift = Some(Shift {
             from: Some(old),
             pan,
@@ -2324,6 +2393,7 @@ impl Timelines {
             .when(opens.is_some(), |d| d.child(div().flex_none().child("▸")));
         let (opener, scroller, flip_lead) = (this.clone(), this.clone(), lead.clone());
         let (maxer, max_path) = (this.clone(), path.to_path_buf());
+        let open_path = path.to_path_buf();
         let ids: Vec<String> = rows.iter().map(|&r| g.commits[r].id.clone()).collect();
         let card = div()
             .id(ElementId::Name(format!("deck-{lead}").into()))
@@ -2361,7 +2431,7 @@ impl Timelines {
                 };
                 opener.update(cx, |t, cx| {
                     if !t.chrono_was_drag() {
-                        t.toggle_stack(Axis::Panel, r.level, r.start, cx);
+                        t.open_stack(Axis::Panel, &open_path, r.level, r.start, cx);
                     }
                 });
             })

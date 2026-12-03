@@ -233,7 +233,7 @@ impl Timelines {
             if let Some(stack) = self.stack_here(&p.path, f32::from(p.start.y))
                 && stack.opens()
             {
-                self.toggle_stack(Axis::Table, stack.level, stack.start, cx);
+                self.open_stack(Axis::Table, &p.path, stack.level, stack.start, cx);
             }
             return;
         }
