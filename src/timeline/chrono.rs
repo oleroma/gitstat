@@ -1421,31 +1421,7 @@ impl Timelines {
         start: f64,
         cx: &mut Context<Self>,
     ) {
-        let row = SlotRow {
-            level,
-            start,
-            depth: 0,
-            open: false,
-            count: 0,
-        };
-        let focus = self
-            .slots
-            .get(path)
-            .and_then(|s| s.graph.as_deref())
-            .and_then(|g| {
-                let rows: Vec<usize> = (0..g.commits.len())
-                    .filter(|&r| holds(&row, moment(g, r)))
-                    .collect();
-                let lead = &g.commits[*rows.first()?].id;
-                let k = self
-                    .chrono_pick
-                    .get(lead)
-                    .copied()
-                    .unwrap_or(0)
-                    .min(rows.len() - 1);
-                let c = rows[k];
-                Some((path.to_path_buf(), g.commits[c].id.clone(), moment(g, c)))
-            });
+        let focus = self.top_of(path, level, start);
         if let Some((_, id, _)) = &focus {
             self.chrono_focus = Some((id.clone(), Instant::now()));
         }
@@ -1504,6 +1480,71 @@ impl Timelines {
         self.chrono_focus
             .as_ref()
             .is_some_and(|(_, at)| now.saturating_duration_since(*at) < FOCUS_GLOW)
+    }
+
+    /// The commit on top of `path`'s stack in the interval `level` from
+    /// `start`, and when it was made.
+    fn top_of(&self, path: &Path, level: Level, start: f64) -> Option<(PathBuf, String, f64)> {
+        let row = SlotRow {
+            level,
+            start,
+            depth: 0,
+            open: false,
+            count: 0,
+        };
+        let g = self.slots.get(path)?.graph.as_deref()?;
+        let rows: Vec<usize> = (0..g.commits.len())
+            .filter(|&r| holds(&row, moment(g, r)))
+            .collect();
+        let lead = &g.commits[*rows.first()?].id;
+        let k = self
+            .chrono_pick
+            .get(lead)
+            .copied()
+            .unwrap_or(0)
+            .min(rows.len() - 1);
+        let c = rows[k];
+        Some((path.to_path_buf(), g.commits[c].id.clone(), moment(g, c)))
+    }
+
+    /// A double click on `path`'s stack in the interval `level` from
+    /// `start`: one that opens opens around its top commit; one that
+    /// doesn't (a single commit) folds the row holding it back, onto that
+    /// commit, and the next double click opens it again.
+    pub(super) fn stack_double(
+        &mut self,
+        a: Axis,
+        path: &Path,
+        level: Level,
+        start: f64,
+        cx: &mut Context<Self>,
+    ) {
+        let (s, _) = self.scale_on(a, Instant::now());
+        let Some(slots) = s.slots else {
+            return;
+        };
+        let Some(row) = slots
+            .place
+            .get(&(level, start.to_bits()))
+            .and_then(|&k| slots.rows.get(k))
+            .copied()
+        else {
+            return;
+        };
+        if row.opens() {
+            self.open_stack(a, path, level, start, cx);
+            return;
+        }
+        let parent = slots
+            .opened
+            .iter()
+            .map(|&o| slots.rows[o])
+            .filter(|p| p.depth < row.depth && holds(p, row.start))
+            .max_by_key(|p| p.depth);
+        if let Some(p) = parent {
+            let focus = self.top_of(path, level, start);
+            self.toggle_stack_at(a, p.level, p.start, focus, cx);
+        }
     }
 
     fn toggle_stack_at(
@@ -1823,6 +1864,28 @@ impl Timelines {
 
     /// Where the table's ruler is in its window: its top, and how tall it
     /// is, logical px.
+    /// What is at `x`, `y` px from the panel ruler's left and top, side by
+    /// side: a slot's dot on its lane (false), or an open slot's pill
+    /// (true), each a button.
+    pub(super) fn panel_ruler_hit(&self, x: f32, y: f32) -> Option<(SlotRow, bool)> {
+        self.layout(Axis::Panel)?;
+        let lane = ((y - LANE_TOP) / LANE).round().max(0.0) as u8;
+        if let Some(r) = self.slot_at(x).filter(|r| r.opens() && r.depth == lane) {
+            return Some((r, false));
+        }
+        self.band_at(x, Some(lane)).map(|r| (r, true))
+    }
+
+    /// What is at `x` px from the table ruler's left and window y `y`,
+    /// side by side: an open row's pill (true), or a row's dot (false).
+    pub(super) fn table_ruler_hit(&self, x: f32, y: f32) -> Option<(SlotRow, bool)> {
+        self.layout(Axis::Table)?;
+        if let Some(r) = self.table_band_at(x, y) {
+            return Some((r, true));
+        }
+        self.stack_at(y).filter(SlotRow::opens).map(|r| (r, false))
+    }
+
     /// The open row of stacks whose band on the table's ruler is at `x` px
     /// from the ruler's left and window y `y`: on its bar, or its name at
     /// its head. A click there closes it.
@@ -2526,12 +2589,12 @@ impl Timelines {
             })
             // A double click opens its slot, around the commit on top.
             .on_mouse_down(gpui::MouseButton::Left, move |e, _, cx| {
-                let Some(r) = opens.filter(|_| e.click_count >= 2) else {
+                let Some(r) = slot.filter(|_| e.click_count >= 2) else {
                     return;
                 };
                 cx.stop_propagation();
                 opener.update(cx, |t, cx| {
-                    t.open_stack(Axis::Panel, &open_path, r.level, r.start, cx);
+                    t.stack_double(Axis::Panel, &open_path, r.level, r.start, cx);
                 });
             })
             .child(head)

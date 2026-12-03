@@ -144,11 +144,14 @@ Single commits have no dot: they open only whole, with a right click. A click on
 row's words on the ruler, or on a stack, opens it into the stacks
 under it: a year into months, a month into days, a day into hours, an
 hour into its commits. Levels change on a double click, as a row opens into its
-tree: a double click on a stack (or a ruler's words) opens it, a double
-click on an open row's bar or name on the ruler closes it. A stack opens
+tree: a double click on a stack (or a ruler's words) opens it, a press on
+an open row's pill on the ruler (a button, lit under the mouse) folds it
+back into its dot. A stack opens
 around the commit on its top: the finer stack holding it takes its place,
 with that commit still on top and its card glowing a moment, and the rest
-glide out around it; that commit doesn't move at all. Closing a level (on
+glide out around it; that commit doesn't move at all. A double click on a
+single commit folds the row holding it back onto it, and the next double
+click opens it again. Closing a level (on
 the ruler, or **Esc**, which closes the last level opened, one a press)
 folds it back onto the commit it was opened around, again on top and held
 in place. In the window, Esc first closes a commit opened whole. Weeks don't nest. Its rows take its place between
@@ -168,7 +171,7 @@ with no gap, between its neighbours. The ruler has a lane for each level, the
 coarsest on top: a slot that opens is a dot with its words, lit under the
 mouse; opened, it stretches into a pill along its lane, named at its left,
 over the slots it opened into, whose dots, darker, lie on the lane under
-it. A double click on a pill closes it. A slot or row holding a single commit doesn't open. The button
+it. A pill is a button, lit under the mouse: a press folds it back into its dot. A slot or row holding a single commit doesn't open. The button
 again glides the rows back. Closing the window turns the table back into rows before the flip,
 and opening it turns it into time again after.
 

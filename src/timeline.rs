@@ -1535,7 +1535,9 @@ impl Timelines {
                     {
                         return;
                     }
-                    if e.click_count >= 2 {
+                    // A double click opens the row into its chronology; open,
+                    // only its title closes it.
+                    if e.click_count >= 2 && (float || !is_open) {
                         let width = f32::from(bounds.size.width);
                         e2.update(cx, |t, cx| {
                             if float {
@@ -1725,9 +1727,29 @@ impl Timelines {
                         cx.stop_propagation();
                         crate::repo_menu::show(&status, window, cx);
                     })
+                    // Its chronology open, a double click closes it.
+                    .on_mouse_down(gpui::MouseButton::Left, {
+                        let (closer, path) = (this_for_label.clone(), open_path.clone());
+                        move |e, _, cx| {
+                            if e.click_count < 2 {
+                                return;
+                            }
+                            closer.update(cx, |t, cx| {
+                                if t.chrono_open(&path) {
+                                    let width = t.chrono_width;
+                                    t.chrono_press = None;
+                                    t.toggle_chrono(&path, width, cx);
+                                }
+                            });
+                        }
+                    })
                     // Big mode, scrolled to this repo's column; the folder
-                    // when the window is turned off.
+                    // when the window is turned off. Not while its
+                    // chronology is open, whose title takes double clicks.
                     .on_click(move |_, window, cx| {
+                        if this_for_label.read(cx).chrono_open(&open_path) {
+                            return;
+                        }
                         let big = this_for_label.read(cx).state.read(cx).config.window;
                         if big {
                             crate::flip::open_window(window, Some(open_path.clone()), cx);
@@ -1878,7 +1900,8 @@ impl Timelines {
                         return;
                     }
                     let on = hitbox.is_hovered(window);
-                    let x = f32::from(window.mouse_position().x);
+                    let at = window.mouse_position();
+                    let (x, y) = (f32::from(at.x), f32::from(at.y));
                     hover.update(cx, |t, cx| {
                         if t.ruler_lit != on {
                             t.ruler_lit = on;
@@ -1887,10 +1910,9 @@ impl Timelines {
                         // The dot under the mouse lights, inviting a double
                         // click.
                         let hot = on
-                            .then(|| t.slot_at(x - t.ruler_at.0))
+                            .then(|| t.panel_ruler_hit(x - t.ruler_at.0, y - t.ruler_top))
                             .flatten()
-                            .filter(|r| r.opens())
-                            .map(|r| (r.level, r.start as i64));
+                            .map(|(r, _)| (r.level, r.start as i64));
                         if t.ruler_hot != hot {
                             t.ruler_hot = hot;
                             cx.notify();
@@ -1919,31 +1941,21 @@ impl Timelines {
             // the slots under it, a lane lower; one on an open slot's pill
             // closes it.
             .on_mouse_down(gpui::MouseButton::Left, move |e, _, cx| {
-                // Levels change on a double click.
-                if e.click_count < 2 {
-                    return;
-                }
+                // A pill is a button: a press folds it back into its dot. A
+                // dot opens on a double click, as every level does.
                 click.update(cx, |t, cx| {
-                    if t.layout(Axis::Panel).is_none() {
-                        return;
-                    }
                     let x = f32::from(e.position.x) - t.ruler_at.0;
-                    // A slot's dot on its lane opens it; an open slot's pill
-                    // on its lane closes it.
                     let y = f32::from(e.position.y) - t.ruler_top;
-                    let lane = ((y - chrono::LANE_TOP) / chrono::LANE).round().max(0.0) as u8;
-                    let dot = t.slot_at(x).filter(|r| r.opens() && r.depth == lane);
-                    if let Some(r) = dot {
-                        cx.stop_propagation();
-                        t.toggle_stack(Axis::Panel, r.level, r.start, cx);
-                    } else if let Some(r) = t.band_at(x, Some(lane)) {
-                        cx.stop_propagation();
-                        t.toggle_stack(Axis::Panel, r.level, r.start, cx);
-                    } else if let Some(r) = t.slot_at(x)
-                        && r.opens()
-                    {
-                        cx.stop_propagation();
-                        t.toggle_stack(Axis::Panel, r.level, r.start, cx);
+                    match t.panel_ruler_hit(x, y) {
+                        Some((r, true)) if e.click_count == 1 => {
+                            cx.stop_propagation();
+                            t.toggle_stack(Axis::Panel, r.level, r.start, cx);
+                        }
+                        Some((r, false)) if e.click_count >= 2 => {
+                            cx.stop_propagation();
+                            t.toggle_stack(Axis::Panel, r.level, r.start, cx);
+                        }
+                        _ => {}
                     }
                 });
             })
@@ -3123,7 +3135,13 @@ fn chrono_lanes(
     let bold = Look::new(10.5, colors.ruler.opacity(t)).bold();
     for &(a, b, d, r) in &pills {
         let y = lane(d);
-        let tone = colors.ruler.opacity(chrono::ink(r.level) * 0.55 * t);
+        // A button: lit under the mouse, a press folds it back.
+        let on = hot == Some((r.level, r.start as i64));
+        let tone = if on {
+            colors.trunk.opacity(0.75 * t)
+        } else {
+            colors.ruler.opacity(chrono::ink(r.level) * 0.55 * t)
+        };
         let (a0, b0) = (ink::pos(s, a, 1.0), ink::pos(s, b, 1.0));
         window.paint_quad(
             fill(

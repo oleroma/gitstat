@@ -46,6 +46,7 @@ pub(super) struct BandMark {
     pub words: String,
     pub depth: u8,
     pub level: chrono::Level,
+    pub key: (chrono::Level, i64),
 }
 
 /// A row of stacks' words on the ruler: where its middle is, how deep
@@ -208,6 +209,7 @@ fn rows(s: &Scale, len: f32, height: f32, offset: i64, slots: &Slots, slotted: f
             words: slot_words(r.level, r.start, offset).0,
             depth: r.depth,
             level: r.level,
+            key: (r.level, r.start as i64),
         });
     }
     m.bands.sort_by_key(|b| b.depth);
@@ -415,7 +417,8 @@ impl Timelines {
                         return;
                     }
                     let on = hitbox.is_hovered(window);
-                    let y = f32::from(window.mouse_position().y);
+                    let at = window.mouse_position();
+                    let (x, y) = (f32::from(at.x), f32::from(at.y));
                     hover.update(cx, |t, cx| {
                         if t.table_lit != on {
                             t.table_lit = on;
@@ -424,10 +427,9 @@ impl Timelines {
                         // The dot under the mouse lights, inviting a double
                         // click.
                         let hot = on
-                            .then(|| t.stack_at(y))
+                            .then(|| t.table_ruler_hit(x - t.table_ruler_left, y))
                             .flatten()
-                            .filter(|r| r.opens())
-                            .map(|r| (r.level, r.start as i64));
+                            .map(|(r, _)| (r.level, r.start as i64));
                         if t.table_hot != hot {
                             t.table_hot = hot;
                             cx.notify();
@@ -456,18 +458,18 @@ impl Timelines {
                 });
             })
             .on_mouse_down(gpui::MouseButton::Left, move |e, _, cx| {
-                // Levels change on a double click.
-                if e.click_count < 2 {
-                    return;
-                }
+                // A pill is a button: a press folds it back into its dot. A
+                // dot opens on a double click, as every level does.
                 click.update(cx, |t, cx| {
                     let (x, y) = (f32::from(e.position.x), f32::from(e.position.y));
-                    if let Some(r) = t.table_band_at(x - t.table_ruler_left, y) {
-                        t.toggle_stack(Axis::Table, r.level, r.start, cx);
-                    } else if let Some(r) = t.stack_at(y)
-                        && r.opens()
-                    {
-                        t.toggle_stack(Axis::Table, r.level, r.start, cx);
+                    match t.table_ruler_hit(x - t.table_ruler_left, y) {
+                        Some((r, true)) if e.click_count == 1 => {
+                            t.toggle_stack(Axis::Table, r.level, r.start, cx);
+                        }
+                        Some((r, false)) if e.click_count >= 2 => {
+                            t.toggle_stack(Axis::Table, r.level, r.start, cx);
+                        }
+                        _ => {}
                     }
                 });
             })
@@ -655,10 +657,16 @@ fn paint_ruler(
                 continue;
             }
             let x = ink::pos(s, lane(b.depth as f32), 1.0);
+            // A button: lit under the mouse, a press folds it back.
+            let tone = if r.hot == Some(b.key) {
+                colors.trunk.opacity(0.75 * t)
+            } else {
+                colors.ruler.opacity(chrono::ink(b.level) * 0.55 * t)
+            };
             window.paint_quad(
                 fill(
                     Bounds::new(point(px(x - 3.5), px(a)), size(px(7.0), px(z - a))),
-                    colors.ruler.opacity(chrono::ink(b.level) * 0.55 * t),
+                    tone,
                 )
                 .corner_radii(gpui::Corners::all(px(3.5))),
             );

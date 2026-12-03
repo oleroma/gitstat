@@ -239,9 +239,8 @@ impl Timelines {
         if self.table_on() && !p.ctrl && self.layout(Axis::Table).is_some() {
             if p.clicks >= 2
                 && let Some(stack) = self.stack_here(&p.path, f32::from(p.start.y))
-                && stack.opens()
             {
-                self.open_stack(Axis::Table, &p.path, stack.level, stack.start, cx);
+                self.stack_double(Axis::Table, &p.path, stack.level, stack.start, cx);
             }
             return;
         }
