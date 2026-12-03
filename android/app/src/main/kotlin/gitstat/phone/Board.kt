@@ -401,24 +401,24 @@ private fun TreeCanvas(repo: Repo, tree: Tree) {
             for ((i, commit) in repo.commits.withIndex()) {
                 val o = opened[commit.id]
                 Column(Modifier.fillMaxWidth()) {
-                    // The whole message, the row as tall as it needs: its first line level with the dot.
+                    // The message, the row as tall as it needs: its first line level with the dot.
                     Row(
                         Modifier.heightIn(min = row).padding(end = 8.dp)
                             .onSizeChanged { if (heights[commit.id] != it.height) heights[commit.id] = it.height },
                         verticalAlignment = androidx.compose.ui.Alignment.Top,
                     ) {
-                        Column(Modifier.weight(1f).padding(vertical = lineGap)) {
-                            Text(
-                                commit.subject,
-                                color = c.text,
-                                fontSize = 13.sp,
-                                lineHeight = 18.sp,
-                                fontWeight = if (o?.open == true) FontWeight.SemiBold else FontWeight.Normal,
-                            )
-                            if (commit.body.isNotEmpty()) {
-                                Text(commit.body, color = c.text.copy(alpha = 0.8f), fontSize = 12.sp, lineHeight = 17.sp, modifier = Modifier.padding(top = 3.dp))
-                            }
-                        }
+                        // Shut, the message's first two lines; open, all of it.
+                        val all = if (commit.body.isEmpty()) commit.subject else commit.subject + "\n" + commit.body
+                        val isOpen = o?.open == true
+                        Text(
+                            all,
+                            color = c.text,
+                            fontSize = 13.sp,
+                            lineHeight = 18.sp,
+                            maxLines = if (isOpen) Int.MAX_VALUE else 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f).padding(vertical = lineGap),
+                        )
                         // Shown whole past the cap, or capped again.
                         if (o != null && o.open && (o.whole || o.natural > capPx)) {
                             Text(

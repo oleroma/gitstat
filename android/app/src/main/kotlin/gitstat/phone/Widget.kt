@@ -207,6 +207,8 @@ private fun RepoView(repo: Repo, dark: Boolean, prefs: Preferences) {
         return
     }
     val sliceDp = sliceWidthDp(tree)
+    // About how many characters a line of message holds, for "…" (widget text can't ellipsize itself).
+    val perLine = ((LocalSize.current.width.value - 20 - sliceDp - 6) / 7.6f).toInt().coerceAtLeast(10)
     val rows = minOf(repo.commits.size, tree.rows, MAX_COMMITS)
     val opened = prefs[OPEN_COMMITS] ?: emptySet()
     LazyColumn(GlanceModifier.fillMaxSize().padding(top = 2.dp)) {
@@ -234,15 +236,15 @@ private fun RepoView(repo: Repo, dark: Boolean, prefs: Preferences) {
                     )
                 }
                 Spacer(GlanceModifier.width(6.dp))
-                // The whole message, its first line beside the dot; open, its id, who, when and size under it.
+                // The message, its first line beside the dot; open, all of it, then its id, who, when and size.
                 Column(GlanceModifier.defaultWeight().padding(top = 6.dp, bottom = 6.dp)) {
+                    // Shut, the message's first two lines; open, all of it.
+                    val all = if (commit.body.isEmpty()) commit.subject else commit.subject + "\n" + commit.body
                     Text(
-                        commit.subject,
-                        style = TextStyle(color = text, fontSize = 15.sp, fontWeight = if (open) FontWeight.Bold else FontWeight.Normal),
+                        if (open) all else twoLines(all, perLine),
+                        style = TextStyle(color = text, fontSize = 15.sp),
+                        maxLines = if (open) Int.MAX_VALUE else 2,
                     )
-                    if (commit.body.isNotEmpty()) {
-                        Text(commit.body, style = TextStyle(color = text, fontSize = 14.sp), modifier = GlanceModifier.padding(top = 2.dp))
-                    }
                     if (open) OpenCommit(repo, r, prefs[detailKey(commit.id)])
                 }
             }
@@ -272,6 +274,26 @@ private fun OpenCommit(repo: Repo, row: Int, detail: String?) {
 }
 
 private val WHEN = DateTimeFormatter.ofPattern("EEE d MMM yyyy, HH:mm").withZone(ZoneId.systemDefault())
+
+/** [message] cut to about two lines of [perLine] characters, ending in "…" when there's more. */
+private fun twoLines(message: String, perLine: Int): String {
+    val out = StringBuilder()
+    var lines = 0
+    for ((i, line) in message.lines().withIndex()) {
+        val need = maxOf(1, (line.length + perLine - 1) / perLine)
+        if (lines + need > 2) {
+            val room = (2 - lines) * perLine
+            if (i > 0) out.append('\n')
+            out.append(line.take((room - 1).coerceAtLeast(0)).trimEnd()).append('…')
+            return out.toString()
+        }
+        if (i > 0) out.append('\n')
+        out.append(line)
+        lines += need
+        if (lines == 2 && i < message.lines().size - 1) return out.append('…').toString()
+    }
+    return out.toString()
+}
 
 /** A list item's id from its key: the same key, the same id, across updates. */
 private fun stableId(key: String): Long {
