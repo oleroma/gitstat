@@ -19,6 +19,7 @@ import gitstat.core.LocalStatus
 import gitstat.core.GitHub
 import gitstat.core.GitHubException
 import gitstat.core.News
+import gitstat.core.NewsKind
 import gitstat.core.news
 import gitstat.core.Repo
 import gitstat.core.Snapshot
@@ -104,7 +105,7 @@ object Hub {
                 val was = before?.repos?.associateBy { it.slug }.orEmpty()
                 val snap = read.copy(repos = read.repos.map { GitHub.keepDepth(it, was[it.slug]) })
                 publish(store, snap)
-                if (store.notify) tell(context, news(before, snap).filter { it.kind.name in store.newsOn })
+                if (store.notify) tell(context, news(before, snap, NewsKind.entries.filter { it.name in store.newsOn }.toSet()).filter { it.kind.name in store.newsOn })
                 null
             } catch (e: GitHubException) {
                 offline = e.offline
@@ -142,7 +143,7 @@ object Hub {
                 val fresh = GitHub.keepDepth(withContext(Dispatchers.IO) { GitHub(GitHub.https(token)).readOne(repo) }, repo)
                 val snap = before.copy(repos = before.repos.map { if (it.slug == slug) fresh else it })
                 publish(store, snap)
-                if (store.notify) tell(context, news(before, snap).filter { it.kind.name in store.newsOn })
+                if (store.notify) tell(context, news(before, snap, NewsKind.entries.filter { it.name in store.newsOn }.toSet()).filter { it.kind.name in store.newsOn })
                 null
             } catch (e: GitHubException) {
                 if (e.offline) "Offline. ${repo.name} couldn't be read." else e.message ?: "${repo.name} couldn't be read"

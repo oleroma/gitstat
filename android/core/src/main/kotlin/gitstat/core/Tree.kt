@@ -1,6 +1,8 @@
 package gitstat.core
 
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonPrimitive
 
 /** A commit as the tree needs it. [time] is in seconds since 1970. */
 @Serializable
@@ -48,15 +50,17 @@ data class Edge(
     val first: Boolean,
 )
 
+/** What the core's layout answers (`core/src/phone.rs` `layout_json`). */
+@Serializable
+private class Laid(val width: Int, val branches: List<String>, val nodes: IntArray, val edges: IntArray)
+
 /** A piece of a noodle, in rows and lanes. [curve]: an S-bend between lanes. */
 data class Seg(val row1: Float, val lane1: Float, val row2: Float, val lane2: Float, val curve: Boolean)
 
 /**
- * A repo's history laid out as on the PC (a port of src/graph.rs): a lane per line of
- * development, a row per commit, newest first. Lane 0 is the default branch, so the trunk is
- * the straight line. A commit takes the lowest lane already waiting for it, else a free one;
- * its first parent continues in its lane, other parents join a lane waiting for them or open
- * one; two lanes waiting for one commit meet on its dot.
+ * A repo's history laid out as on the PC, by the PC's own code (`core/src/graph.rs`, through
+ * [Native]): a lane per line of development, a row per commit, newest first. Lane 0 is the
+ * default branch, so the trunk is the straight line.
  */
 class Tree private constructor(
     val nodes: List<Node>,
@@ -113,8 +117,9 @@ class Tree private constructor(
         }
 
         /**
-         * Lays out [commits], which must be in [order]. [tips] names the branches at each commit;
-         * [prs] gives a branch's PR, open or draft, by branch name.
+         * Lays out [commits], which must be in [order], with the PC's own layout: the shared
+         * Rust core's (`core/src/graph.rs`), so both draw every tree alike. [tips] names the
+         * branches at each commit; [prs] gives a branch's PR, open or draft, by branch name.
          */
         fun layout(
             commits: List<Commit>,
@@ -122,17 +127,56 @@ class Tree private constructor(
             defaultBranch: String,
             defaultTip: String?,
             prs: Map<String, Pr> = emptyMap(),
-        ): Tree = Builder(tips, defaultBranch, prs).apply {
-            if (defaultTip != null) {
-                lanes += Slot(defaultTip)
-                trunk += defaultTip
+        ): Tree {
+            // Written straight out: thousands of commits, so no JSON tree on the way in either.
+            val input = StringBuilder(commits.size * 100)
+            fun str(v: String) = input.append(JsonPrimitive(v).toString())
+            fun strs(list: List<String>) {
+                input.append('[')
+                list.forEachIndexed { i, v -> if (i > 0) input.append(','); str(v) }
+                input.append(']')
             }
-            commits.forEach { add(it) }
-        }.build()
+            input.append("{\"default_branch\":"); str(defaultBranch)
+            input.append(",\"default_tip\":"); if (defaultTip == null) input.append("null") else str(defaultTip)
+            input.append(",\"tips\":[")
+            var first = true
+            for ((id, names) in tips) {
+                if (!first) input.append(',')
+                first = false
+                input.append('['); str(id); input.append(','); strs(names); input.append(']')
+            }
+            input.append("],\"commits\":[")
+            commits.forEachIndexed { i, c ->
+                if (i > 0) input.append(',')
+                input.append('['); str(c.id); input.append(','); strs(c.parents); input.append(']')
+            }
+            input.append("]}")
+            // Decoded straight into int arrays: no JSON tree, no boxed numbers.
+            val out = Json.decodeFromString<Laid>(Native.layout(input.toString()))
+            val branches = out.branches
+            val n = out.nodes
+            val e = out.edges
+            val nodes = List(n.size / 4) { i ->
+                val branch = n[4 * i + 2].takeIf { it >= 0 }
+                // A PR colours only commits still just on its branch, as on the PC (PrColors::of_node).
+                val pr = branch?.let { prs[branches[it]] }
+                val ink = when (n[4 * i + 1]) {
+                    0 -> Ink.TRUNK
+                    1 -> Ink.MERGED
+                    else -> if (pr == null) Ink.BRANCH else if (pr.draft) Ink.PR_DRAFT else Ink.PR_OPEN
+                }
+                Node(n[4 * i], ink, branch, n[4 * i + 3] == 1)
+            }
+            val edges = List(e.size / 6) { i ->
+                val k = 6 * i
+                Edge(e[k], e[k + 1], e[k + 2], e[k + 3].takeIf { it >= 0 }, e[k + 4].takeIf { it >= 0 }, e[k + 5] == 1)
+            }
+            return Tree(nodes, edges, branches, out.width)
+        }
 
         /**
          * Newest first, but every commit after all its loaded children (GitHub's dates can run
-         * backwards across a rebase). A port of src/github.rs `date_order`.
+         * backwards across a rebase). As `core/src/github.rs` `date_order`, which the phone's own GitHub reads use.
          */
         fun order(commits: List<Commit>): List<Commit> {
             val index = commits.withIndex().associate { (i, c) -> c.id to i }
@@ -153,102 +197,6 @@ class Tree private constructor(
             }
             return out
         }
-    }
-
-    private class Slot(val target: String, val sources: MutableList<Source> = mutableListOf())
-
-    private class Source(val childRow: Int, val childLane: Int, val first: Boolean, val branch: Int?)
-
-    private class Builder(
-        val tips: Map<String, List<String>>,
-        val defaultBranch: String,
-        val prs: Map<String, Pr>,
-    ) {
-        val nodes = mutableListOf<Node>()
-        val edges = mutableListOf<Edge>()
-        val branches = mutableListOf<String>()
-        val branchIds = mutableMapOf<String, Int>()
-        val lanes = mutableListOf<Slot?>()
-        val trunk = mutableSetOf<String>()
-        val merged = mutableSetOf<String>()
-        /** Edges waiting for a parent not loaded yet, by the parent's id. */
-        val open = mutableMapOf<String, MutableList<Int>>()
-        var width = 0
-
-        fun build() = Tree(nodes, edges, branches, maxOf(width, 1))
-
-        fun add(commit: Commit) {
-            val row = nodes.size
-            val waiting = lanes.indices.filter { lanes[it]?.target == commit.id }
-            val lane = waiting.firstOrNull() ?: freeLane()
-            val inherited = lanes[lane]?.sources?.firstOrNull { it.first }?.branch
-            val pending = open.remove(commit.id) ?: mutableListOf()
-            for (i in waiting) {
-                val slot = lanes[i]!!
-                lanes[i] = null
-                for (s in slot.sources) close(pending, s, i, row, lane)
-            }
-            if (pending.isNotEmpty()) open[commit.id] = pending
-
-            val onTrunk = trunk.remove(commit.id)
-            val isMerged = onTrunk || merged.remove(commit.id)
-            if (onTrunk) commit.parents.firstOrNull()?.let { trunk += it }
-            if (isMerged) merged += commit.parents
-
-            // The first-parent child's branch carries down; a tip nothing carries to takes the
-            // branch pointing at it. A branch of its own takes over below another one (stacked
-            // branches keep their colours), but on the trunk only the default branch does.
-            val here = tips[commit.id].orEmpty()
-            val local = if (defaultBranch in here) defaultBranch else here.firstOrNull()
-            val branch = when {
-                inherited == null -> local?.let { id(it) }
-                local != null && branches[inherited] != local && (!onTrunk || local == defaultBranch) -> id(local)
-                else -> inherited
-            }
-            val pr = branch?.let { prs[branches[it]] }
-            val ink = when {
-                onTrunk -> Ink.TRUNK
-                isMerged -> Ink.MERGED
-                pr != null -> if (pr.draft) Ink.PR_DRAFT else Ink.PR_OPEN
-                else -> Ink.BRANCH
-            }
-            nodes += Node(lane, ink, branch, commit.parents.size > 1)
-
-            commit.parents.forEachIndexed { i, parent ->
-                val first = i == 0
-                val via = if (first) {
-                    lanes[lane] = Slot(parent)
-                    lane
-                } else {
-                    lanes.indexOfFirst { it?.target == parent }.takeIf { it >= 0 }
-                        ?: freeLane().also { lanes[it] = Slot(parent) }
-                }
-                lanes[via]!!.sources += Source(row, lane, first, branch)
-                open.getOrPut(parent) { mutableListOf() } += edges.size
-                edges += Edge(row, lane, via, null, null, first)
-            }
-            while (lanes.isNotEmpty() && lanes.last() == null) lanes.removeAt(lanes.size - 1)
-            width = maxOf(width, lanes.size, lane + 1)
-        }
-
-        fun close(pending: MutableList<Int>, s: Source, via: Int, row: Int, lane: Int) {
-            val n = pending.indexOfFirst {
-                val e = edges[it]
-                e.childRow == s.childRow && e.childLane == s.childLane && e.via == via && e.first == s.first
-            }
-            if (n < 0) return
-            val i = pending.removeAt(n)
-            edges[i] = edges[i].copy(parentRow = row, parentLane = lane)
-        }
-
-        fun freeLane(): Int {
-            val i = lanes.indexOfFirst { it == null }
-            if (i >= 0) return i
-            lanes += null
-            return lanes.size - 1
-        }
-
-        fun id(name: String): Int = branchIds.getOrPut(name) { branches += name; branches.size - 1 }
     }
 }
 

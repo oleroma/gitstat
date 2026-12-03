@@ -1,0 +1,172 @@
+{
+  "about": "Two branches stacked one on the other; each keeps its own colour.",
+  "branches": {
+    "main": "c",
+    "stack": "s2",
+    "top": "t2"
+  },
+  "commits": [
+    {
+      "id": "t2",
+      "parents": [
+        "t1"
+      ]
+    },
+    {
+      "id": "t1",
+      "parents": [
+        "s2"
+      ]
+    },
+    {
+      "id": "s2",
+      "parents": [
+        "s1"
+      ]
+    },
+    {
+      "id": "s1",
+      "parents": [
+        "b"
+      ]
+    },
+    {
+      "id": "c",
+      "parents": [
+        "b"
+      ]
+    },
+    {
+      "id": "b",
+      "parents": [
+        "a"
+      ]
+    },
+    {
+      "id": "a",
+      "parents": []
+    }
+  ],
+  "default_branch": "main",
+  "expect": {
+    "edges": [
+      {
+        "child": [
+          0,
+          1
+        ],
+        "first": true,
+        "parent": [
+          1,
+          1
+        ],
+        "via": 1
+      },
+      {
+        "child": [
+          1,
+          1
+        ],
+        "first": true,
+        "parent": [
+          2,
+          1
+        ],
+        "via": 1
+      },
+      {
+        "child": [
+          2,
+          1
+        ],
+        "first": true,
+        "parent": [
+          3,
+          1
+        ],
+        "via": 1
+      },
+      {
+        "child": [
+          3,
+          1
+        ],
+        "first": true,
+        "parent": [
+          5,
+          0
+        ],
+        "via": 1
+      },
+      {
+        "child": [
+          4,
+          0
+        ],
+        "first": true,
+        "parent": [
+          5,
+          0
+        ],
+        "via": 0
+      },
+      {
+        "child": [
+          5,
+          0
+        ],
+        "first": true,
+        "parent": [
+          6,
+          0
+        ],
+        "via": 0
+      }
+    ],
+    "nodes": [
+      {
+        "branch": "top",
+        "class": "branch",
+        "lane": 1,
+        "merge": false
+      },
+      {
+        "branch": "top",
+        "class": "branch",
+        "lane": 1,
+        "merge": false
+      },
+      {
+        "branch": "stack",
+        "class": "branch",
+        "lane": 1,
+        "merge": false
+      },
+      {
+        "branch": "stack",
+        "class": "branch",
+        "lane": 1,
+        "merge": false
+      },
+      {
+        "branch": "main",
+        "class": "trunk",
+        "lane": 0,
+        "merge": false
+      },
+      {
+        "branch": "main",
+        "class": "trunk",
+        "lane": 0,
+        "merge": false
+      },
+      {
+        "branch": "main",
+        "class": "trunk",
+        "lane": 0,
+        "merge": false
+      }
+    ],
+    "width": 2
+  }
+}

@@ -1,0 +1,172 @@
+{
+  "about": "A merge of three branches at once.",
+  "branches": {
+    "main": "m"
+  },
+  "commits": [
+    {
+      "id": "m",
+      "parents": [
+        "c",
+        "x1",
+        "y1"
+      ]
+    },
+    {
+      "id": "y1",
+      "parents": [
+        "b"
+      ]
+    },
+    {
+      "id": "x1",
+      "parents": [
+        "b"
+      ]
+    },
+    {
+      "id": "c",
+      "parents": [
+        "b"
+      ]
+    },
+    {
+      "id": "b",
+      "parents": [
+        "a"
+      ]
+    },
+    {
+      "id": "a",
+      "parents": []
+    }
+  ],
+  "default_branch": "main",
+  "expect": {
+    "edges": [
+      {
+        "child": [
+          0,
+          0
+        ],
+        "first": true,
+        "parent": [
+          3,
+          0
+        ],
+        "via": 0
+      },
+      {
+        "child": [
+          0,
+          0
+        ],
+        "first": false,
+        "parent": [
+          2,
+          1
+        ],
+        "via": 1
+      },
+      {
+        "child": [
+          0,
+          0
+        ],
+        "first": false,
+        "parent": [
+          1,
+          2
+        ],
+        "via": 2
+      },
+      {
+        "child": [
+          1,
+          2
+        ],
+        "first": true,
+        "parent": [
+          4,
+          0
+        ],
+        "via": 2
+      },
+      {
+        "child": [
+          2,
+          1
+        ],
+        "first": true,
+        "parent": [
+          4,
+          0
+        ],
+        "via": 1
+      },
+      {
+        "child": [
+          3,
+          0
+        ],
+        "first": true,
+        "parent": [
+          4,
+          0
+        ],
+        "via": 0
+      },
+      {
+        "child": [
+          4,
+          0
+        ],
+        "first": true,
+        "parent": [
+          5,
+          0
+        ],
+        "via": 0
+      }
+    ],
+    "nodes": [
+      {
+        "branch": "main",
+        "class": "trunk",
+        "lane": 0,
+        "merge": true
+      },
+      {
+        "branch": null,
+        "class": "merged",
+        "lane": 2,
+        "merge": false
+      },
+      {
+        "branch": null,
+        "class": "merged",
+        "lane": 1,
+        "merge": false
+      },
+      {
+        "branch": "main",
+        "class": "trunk",
+        "lane": 0,
+        "merge": false
+      },
+      {
+        "branch": "main",
+        "class": "trunk",
+        "lane": 0,
+        "merge": false
+      },
+      {
+        "branch": "main",
+        "class": "trunk",
+        "lane": 0,
+        "merge": false
+      }
+    ],
+    "width": 3
+  }
+}

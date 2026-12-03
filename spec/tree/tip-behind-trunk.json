@@ -1,0 +1,99 @@
+{
+  "about": "A branch whose tip is an old trunk commit, as after a fast-forward merge.",
+  "branches": {
+    "main": "d",
+    "old": "b"
+  },
+  "commits": [
+    {
+      "id": "d",
+      "parents": [
+        "c"
+      ]
+    },
+    {
+      "id": "c",
+      "parents": [
+        "b"
+      ]
+    },
+    {
+      "id": "b",
+      "parents": [
+        "a"
+      ]
+    },
+    {
+      "id": "a",
+      "parents": []
+    }
+  ],
+  "default_branch": "main",
+  "expect": {
+    "edges": [
+      {
+        "child": [
+          0,
+          0
+        ],
+        "first": true,
+        "parent": [
+          1,
+          0
+        ],
+        "via": 0
+      },
+      {
+        "child": [
+          1,
+          0
+        ],
+        "first": true,
+        "parent": [
+          2,
+          0
+        ],
+        "via": 0
+      },
+      {
+        "child": [
+          2,
+          0
+        ],
+        "first": true,
+        "parent": [
+          3,
+          0
+        ],
+        "via": 0
+      }
+    ],
+    "nodes": [
+      {
+        "branch": "main",
+        "class": "trunk",
+        "lane": 0,
+        "merge": false
+      },
+      {
+        "branch": "main",
+        "class": "trunk",
+        "lane": 0,
+        "merge": false
+      },
+      {
+        "branch": "main",
+        "class": "trunk",
+        "lane": 0,
+        "merge": false
+      },
+      {
+        "branch": "main",
+        "class": "trunk",
+        "lane": 0,
+        "merge": false
+      }
+    ],
+    "width": 1
+  }
+}

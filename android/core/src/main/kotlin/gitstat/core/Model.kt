@@ -39,6 +39,8 @@ data class Pr(
     val checks: String = Checks.NONE.name,
     /** It can't merge cleanly. */
     val conflicts: Boolean = false,
+    /** Its head commit, so failing checks on the same commit aren't told twice. */
+    val head: String = "",
 ) {
     val reviewState: Review get() = runCatching { Review.valueOf(review) }.getOrDefault(Review.NONE)
     val checksState: Checks get() = runCatching { Checks.valueOf(checks) }.getOrDefault(Checks.NONE)

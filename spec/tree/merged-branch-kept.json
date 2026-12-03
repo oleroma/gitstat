@@ -1,0 +1,160 @@
+{
+  "about": "A merged branch whose ref still points at its tip below the trunk.",
+  "branches": {
+    "feat": "f2",
+    "main": "m"
+  },
+  "commits": [
+    {
+      "id": "m",
+      "parents": [
+        "c",
+        "f2"
+      ]
+    },
+    {
+      "id": "f2",
+      "parents": [
+        "f1"
+      ]
+    },
+    {
+      "id": "c",
+      "parents": [
+        "b"
+      ]
+    },
+    {
+      "id": "f1",
+      "parents": [
+        "b"
+      ]
+    },
+    {
+      "id": "b",
+      "parents": [
+        "a"
+      ]
+    },
+    {
+      "id": "a",
+      "parents": []
+    }
+  ],
+  "default_branch": "main",
+  "expect": {
+    "edges": [
+      {
+        "child": [
+          0,
+          0
+        ],
+        "first": true,
+        "parent": [
+          2,
+          0
+        ],
+        "via": 0
+      },
+      {
+        "child": [
+          0,
+          0
+        ],
+        "first": false,
+        "parent": [
+          1,
+          1
+        ],
+        "via": 1
+      },
+      {
+        "child": [
+          1,
+          1
+        ],
+        "first": true,
+        "parent": [
+          3,
+          1
+        ],
+        "via": 1
+      },
+      {
+        "child": [
+          2,
+          0
+        ],
+        "first": true,
+        "parent": [
+          4,
+          0
+        ],
+        "via": 0
+      },
+      {
+        "child": [
+          3,
+          1
+        ],
+        "first": true,
+        "parent": [
+          4,
+          0
+        ],
+        "via": 1
+      },
+      {
+        "child": [
+          4,
+          0
+        ],
+        "first": true,
+        "parent": [
+          5,
+          0
+        ],
+        "via": 0
+      }
+    ],
+    "nodes": [
+      {
+        "branch": "main",
+        "class": "trunk",
+        "lane": 0,
+        "merge": true
+      },
+      {
+        "branch": "feat",
+        "class": "merged",
+        "lane": 1,
+        "merge": false
+      },
+      {
+        "branch": "main",
+        "class": "trunk",
+        "lane": 0,
+        "merge": false
+      },
+      {
+        "branch": "feat",
+        "class": "merged",
+        "lane": 1,
+        "merge": false
+      },
+      {
+        "branch": "main",
+        "class": "trunk",
+        "lane": 0,
+        "merge": false
+      },
+      {
+        "branch": "main",
+        "class": "trunk",
+        "lane": 0,
+        "merge": false
+      }
+    ],
+    "width": 2
+  }
+}

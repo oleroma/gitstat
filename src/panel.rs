@@ -813,8 +813,8 @@ pub fn then_window(anchor: Anchor, cx: &mut App) {
     let remaining = |s: &Slide| s.len.saturating_sub(s.start.elapsed());
     let mut wait = slot.slide.as_ref().map_or(Duration::ZERO, remaining);
     if !settled {
-        // Sliding away (a double click's second click toggled it): back
-        // at once, without sliding in again.
+        // Sliding away (a double click's first click toggled an open
+        // panel): back at once, without sliding in again.
         let leaving = open_now;
         if leaving {
             close(cx);

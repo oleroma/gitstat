@@ -14,7 +14,7 @@ mod folder_icons;
 #[cfg(any(windows, test))]
 mod github;
 #[cfg(any(windows, test))]
-mod graph;
+use gitstat_core::graph;
 #[cfg(any(windows, test))]
 mod history;
 #[cfg(any(windows, test))]

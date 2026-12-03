@@ -1,0 +1,74 @@
+{
+  "about": "A straight line of commits on the default branch.",
+  "branches": {
+    "main": "c"
+  },
+  "commits": [
+    {
+      "id": "c",
+      "parents": [
+        "b"
+      ]
+    },
+    {
+      "id": "b",
+      "parents": [
+        "a"
+      ]
+    },
+    {
+      "id": "a",
+      "parents": []
+    }
+  ],
+  "default_branch": "main",
+  "expect": {
+    "edges": [
+      {
+        "child": [
+          0,
+          0
+        ],
+        "first": true,
+        "parent": [
+          1,
+          0
+        ],
+        "via": 0
+      },
+      {
+        "child": [
+          1,
+          0
+        ],
+        "first": true,
+        "parent": [
+          2,
+          0
+        ],
+        "via": 0
+      }
+    ],
+    "nodes": [
+      {
+        "branch": "main",
+        "class": "trunk",
+        "lane": 0,
+        "merge": false
+      },
+      {
+        "branch": "main",
+        "class": "trunk",
+        "lane": 0,
+        "merge": false
+      },
+      {
+        "branch": "main",
+        "class": "trunk",
+        "lane": 0,
+        "merge": false
+      }
+    ],
+    "width": 1
+  }
+}

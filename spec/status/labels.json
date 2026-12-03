@@ -1,0 +1,256 @@
+[
+  {
+    "about": "In sync.",
+    "expect": {
+      "label": "✓ current",
+      "synced": true,
+      "tone": "green"
+    },
+    "status": {
+      "ahead": 0,
+      "behind": 0,
+      "detached": null,
+      "dirty": false,
+      "error": null,
+      "fetch_failed": false,
+      "has_upstream": true,
+      "operation": null,
+      "stashes": 0,
+      "unpushed": []
+    }
+  },
+  {
+    "about": "In sync with stashes.",
+    "expect": {
+      "label": "✓ current, 2 stashed",
+      "synced": true,
+      "tone": "green"
+    },
+    "status": {
+      "ahead": 0,
+      "behind": 0,
+      "detached": null,
+      "dirty": false,
+      "error": null,
+      "fetch_failed": false,
+      "has_upstream": true,
+      "operation": null,
+      "stashes": 2,
+      "unpushed": []
+    }
+  },
+  {
+    "about": "Ahead.",
+    "expect": {
+      "label": "⬆2",
+      "synced": false,
+      "tone": "amber"
+    },
+    "status": {
+      "ahead": 2,
+      "behind": 0,
+      "detached": null,
+      "dirty": false,
+      "error": null,
+      "fetch_failed": false,
+      "has_upstream": true,
+      "operation": null,
+      "stashes": 0,
+      "unpushed": []
+    }
+  },
+  {
+    "about": "Behind.",
+    "expect": {
+      "label": "⬇1",
+      "synced": false,
+      "tone": "red"
+    },
+    "status": {
+      "ahead": 0,
+      "behind": 1,
+      "detached": null,
+      "dirty": false,
+      "error": null,
+      "fetch_failed": false,
+      "has_upstream": true,
+      "operation": null,
+      "stashes": 0,
+      "unpushed": []
+    }
+  },
+  {
+    "about": "Diverged and dirty.",
+    "expect": {
+      "label": "⬆2 ⬇1 diverged dirty",
+      "synced": false,
+      "tone": "red"
+    },
+    "status": {
+      "ahead": 2,
+      "behind": 1,
+      "detached": null,
+      "dirty": true,
+      "error": null,
+      "fetch_failed": false,
+      "has_upstream": true,
+      "operation": null,
+      "stashes": 0,
+      "unpushed": []
+    }
+  },
+  {
+    "about": "No upstream.",
+    "expect": {
+      "label": "no upstream",
+      "synced": false,
+      "tone": "amber"
+    },
+    "status": {
+      "ahead": 0,
+      "behind": 0,
+      "detached": null,
+      "dirty": false,
+      "error": null,
+      "fetch_failed": false,
+      "has_upstream": false,
+      "operation": null,
+      "stashes": 0,
+      "unpushed": []
+    }
+  },
+  {
+    "about": "Detached.",
+    "expect": {
+      "label": "detached at 1a2b3c4",
+      "synced": false,
+      "tone": "amber"
+    },
+    "status": {
+      "ahead": 0,
+      "behind": 0,
+      "detached": "1a2b3c4",
+      "dirty": false,
+      "error": null,
+      "fetch_failed": false,
+      "has_upstream": false,
+      "operation": null,
+      "stashes": 0,
+      "unpushed": []
+    }
+  },
+  {
+    "about": "A rebase half done.",
+    "expect": {
+      "label": "rebasing 3/7",
+      "synced": false,
+      "tone": "red"
+    },
+    "status": {
+      "ahead": 0,
+      "behind": 0,
+      "detached": null,
+      "dirty": false,
+      "error": null,
+      "fetch_failed": false,
+      "has_upstream": true,
+      "operation": "rebasing 3/7",
+      "stashes": 0,
+      "unpushed": []
+    }
+  },
+  {
+    "about": "Another branch unpushed.",
+    "expect": {
+      "label": "wip unpushed",
+      "synced": false,
+      "tone": "amber"
+    },
+    "status": {
+      "ahead": 0,
+      "behind": 0,
+      "detached": null,
+      "dirty": false,
+      "error": null,
+      "fetch_failed": false,
+      "has_upstream": true,
+      "operation": null,
+      "stashes": 0,
+      "unpushed": [
+        [
+          "wip",
+          1
+        ]
+      ]
+    }
+  },
+  {
+    "about": "Several branches unpushed, with a stash.",
+    "expect": {
+      "label": "2 branches unpushed 1 stashed",
+      "synced": false,
+      "tone": "amber"
+    },
+    "status": {
+      "ahead": 0,
+      "behind": 0,
+      "detached": null,
+      "dirty": false,
+      "error": null,
+      "fetch_failed": false,
+      "has_upstream": true,
+      "operation": null,
+      "stashes": 1,
+      "unpushed": [
+        [
+          "wip",
+          1
+        ],
+        [
+          "x",
+          3
+        ]
+      ]
+    }
+  },
+  {
+    "about": "An error reading the repo.",
+    "expect": {
+      "label": "error: not a git repository",
+      "synced": false,
+      "tone": "red"
+    },
+    "status": {
+      "ahead": 0,
+      "behind": 0,
+      "detached": null,
+      "dirty": false,
+      "error": "not a git repository\nmore",
+      "fetch_failed": false,
+      "has_upstream": true,
+      "operation": null,
+      "stashes": 0,
+      "unpushed": []
+    }
+  },
+  {
+    "about": "A failed fetch, local state kept.",
+    "expect": {
+      "label": "error: could not resolve host",
+      "synced": false,
+      "tone": "red"
+    },
+    "status": {
+      "ahead": 1,
+      "behind": 0,
+      "detached": null,
+      "dirty": false,
+      "error": "could not resolve host",
+      "fetch_failed": true,
+      "has_upstream": true,
+      "operation": null,
+      "stashes": 0,
+      "unpushed": []
+    }
+  }
+]

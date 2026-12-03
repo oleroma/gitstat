@@ -115,6 +115,9 @@ pub struct Tray {
     /// Whether `open_panel` and `open_window` are in the menu right now.
     panel_shown: Cell<bool>,
     window_shown: Cell<bool>,
+    /// A double click was just mapped: the button's release that follows
+    /// it is part of it, not a click of its own.
+    after_double: Cell<bool>,
     refresh: MenuItem,
     settings: MenuItem,
     quit: MenuItem,
@@ -181,6 +184,7 @@ impl Tray {
             open_window,
             panel_shown: Cell::new(true),
             window_shown: Cell::new(true),
+            after_double: Cell::new(false),
             refresh,
             settings,
             quit,
@@ -280,11 +284,22 @@ impl Tray {
                 rect,
                 position,
                 ..
-            }) => Some(TrayAction::LeftClick(self.anchor(rect, position))),
+            }) => {
+                // Windows sends a double click as down, up, double click,
+                // up: the second up would toggle the panel the double
+                // click is turning into the window away again.
+                if self.after_double.replace(false) {
+                    return None;
+                }
+                Some(TrayAction::LeftClick(self.anchor(rect, position)))
+            }
             Input::Tray(TrayIconEvent::DoubleClick {
                 button: MouseButton::Left,
                 ..
-            }) => Some(TrayAction::DoubleClick),
+            }) => {
+                self.after_double.set(true);
+                Some(TrayAction::DoubleClick)
+            }
             Input::Menu(event) => self.map_menu(event),
             _ => None,
         }

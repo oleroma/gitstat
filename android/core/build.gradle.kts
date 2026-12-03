@@ -19,4 +19,18 @@ dependencies {
     testImplementation(kotlin("test"))
 }
 
-tasks.test { useJUnitPlatform() }
+// The tree is laid out by the shared Rust core (core/ at the repo's root) through
+// android/native; the tests load it built for this machine, from the repo's build/target.
+val repoRoot = rootDir.parentFile
+val cargoTarget = repoRoot.resolve("build/target")
+val buildNative by tasks.registering(Exec::class) {
+    workingDir = repoRoot
+    environment("CARGO_TARGET_DIR", cargoTarget.absolutePath)
+    commandLine("cargo", "build", "--locked", "-p", "gitstat-native", "--release")
+}
+
+tasks.test {
+    useJUnitPlatform()
+    dependsOn(buildNative)
+    systemProperty("java.library.path", cargoTarget.resolve("release").absolutePath)
+}

@@ -18,7 +18,7 @@
 //! and lanes are positions that the view maps to the strip (rows run right
 //! to left) or the column (rows run down), or anything in between.
 
-use crate::history::{Commit, Ref, Refs};
+use crate::commits::{Commit, Ref, Refs};
 use std::collections::{HashMap, HashSet};
 
 /// A row and lane. Fractional when a noodle bends between lanes.
@@ -593,6 +593,89 @@ pub fn noodle(a: Point, b: Point, flow: Point) -> [Point; 4] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The shared spec's tree cases (`spec/tree`), which the phone's `Tree.kt` must lay out
+    /// the same way. `GITSTAT_BLESS=1` writes what this layout gives as each case's `expect`.
+    #[test]
+    fn lays_out_the_shared_spec_cases() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../spec/tree");
+        let bless = std::env::var_os("GITSTAT_BLESS").is_some();
+        let mut cases: Vec<_> = std::fs::read_dir(&dir)
+            .expect("spec/tree")
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        cases.sort();
+        assert!(!cases.is_empty());
+        for path in cases {
+            let text = std::fs::read_to_string(&path).unwrap();
+            let mut case: serde_json::Value = serde_json::from_str(&text).unwrap();
+            let got = spec_layout(&case);
+            if bless {
+                case["expect"] = got;
+                std::fs::write(&path, serde_json::to_string_pretty(&case).unwrap() + "\n").unwrap();
+            } else {
+                assert_eq!(case["expect"], got, "{}", path.display());
+            }
+        }
+    }
+
+    /// A spec case laid out as the PC lays out a repo checked out on its default branch, with
+    /// each branch a local ref (the default branch's first).
+    fn spec_layout(case: &serde_json::Value) -> serde_json::Value {
+        use serde_json::json;
+        let default = case["default_branch"].as_str().unwrap();
+        let branches = case["branches"].as_object().unwrap();
+        let tip = branches[default].as_str().unwrap();
+        let mut ctx = ctx(tip, &[]);
+        ctx.refs.head_branch = Some(default.to_string());
+        ctx.default_branch = Some(default.to_string());
+        ctx.default_tip = Some(tip.to_string());
+        ctx.refs.insert(tip, Ref::Local(default.to_string()));
+        for (name, id) in branches {
+            if name != default {
+                ctx.refs
+                    .insert(id.as_str().unwrap(), Ref::Local(name.clone()));
+            }
+        }
+        let commits: Vec<Commit> = case["commits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| {
+                let parents: Vec<&str> = c["parents"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|p| p.as_str().unwrap())
+                    .collect();
+                super::tests::c(c["id"].as_str().unwrap(), &parents)
+            })
+            .collect();
+        let l = layout(&commits, &ctx);
+        let class = |c: Class| match c {
+            Class::Trunk => "trunk",
+            Class::Merged => "merged",
+            Class::Branch => "branch",
+            Class::Unpushed => "unpushed",
+            Class::Unpulled => "unpulled",
+        };
+        json!({
+            "width": l.width,
+            "nodes": l.nodes.iter().map(|n| json!({
+                "lane": n.lane,
+                "class": class(n.class),
+                "branch": n.branch.map(|b| l.branches[b].clone()),
+                "merge": n.merge,
+            })).collect::<Vec<_>>(),
+            "edges": l.edges.iter().map(|e| json!({
+                "child": [e.child.0, e.child.1],
+                "via": e.via,
+                "parent": e.parent.map(|p| [p.0, p.1]),
+                "first": e.first,
+            })).collect::<Vec<_>>(),
+        })
+    }
 
     fn c(id: &str, parents: &[&str]) -> Commit {
         Commit {

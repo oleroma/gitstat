@@ -298,31 +298,60 @@ private fun stableId(key: String): Long {
     return h and Long.MAX_VALUE
 }
 
-/** The repo view's title row: ‹, then the repo's icon and name and how it stands. */
+/** The repo view's header band: its ground, set off from the widget's. */
+private val band = ColorProvider(day = Color(0xFFF1F3F5), night = Color(0xFF35373D))
+/** The back button's circle on the band. */
+private val backGround = ColorProvider(day = Color(0xFFFFFFFF), night = Color(0xFF4A4D55))
+private const val HEADER_DP = 64
+private const val BACK_DP = 44
+
+/**
+ * The repo view's header, on a band of its own: a round back button, then the repo's icon and
+ * name and how it stands. Everything sits on the band's centre line, and the button's circle
+ * has the same inset from the band's left edge as from its top and bottom.
+ */
 @Composable
 private fun RepoHeader(repo: Repo, dark: Boolean, back: androidx.glance.action.Action, title: androidx.glance.action.Action) {
-    Row(GlanceModifier.fillMaxWidth().height(48.dp).padding(horizontal = WIDGET_MARGIN.dp), verticalAlignment = Alignment.CenterVertically) {
-        Box(
-            GlanceModifier.width(40.dp).height(36.dp).cornerRadius(8.dp).background(chip).clickable(back, R.drawable.widget_press),
-            contentAlignment = Alignment.Center,
+    val inset = (HEADER_DP - BACK_DP) / 2
+    Box(GlanceModifier.fillMaxWidth().padding(start = 8.dp, end = 8.dp, top = 6.dp, bottom = 4.dp)) {
+        Row(
+            GlanceModifier.fillMaxWidth().height(HEADER_DP.dp).cornerRadius((HEADER_DP / 2).dp).background(band)
+                .padding(start = inset.dp, end = 16.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text("‹", style = TextStyle(color = text, fontSize = 24.sp, fontWeight = FontWeight.Bold))
-        }
-        Spacer(GlanceModifier.width(10.dp))
-        Row(GlanceModifier.defaultWeight().height(48.dp).clickable(title, R.drawable.widget_press), verticalAlignment = Alignment.CenterVertically) {
-            RepoMark(repo, dark, 22)
-            Spacer(GlanceModifier.width(8.dp))
-            Text(
-                repo.name,
-                style = TextStyle(color = text, fontWeight = FontWeight.Bold, fontSize = 19.sp),
-                maxLines = 1,
-                modifier = GlanceModifier.defaultWeight(),
-            )
-            val unmerged = repo.branches.count { it.hanging }
-            Text(
-                if (unmerged > 0) "$unmerged not merged" else "all merged",
-                style = TextStyle(color = muted, fontSize = 15.sp),
-            )
+            Box(
+                GlanceModifier.size(BACK_DP.dp).cornerRadius((BACK_DP / 2).dp).background(backGround)
+                    .clickable(back, R.drawable.widget_press_round),
+                contentAlignment = Alignment.Center,
+            ) {
+                Image(
+                    ImageProvider(R.drawable.widget_back),
+                    contentDescription = "Back",
+                    colorFilter = androidx.glance.ColorFilter.tint(text),
+                    modifier = GlanceModifier.size(24.dp),
+                )
+            }
+            Spacer(GlanceModifier.width(12.dp))
+            Row(
+                GlanceModifier.defaultWeight().height(HEADER_DP.dp).clickable(title, R.drawable.widget_press),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                RepoMark(repo, dark, 26)
+                Spacer(GlanceModifier.width(10.dp))
+                Text(
+                    repo.name,
+                    style = TextStyle(color = text, fontWeight = FontWeight.Bold, fontSize = 21.sp),
+                    maxLines = 1,
+                    modifier = GlanceModifier.defaultWeight(),
+                )
+                Spacer(GlanceModifier.width(8.dp))
+                val unmerged = repo.branches.count { it.hanging }
+                Text(
+                    if (unmerged > 0) "$unmerged not merged" else "all merged",
+                    style = TextStyle(color = muted, fontSize = 15.sp),
+                    maxLines = 1,
+                )
+            }
         }
     }
 }

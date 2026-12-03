@@ -27,7 +27,7 @@ class MoreHistoryTest {
         val after = gh.more(before)
         assertEquals(listOf("m2", "m1"), after.commits.map { it.id })
         assertTrue("h0:object(oid:\"m1\")" in asked, asked)
-        assertTrue("history(first:${GitHub.MORE_DEPTH})" in asked, asked)
+        assertTrue("history(first:100)" in asked, asked)
     }
 
     @Test

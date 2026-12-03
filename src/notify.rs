@@ -63,33 +63,31 @@ pub fn pr_changes(
             continue;
         };
         let name = names.get(path).map_or("", String::as_str);
-        // Only the newest open PRs are read, so one missing before may just
-        // have been updated into the list; numbers only grow, so a new one
-        // is past every number seen before.
-        let newest = before.iter().map(|b| b.number).max().unwrap_or(0);
-        for pr in prs.iter().filter(|p| p.is_open()) {
-            let was = before.iter().find(|b| b.number == pr.number);
-            let what = if cfg.review_requested
-                && pr.review_requested
-                && !was.is_some_and(|b| b.review_requested)
-            {
-                "review asked"
-            } else if cfg.new_pr && was.is_none() && pr.number > newest {
-                "new pull request"
-            } else if cfg.checks_failed
-                && (was.is_some() || pr.number > newest)
-                && pr.checks == Checks::Failing
-                && !was.is_some_and(|b| b.checks == Checks::Failing && b.head_oid == pr.head_oid)
-            {
-                "checks failed"
-            } else {
-                continue;
-            };
-            lines.push(format!("{name} #{}: {what} · {}", pr.number, pr.title));
+        let want = gitstat_core::news::Wanted {
+            review: cfg.review_requested,
+            opened: cfg.new_pr,
+            checks: cfg.checks_failed,
+        };
+        let before: Vec<_> = before.iter().map(facts).collect();
+        let now: Vec<_> = prs.iter().map(facts).collect();
+        for (number, what) in gitstat_core::news::pr_news(want, &before, &now) {
+            let title = prs.iter().find(|p| p.number == number).map_or("", |p| p.title.as_str());
+            lines.push(format!("{name} #{number}: {} · {title}", what.words()));
         }
     }
     lines.sort();
     lines
+}
+
+/// What the shared core's notification rules need of a pull request.
+fn facts(p: &Pr) -> gitstat_core::news::PrFacts<'_> {
+    gitstat_core::news::PrFacts {
+        number: p.number,
+        open: p.is_open(),
+        review_requested: p.review_requested,
+        checks_failing: p.checks == Checks::Failing,
+        head: p.head_oid.as_str(),
+    }
 }
 
 /// What a fetch brought in on one remote branch.

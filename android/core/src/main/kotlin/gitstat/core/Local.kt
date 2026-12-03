@@ -1,6 +1,14 @@
 package gitstat.core
 
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.boolean
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
 import org.eclipse.jgit.api.Git
 import org.eclipse.jgit.lib.BranchTrackingStatus
 import org.eclipse.jgit.lib.Config
@@ -49,49 +57,45 @@ data class LocalStatus(
     /** The newest commit on any branch, seconds since 1970. */
     val lastCommit: Long = 0,
 ) {
-    val synced: Boolean
-        get() = error == null && hasUpstream && !dirty && ahead == 0 && behind == 0 &&
-            operation == null && unpushed.isEmpty()
+    /** Its state in words, colour and sync, worked out by the PC's own code (`core/src/status.rs`). */
+    @kotlinx.serialization.Transient
+    private val words: Words = Words.of(this)
+
+    val synced: Boolean get() = words.synced
+
+    /** The PC's colours: red needs you (behind, diverged, half done, an error), amber is only local work. */
+    val tone: Tone get() = words.tone
+
+    /** Short text such as `⬆2 ⬇1 diverged dirty` or `✓ current`, word for word the PC's. */
+    val label: String get() = words.label
 
     val offTrunk: Boolean
         get() = detached != null || (branch != null && trunk != null && branch != trunk)
 
-    /** The PC's colours: red needs you (behind, diverged, an error), amber is only local work. */
-    val tone: Tone
-        get() = when {
-            error != null && !fetchFailed -> Tone.RED
-            behind > 0 || fetchFailed -> Tone.RED
-            !synced -> Tone.AMBER
-            else -> Tone.GREEN
-        }
-
-    /** Short text such as `⬆2 ⬇1 diverged dirty` or `✓ current`, word for word the PC's. */
-    val label: String
-        get() {
-            if (error != null && !fetchFailed) return "error: ${error.lineSequence().first()}"
-            val parts = mutableListOf<String>()
-            when {
-                operation != null -> parts += operation
-                detached != null -> parts += "detached at $detached"
-                !hasUpstream -> parts += "no upstream"
-            }
-            if (ahead > 0) parts += "⬆$ahead"
-            if (behind > 0) parts += "⬇$behind"
-            if (ahead > 0 && behind > 0) parts += "diverged"
-            if (dirty) parts += "dirty"
-            when (unpushed.size) {
-                0 -> {}
-                1 -> parts += "${unpushed[0]} unpushed"
-                else -> parts += "${unpushed.size} branches unpushed"
-            }
-            if (fetchFailed) parts += "fetch failed"
-            val stashed = if (stashes > 0) "$stashes stashed" else null
-            return if (parts.isEmpty()) {
-                if (stashed != null) "✓ current, $stashed" else "✓ current"
-            } else {
-                (parts + listOfNotNull(stashed)).joinToString(" ")
+    private class Words(val label: String, val synced: Boolean, val tone: Tone) {
+        companion object {
+            fun of(s: LocalStatus): Words {
+                val input = buildJsonObject {
+                    put("ahead", s.ahead)
+                    put("behind", s.behind)
+                    put("dirty", s.dirty)
+                    put("has_upstream", s.hasUpstream)
+                    put("error", s.error)
+                    put("operation", s.operation)
+                    put("detached", s.detached)
+                    put("unpushed", JsonArray(s.unpushed.map { JsonPrimitive(it) }))
+                    put("stashes", s.stashes)
+                }
+                val out = Json.parseToJsonElement(Native.status(input.toString())).jsonObject
+                val tone = when (out["tone"]!!.jsonPrimitive.content) {
+                    "green" -> Tone.GREEN
+                    "amber" -> Tone.AMBER
+                    else -> Tone.RED
+                }
+                return Words(out["label"]!!.jsonPrimitive.content, out["synced"]!!.jsonPrimitive.boolean, tone)
             }
         }
+    }
 }
 
 enum class Tone { GREEN, AMBER, RED }

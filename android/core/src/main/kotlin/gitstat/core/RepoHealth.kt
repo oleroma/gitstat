@@ -1,5 +1,15 @@
 package gitstat.core
 
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.boolean
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.int
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
 import java.time.Instant
 
 /*
@@ -27,7 +37,7 @@ data class HealthPr(val pr: Pr, val ahead: Int?)
 
 data class RepoHealth(
     val prs: List<HealthPr>,
-    /** Every branch but the default one, by fate, newest first within each. */
+    /** Every branch but the default one, by fate: hanging ones oldest first, the rest newest first. */
     val fates: Map<Fate, List<Branch>>,
     /** Commits on each of the last [HEALTH_DAYS] days, oldest first, today last. */
     val days: IntArray,
@@ -37,38 +47,48 @@ data class RepoHealth(
     val partial: Boolean,
     /** Branches the default branch has moved past, that would need updating. */
     val behind: List<Branch>,
+    /** The chart's caption, the PC's own: "12 commits in 30 days, on 5 days". */
+    val words: String = "",
 ) {
     val total: Int get() = days.sum()
     val active: Int get() = days.count { it > 0 }
 
-    /** The chart's caption, as the PC's: "12 commits in 30 days, on 5 days". */
-    fun activityWords(): String =
-        "$total commit${if (total == 1) "" else "s"} in $HEALTH_DAYS days, on $active day${if (active == 1) "" else "s"}" +
-            if (partial) " (of the commits read)" else ""
+    fun activityWords(): String = words
 
     companion object {
+        /**
+         * [repo]'s health as the PC's health view works it out (`core/src/health.rs`): its
+         * branches by fate (hanging ones oldest first, the likeliest forgotten) and its activity.
+         */
         fun of(repo: Repo, now: Long): RepoHealth {
-            val fates = repo.branches.groupBy {
-                when {
-                    !it.hanging -> Fate.MERGED
-                    it.pr != null -> Fate.IN_REVIEW
-                    else -> Fate.HANGING
-                }
-            }.mapValues { (_, list) -> list.sortedByDescending { it.committedAt } }
-            val days = IntArray(HEALTH_DAYS)
-            for (c in repo.commits) {
-                val age = (now - c.time).coerceAtLeast(0) / 86_400
-                if (age < HEALTH_DAYS) days[HEALTH_DAYS - 1 - age.toInt()]++
+            val input = buildJsonObject {
+                put("now", now)
+                // The whole history is read when no commit's parent is missing, as in a clone.
+                put("complete", GitHub.openEnds(repo.commits).isEmpty())
+                put("times", JsonArray(repo.commits.map { JsonPrimitive(it.time) }))
+                put("branches", JsonArray(repo.branches.map { b ->
+                    buildJsonObject {
+                        put("name", b.name)
+                        put("merged", !b.hanging)
+                        put("time", seconds(b.committedAt) ?: 0)
+                        put("pr", b.pr?.let { if (it.draft) "draft" else "open" })
+                    }
+                }))
             }
-            val oldest = repo.commits.minOfOrNull { it.time }
-            val prs = repo.openPrs.map { pr -> HealthPr(pr, repo.branches.firstOrNull { it.name == pr.headBranch }?.notInMain) }
+            val out = Json.parseToJsonElement(Native.health(input.toString())).jsonObject
+            val byName = repo.branches.associateBy { it.name }
+            fun list(key: String) = out[key]!!.jsonArray.mapNotNull { byName[it.jsonPrimitive.content] }
+            val fates = mapOf(Fate.MERGED to list("merged"), Fate.IN_REVIEW to list("in_review"), Fate.HANGING to list("hanging"))
+                .filterValues { it.isNotEmpty() }
+            val prs = repo.openPrs.map { pr -> HealthPr(pr, byName[pr.headBranch]?.notInMain) }
             return RepoHealth(
                 prs = prs.sortedByDescending { it.pr.number },
                 fates = fates,
-                days = days,
+                days = out["days"]!!.jsonArray.map { it.jsonPrimitive.int }.toIntArray(),
                 newest = repo.commits.maxOfOrNull { it.time } ?: 0,
-                partial = oldest != null && now - oldest < HEALTH_DAYS * 86_400L,
+                partial = out["partial"]!!.jsonPrimitive.boolean,
                 behind = repo.branches.filter { it.hanging && it.mainAhead > 0 },
+                words = out["words"]!!.jsonPrimitive.content,
             )
         }
 

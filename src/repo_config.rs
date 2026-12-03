@@ -36,7 +36,7 @@ pub enum Guard {
 pub const SAFE_ARGS: [&str; 2] = ["-c", "core.fsmonitor=false"];
 
 /// How every warning starts, so the label can show it as one.
-pub const WARNING: &str = "unsafe .git/config";
+pub const WARNING: &str = gitstat_core::status::WARNING;
 
 impl Guard {
     /// The warning the repo shows instead of an error, if any.

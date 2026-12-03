@@ -12,7 +12,7 @@ use crate::view::Palette;
 use gpui::{AnyElement, Hsla, IntoElement, ParentElement, Styled, div, prelude::*, px};
 
 /// Days the activity chart covers.
-const DAYS: usize = 30;
+use gitstat_core::health::DAYS;
 /// The activity chart's height, logical px.
 const CHART: f32 = 44.0;
 /// Merged pull requests listed under the open ones.
@@ -211,22 +211,11 @@ fn activity(
     colors: &Colors,
     now: i64,
 ) -> AnyElement {
-    let mut days = [0u32; DAYS];
-    for c in &g.commits {
-        let age = (now - c.time).max(0) / 86_400;
-        if (age as usize) < DAYS {
-            days[DAYS - 1 - age as usize] += 1;
-        }
-    }
-    let total: u32 = days.iter().sum();
-    let most = days.iter().copied().max().unwrap_or(0).max(1);
-    let active = days.iter().filter(|&&n| n > 0).count();
     // History loads a page at a time: when the oldest loaded commit is
     // within the chart, older days may be missing.
-    let partial = !g.end
-        && g.commits
-            .last()
-            .is_some_and(|c| now - c.time < (DAYS as i64) * 86_400);
+    let act = gitstat_core::health::Activity::of(g.commits.iter().map(|c| c.time), now, g.end);
+    let days = act.days;
+    let most = days.iter().copied().max().unwrap_or(0).max(1);
     let bars = div()
         .flex()
         .items_end()
@@ -244,16 +233,7 @@ fn activity(
                 .rounded_sm()
                 .bg(if n == 0 { p.border } else { colors.trunk })
         }));
-    let mut lines = vec![format!(
-        "{total} commit{} in {DAYS} days, on {active} day{}{}",
-        if total == 1 { "" } else { "s" },
-        if active == 1 { "" } else { "s" },
-        if partial {
-            " (of the commits read so far)"
-        } else {
-            ""
-        }
-    )];
+    let mut lines = vec![act.words()];
     if status.last_commit > 0 {
         lines.push(format!(
             "Newest commit on any branch {} ago",

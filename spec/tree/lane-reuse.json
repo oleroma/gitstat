@@ -1,0 +1,184 @@
+{
+  "about": "A lane freed by a finished branch is taken by the next one.",
+  "branches": {
+    "main": "d",
+    "y": "y1"
+  },
+  "commits": [
+    {
+      "id": "y1",
+      "parents": [
+        "c"
+      ]
+    },
+    {
+      "id": "d",
+      "parents": [
+        "c"
+      ]
+    },
+    {
+      "id": "c",
+      "parents": [
+        "m"
+      ]
+    },
+    {
+      "id": "m",
+      "parents": [
+        "b",
+        "x1"
+      ]
+    },
+    {
+      "id": "x1",
+      "parents": [
+        "a"
+      ]
+    },
+    {
+      "id": "b",
+      "parents": [
+        "a"
+      ]
+    },
+    {
+      "id": "a",
+      "parents": []
+    }
+  ],
+  "default_branch": "main",
+  "expect": {
+    "edges": [
+      {
+        "child": [
+          0,
+          1
+        ],
+        "first": true,
+        "parent": [
+          2,
+          0
+        ],
+        "via": 1
+      },
+      {
+        "child": [
+          1,
+          0
+        ],
+        "first": true,
+        "parent": [
+          2,
+          0
+        ],
+        "via": 0
+      },
+      {
+        "child": [
+          2,
+          0
+        ],
+        "first": true,
+        "parent": [
+          3,
+          0
+        ],
+        "via": 0
+      },
+      {
+        "child": [
+          3,
+          0
+        ],
+        "first": true,
+        "parent": [
+          5,
+          0
+        ],
+        "via": 0
+      },
+      {
+        "child": [
+          3,
+          0
+        ],
+        "first": false,
+        "parent": [
+          4,
+          1
+        ],
+        "via": 1
+      },
+      {
+        "child": [
+          4,
+          1
+        ],
+        "first": true,
+        "parent": [
+          6,
+          0
+        ],
+        "via": 1
+      },
+      {
+        "child": [
+          5,
+          0
+        ],
+        "first": true,
+        "parent": [
+          6,
+          0
+        ],
+        "via": 0
+      }
+    ],
+    "nodes": [
+      {
+        "branch": "y",
+        "class": "branch",
+        "lane": 1,
+        "merge": false
+      },
+      {
+        "branch": "main",
+        "class": "trunk",
+        "lane": 0,
+        "merge": false
+      },
+      {
+        "branch": "main",
+        "class": "trunk",
+        "lane": 0,
+        "merge": false
+      },
+      {
+        "branch": "main",
+        "class": "trunk",
+        "lane": 0,
+        "merge": true
+      },
+      {
+        "branch": null,
+        "class": "merged",
+        "lane": 1,
+        "merge": false
+      },
+      {
+        "branch": "main",
+        "class": "trunk",
+        "lane": 0,
+        "merge": false
+      },
+      {
+        "branch": "main",
+        "class": "trunk",
+        "lane": 0,
+        "merge": false
+      }
+    ],
+    "width": 2
+  }
+}

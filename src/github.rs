@@ -18,7 +18,7 @@
 
 use crate::git;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -37,93 +37,8 @@ const MAX_REPO_PAGES: usize = 10;
 /// A new repo list waits this long for more changes before a poll.
 const SETTLE: Duration = Duration::from_secs(3);
 
-/// The graph colours branches by the same states.
-pub use crate::graph::PrState;
-
-/// The head commit's combined checks.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Checks {
-    Passing,
-    Failing,
-    Pending,
-    /// No checks ran.
-    None,
-}
-
-/// GitHub's review decision.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Review {
-    Approved,
-    ChangesRequested,
-    Required,
-    /// No review needed by branch protection, and none given.
-    None,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Mergeable {
-    Yes,
-    Conflicts,
-    /// GitHub hasn't worked it out yet.
-    Unknown,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Pr {
-    pub number: u64,
-    pub title: String,
-    pub url: String,
-    pub state: PrState,
-    pub author: String,
-    /// The head branch's name, as in the head repo (maybe a fork).
-    pub head_branch: String,
-    pub head_oid: String,
-    /// The head branch is in another repo (a fork), so it isn't the
-    /// local or origin branch of the same name.
-    pub cross_repo: bool,
-    pub review: Review,
-    /// The signed-in user is asked to review it.
-    pub review_requested: bool,
-    pub checks: Checks,
-    pub mergeable: Mergeable,
-    /// ISO 8601, so it sorts as text.
-    pub updated_at: String,
-}
-
-impl Pr {
-    pub fn is_open(&self) -> bool {
-        matches!(self.state, PrState::Open | PrState::Draft)
-    }
-
-    /// Whether this PR is the one for the branch `name`, given the repo's
-    /// branch `tips` (full refname, commit). A fork's PR never is. A merged
-    /// or closed one is only while the local or origin branch still points
-    /// at its head: a branch name used again later is a new branch.
-    pub fn is_for(&self, name: &str, tips: &[(String, String)]) -> bool {
-        if self.cross_repo || self.head_branch != name {
-            return false;
-        }
-        if self.is_open() {
-            return true;
-        }
-        let refs = [
-            format!("refs/heads/{name}"),
-            format!("refs/remotes/origin/{name}"),
-        ];
-        let mut known = tips.iter().filter(|(r, _)| refs.contains(r)).peekable();
-        known.peek().is_none() || known.any(|(_, oid)| *oid == self.head_oid)
-    }
-
-    /// Something for the user to act on: a review asked of them, failing
-    /// checks, conflicts or requested changes.
-    pub fn needs_attention(&self) -> bool {
-        self.is_open()
-            && (self.review_requested
-                || self.checks == Checks::Failing
-                || self.mergeable == Mergeable::Conflicts
-                || self.review == Review::ChangesRequested)
-    }
-}
+use gitstat_core::github::{COMMIT_FIELDS, PR_FRAGMENT, commits_of, date_order, nodes, pr};
+pub use gitstat_core::github::{Checks, Mergeable, Pr, PrState, Review, unix_time};
 
 /// A repo of the signed-in account (or one of its organisations) on GitHub.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -356,7 +271,7 @@ fn account_repos() -> Result<Vec<RemoteRepo>, String> {
 /// The account's repos that aren't among `cloned` (`owner/name`, matched
 /// ignoring case as GitHub does), most recently pushed first.
 fn not_cloned(all: Vec<RemoteRepo>, cloned: &[&str]) -> Vec<RemoteRepo> {
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
     let mut out: Vec<RemoteRepo> = all
         .into_iter()
         .filter(|r| !cloned.iter().any(|c| c.eq_ignore_ascii_case(&r.slug)))
@@ -418,7 +333,7 @@ fn parse_repo(n: &Value) -> Option<RemoteRepo> {
         fork: n["isFork"].as_bool().unwrap_or(false),
         pushed_at: s(&n["pushedAt"]),
         default_branch: s(&branch["name"]),
-        checks: checks(branch["target"]["statusCheckRollup"]["state"].as_str()),
+        checks: Checks::of(branch["target"]["statusCheckRollup"]["state"].as_str()),
         open_prs: n["pullRequests"]["totalCount"].as_u64().unwrap_or(0),
     })
 }
@@ -470,9 +385,7 @@ fn history_query(owner: &str, name: &str) -> String {
     // The default branch comes with its own history too: it may be older
     // than the newest REMOTE_BRANCHES branches.
     let target = format!(
-        "target{{...on Commit{{oid history(first:{REMOTE_DEPTH}){{nodes{{oid \
-         committedDate messageHeadline message author{{name email}} \
-         parents(first:3){{nodes{{oid}}}}}}}}}}}}"
+        "target{{...on Commit{{oid history(first:{REMOTE_DEPTH}){{nodes{{{COMMIT_FIELDS}}}}}}}}}"
     );
     format!(
         "query{{repository(owner:\"{owner}\",name:\"{name}\"){{defaultBranchRef{{name {target}}} \
@@ -492,7 +405,7 @@ fn parse_history(json: &Value) -> Option<RemoteHistory> {
             .map(str::to_string),
         ..Default::default()
     };
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
     let default = &repo["defaultBranchRef"];
     let refs = std::iter::once(default).chain(
         repo["refs"]["nodes"]
@@ -506,105 +419,10 @@ fn parse_history(json: &Value) -> Option<RemoteHistory> {
             continue;
         };
         out.branches.push((branch.to_string(), tip.to_string()));
-        for c in r["target"]["history"]["nodes"]
-            .as_array()
-            .into_iter()
-            .flatten()
-        {
-            let Some(id) = c["oid"].as_str() else {
-                continue;
-            };
-            if !seen.insert(id.to_string()) {
-                continue;
-            }
-            out.commits.push(crate::history::Commit {
-                id: id.to_string(),
-                parents: c["parents"]["nodes"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|p| p["oid"].as_str().map(str::to_string))
-                    .collect(),
-                author: c["author"]["name"].as_str().unwrap_or("").to_string(),
-                email: c["author"]["email"].as_str().unwrap_or("").to_string(),
-                time: c["committedDate"].as_str().and_then(unix_time).unwrap_or(0),
-                subject: c["messageHeadline"].as_str().unwrap_or("").to_string(),
-                message: c["message"].as_str().unwrap_or("").trim_end().to_string(),
-            });
-        }
+        commits_of(&r["target"]["history"], &mut seen, &mut out.commits);
     }
     out.commits = date_order(out.commits);
     Some(out)
-}
-
-/// Seconds since 1970 for an ISO 8601 UTC time as GitHub writes it:
-/// `2026-11-01T14:05:00Z`.
-pub(crate) fn unix_time(s: &str) -> Option<i64> {
-    let b = s.as_bytes();
-    if b.len() < 19 {
-        return None;
-    }
-    let n = |r: std::ops::Range<usize>| s.get(r)?.parse::<i64>().ok();
-    let (y, m, d) = (n(0..4)?, n(5..7)?, n(8..10)?);
-    let (hh, mm, ss) = (n(11..13)?, n(14..16)?, n(17..19)?);
-    // Days from 1970-01-01 to y-m-d, by the civil-from-days algorithm.
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let mp = (m + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe - 719_468;
-    Some(days * 86_400 + hh * 3_600 + mm * 60 + ss)
-}
-
-/// Newest first, with every commit after all of its children (what the
-/// graph layout needs, as `git log --date-order` gives): of the commits
-/// whose children are all placed, the newest goes next.
-fn date_order(commits: Vec<crate::history::Commit>) -> Vec<crate::history::Commit> {
-    use std::collections::{BinaryHeap, HashMap};
-    let index: HashMap<&str, usize> = commits
-        .iter()
-        .enumerate()
-        .map(|(i, c)| (c.id.as_str(), i))
-        .collect();
-    let mut children = vec![0usize; commits.len()];
-    for c in &commits {
-        for p in &c.parents {
-            if let Some(&i) = index.get(p.as_str()) {
-                children[i] += 1;
-            }
-        }
-    }
-    let mut ready: BinaryHeap<(i64, std::cmp::Reverse<usize>)> = children
-        .iter()
-        .enumerate()
-        .filter(|(_, n)| **n == 0)
-        .map(|(i, _)| (commits[i].time, std::cmp::Reverse(i)))
-        .collect();
-    let mut order = Vec::with_capacity(commits.len());
-    while let Some((_, std::cmp::Reverse(i))) = ready.pop() {
-        order.push(i);
-        for p in &commits[i].parents {
-            if let Some(&j) = index.get(p.as_str()) {
-                children[j] -= 1;
-                if children[j] == 0 {
-                    ready.push((commits[j].time, std::cmp::Reverse(j)));
-                }
-            }
-        }
-    }
-    let mut slots: Vec<Option<crate::history::Commit>> = commits.into_iter().map(Some).collect();
-    order.into_iter().filter_map(|i| slots[i].take()).collect()
-}
-
-fn checks(state: Option<&str>) -> Checks {
-    match state {
-        Some("SUCCESS") => Checks::Passing,
-        Some("FAILURE" | "ERROR") => Checks::Failing,
-        Some("PENDING" | "EXPECTED") => Checks::Pending,
-        _ => Checks::None,
-    }
 }
 
 fn gh_graphql(query: &str) -> Result<Value, String> {
@@ -661,12 +479,8 @@ fn query(slugs: &[&str]) -> String {
              orderBy:{{field:UPDATED_AT,direction:DESC}}){{nodes{{...pr}}}}}}"
         ));
     }
-    q.push_str(
-        "}fragment pr on PullRequest{number title url state isDraft updatedAt \
-         author{login} headRefName headRefOid isCrossRepository reviewDecision mergeable \
-         reviewRequests(first:20){nodes{requestedReviewer{...on User{login}}}} \
-         commits(last:1){nodes{commit{statusCheckRollup{state}}}}}",
-    );
+    q.push('}');
+    q.push_str(PR_FRAGMENT);
     q
 }
 
@@ -680,67 +494,14 @@ fn parse(json: &Value, count: usize) -> Vec<Option<Vec<Pr>>> {
             if !repo.is_object() {
                 return None;
             }
-            let nodes = |key: &str| {
-                repo[key]["nodes"]
-                    .as_array()
-                    .cloned()
-                    .unwrap_or_default()
-                    .into_iter()
-            };
             Some(
-                nodes("open")
-                    .chain(nodes("done"))
-                    .filter_map(|n| parse_pr(&n, viewer))
+                nodes(&repo["open"])
+                    .chain(nodes(&repo["done"]))
+                    .filter_map(|n| pr(n, viewer))
                     .collect(),
             )
         })
         .collect()
-}
-
-fn parse_pr(n: &Value, viewer: &str) -> Option<Pr> {
-    let s = |v: &Value| v.as_str().unwrap_or("").to_string();
-    let state = match (
-        n["state"].as_str()?,
-        n["isDraft"].as_bool().unwrap_or(false),
-    ) {
-        ("OPEN", true) => PrState::Draft,
-        ("OPEN", false) => PrState::Open,
-        ("MERGED", _) => PrState::Merged,
-        ("CLOSED", _) => PrState::Closed,
-        _ => return None,
-    };
-    let review = match n["reviewDecision"].as_str() {
-        Some("APPROVED") => Review::Approved,
-        Some("CHANGES_REQUESTED") => Review::ChangesRequested,
-        Some("REVIEW_REQUIRED") => Review::Required,
-        _ => Review::None,
-    };
-    let mergeable = match n["mergeable"].as_str() {
-        Some("MERGEABLE") => Mergeable::Yes,
-        Some("CONFLICTING") => Mergeable::Conflicts,
-        _ => Mergeable::Unknown,
-    };
-    let checks = checks(n["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["state"].as_str());
-    let review_requested = !viewer.is_empty()
-        && n["reviewRequests"]["nodes"].as_array().is_some_and(|a| {
-            a.iter()
-                .any(|r| r["requestedReviewer"]["login"].as_str() == Some(viewer))
-        });
-    Some(Pr {
-        number: n["number"].as_u64()?,
-        title: s(&n["title"]),
-        url: s(&n["url"]),
-        state,
-        author: s(&n["author"]["login"]),
-        head_branch: s(&n["headRefName"]),
-        head_oid: s(&n["headRefOid"]),
-        cross_repo: n["isCrossRepository"].as_bool().unwrap_or(false),
-        review,
-        review_requested,
-        checks,
-        mergeable,
-        updated_at: s(&n["updatedAt"]),
-    })
 }
 
 /// The open pull requests to list in the panel, most pressing first: a
@@ -765,23 +526,7 @@ pub fn panel_order<'a>(prs: impl Iterator<Item = (&'a Path, &'a Pr)>) -> Vec<(&'
 
 /// An open pull request for other modules' tests.
 #[cfg(test)]
-pub fn tests_pr() -> Pr {
-    Pr {
-        number: 1,
-        title: "t".into(),
-        url: String::new(),
-        state: PrState::Open,
-        author: "a".into(),
-        head_branch: "b".into(),
-        head_oid: String::new(),
-        cross_repo: false,
-        review: Review::None,
-        review_requested: false,
-        checks: Checks::None,
-        mergeable: Mergeable::Unknown,
-        updated_at: "2026-11-01T00:00:00Z".into(),
-    }
-}
+pub use gitstat_core::github::tests_pr;
 
 #[cfg(test)]
 mod tests {
@@ -858,7 +603,7 @@ mod tests {
 
     #[test]
     fn panel_order_puts_review_requests_first_and_drops_closed() {
-        let base = parse_pr(&node(1, "OPEN", false), "").unwrap();
+        let base = pr(&node(1, "OPEN", false), "").unwrap();
         let mk = |n: u64, f: &dyn Fn(&mut Pr)| {
             let mut p = base.clone();
             p.number = n;
@@ -963,34 +708,9 @@ mod tests {
     }
 
     #[test]
-    fn a_pr_is_for_its_own_branch_only() {
-        let tips = |oid: &str| vec![("refs/heads/b".to_string(), oid.to_string())];
-        let mut pr = tests_pr();
-        pr.head_oid = "old".into();
-        assert!(pr.is_for("b", &tips("new")));
-        assert!(!pr.is_for("c", &tips("new")));
-        pr.state = PrState::Merged;
-        // A merged PR claims the branch only while it still points at its head.
-        assert!(pr.is_for("b", &tips("old")));
-        assert!(!pr.is_for("b", &tips("new")));
-        assert!(pr.is_for("b", &[]));
-        // A fork's PR with the same branch name never does.
-        pr.cross_repo = true;
-        assert!(!pr.is_for("b", &tips("old")));
-    }
-
-    #[test]
-    fn reads_iso_times() {
-        assert_eq!(unix_time("1970-01-01T00:00:00Z"), Some(0));
-        assert_eq!(unix_time("2026-11-01T14:05:00Z"), Some(1_793_541_900));
-        assert_eq!(unix_time("2000-02-29T12:00:00Z"), Some(951_825_600));
-        assert_eq!(unix_time("nope"), None);
-    }
-
-    #[test]
     fn parses_history_once_per_commit_children_first() {
         let c = |id: &str, t: &str, parents: &[&str]| {
-            json!({"oid": id, "committedDate": t, "messageHeadline": id,
+            json!({"oid": id, "committedDate": t, "message": id,
                    "author": {"name": "a", "email": "a@x"},
                    "parents": {"nodes": parents.iter().map(|p| json!({"oid": p})).collect::<Vec<_>>()}})
         };
