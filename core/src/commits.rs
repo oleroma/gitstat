@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Commit {
     pub id: String,
     /// First parent first; empty for a root commit.

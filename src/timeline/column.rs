@@ -8,7 +8,7 @@
 //! commits not yet pulled stay in sight above it.
 
 use super::open::{At, Tall};
-use super::{Colors, Dot, Grow, STEP, Timelines, ink};
+use super::{Axis, Colors, Dot, Grow, STEP, Timelines, chrono, ink, table_ruler};
 use crate::git::RepoStatus;
 use crate::graph::{self, Class, Seg};
 use crate::history::{self, Ref};
@@ -59,6 +59,9 @@ pub struct Column {
     /// run across the table): where each row in view ends, logical px
     /// down from its body's top, for [`row_lines`].
     pub lines: Option<Vec<f32>>,
+    /// How far it is laid out in time, 0 to 1: its body is lifted that
+    /// much of the way to the table's top, where time starts.
+    pub time: f32,
 }
 
 impl Timelines {
@@ -199,8 +202,12 @@ impl Timelines {
         let path = p.path.clone();
         self.unhover();
         if dy != 0.0 {
-            let together = self.state.read(cx).config.scroll_together;
-            self.scroll_column_px(&path, -dy, together, false, cx);
+            if self.table_on() {
+                self.table_drag(dy, cx);
+            } else {
+                let together = self.state.read(cx).config.scroll_together;
+                self.scroll_column_px(&path, -dy, together, false, cx);
+            }
         }
         Some(dx)
     }
@@ -210,7 +217,10 @@ impl Timelines {
         let Some(p) = self.press.take() else { return };
         if let (false, Some(row)) = (p.dragging, p.row) {
             let together = self.state.read(cx).config.scroll_together;
-            self.toggle_open(&p.path, row, p.ctrl, together, cx);
+            // In time a row can't open across the table, whose rows no
+            // longer line up: the commit opens alone, as with Ctrl.
+            let ctrl = p.ctrl || self.table_on();
+            self.toggle_open(&p.path, row, ctrl, together, cx);
         }
     }
 
@@ -246,6 +256,10 @@ impl Timelines {
     /// Every column back to its newest commits, gliding: a double click
     /// on the health bar.
     pub fn columns_home(&mut self, cx: &mut Context<Self>) {
+        if self.table_on() {
+            self.table_home(cx);
+            return;
+        }
         self.table_top = 0.0;
         let now = Instant::now();
         for slot in self.slots.values_mut() {
@@ -339,7 +353,34 @@ impl Timelines {
         let (health, health_moving) = t.health_shown(&path, now);
         // Wholly the health: no commits under it.
         let only_health = health >= 1.0 && !health_moving;
-        let moving = gliding || grow.going() || t.open_moving(now) || health_moving;
+        // Laid out in time, or on the way: where each commit's row goes
+        // on the table's ruler, and its marks' lines across the column.
+        let (time_e, turning) = t.table_shown(now);
+        let (scale, ruling) = t.scale_on(Axis::Table, now);
+        let len = t.length(Axis::Table);
+        let moving = gliding
+            || grow.going()
+            || t.open_moving(now)
+            || health_moving
+            || turning
+            || (time_e > 0.0 && ruling);
+        let times = graph.as_ref().filter(|_| time_e > 0.0).map(|g| Times {
+            tops: Arc::new(gitstat_core::chrono::column_ys(&g.commits, |time| {
+                chrono::table_y(&scale, len, time) - ROW / 2.0
+            })),
+            e: time_e,
+        });
+        let tall_px = f32::from(window.viewport_size().height);
+        let guides: Vec<(f32, f32)> = if time_e > 0.0 {
+            let m = table_ruler::marks(&scale, len, tall_px, chrono::local_offset());
+            m.coarse
+                .into_iter()
+                .filter(|c| c.0 > chrono::TABLE_HEAD && c.0 < tall_px)
+                .map(|c| (c.0, c.2))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let copied = t
             .copied
             .as_ref()
@@ -355,6 +396,7 @@ impl Timelines {
             .map(|g| {
                 Geometry::new(g, dirty, top)
                     .with_tall(tall.iter().map(|t| (t.pos, t.height)).collect())
+                    .with_times(times.clone())
             })
             .unwrap_or_default();
         // Rows whose card shows: the mouse brings up no card over them.
@@ -382,20 +424,15 @@ impl Timelines {
         });
         // The rows' text, for the rows that fit the window; the body clips
         // the rest. An open row's cell shows its card under its first line.
-        let tall_px = f32::from(window.viewport_size().height);
+        // In time rows close together run into one another: each covers
+        // the older ones under it, and an open cell covers them all.
         let in_view = geo.rows_in(px(tall_px));
         let web = graph.as_ref().and_then(|g| g.info.web.clone());
         let mut texts: Vec<AnyElement> = Vec::new();
+        let ground = (time_e > 0.0).then_some(p.surface);
         if let Some(g) = &graph {
             let left = geo.text_left();
-            if dirty {
-                texts.push(
-                    row_box(geo.y(geo.wip_pos), left)
-                        .text_color(colors.unpushed)
-                        .child("Uncommitted changes")
-                        .into_any_element(),
-                );
-            }
+            let mut cells = Vec::new();
             let first = in_view.start.saturating_sub(1);
             for row in first..in_view.end.min(g.commits.len()) {
                 let pos = geo.pos(row);
@@ -403,36 +440,58 @@ impl Timelines {
                     .iter()
                     .find(|c| c.pos == pos as usize)
                     .and_then(|c| c.card.map(|k| (k, c.height)));
-                texts.push(match card {
-                    Some(((id, cell), h)) => t.open_cell(
+                match card {
+                    Some(((id, cell), h)) => cells.push(t.open_cell(
                         this,
                         g,
                         row,
                         &path,
                         (id, cell),
                         (geo.row_top(pos), h, left),
-                        web.as_deref(),
+                        (web.as_deref(), ground),
                         &colors,
                         p,
                         now,
+                    )),
+                    None => texts.push(
+                        row_box(geo.y(pos), left, ground)
+                            .children(t.row_parts(g, row, &colors, p, 1.0, None))
+                            .into_any_element(),
                     ),
-                    None => row_box(geo.y(pos), left)
-                        .children(t.row_parts(g, row, &colors, p, 1.0, None))
-                        .into_any_element(),
-                });
+                }
             }
+            // The newest on top.
+            texts.reverse();
+            if dirty {
+                texts.push(
+                    row_box(geo.y(geo.wip_pos), left, ground)
+                        .text_color(colors.unpushed)
+                        .child("Uncommitted changes")
+                        .into_any_element(),
+                );
+            }
+            texts.extend(cells);
         }
         // Where each row in view ends, for the lines between them.
         let mut bottoms = Vec::new();
-        if together && graph.is_some() {
-            let mut pos = top.floor().max(0.0) as usize;
-            loop {
-                let y = geo.row_top(pos as f32) + geo.height(pos);
-                if y > tall_px {
-                    break;
+        if together && let Some(g) = &graph {
+            if geo.time.is_some() {
+                let last = geo.pos(g.commits.len().saturating_sub(1)) as usize;
+                let from = (geo.pos(in_view.start.min(g.commits.len().saturating_sub(1))) as usize)
+                    .saturating_sub(1);
+                let to = (geo.pos(in_view.end.min(g.commits.len()).saturating_sub(1)) as usize + 1)
+                    .min(last);
+                bottoms.extend((from..=to).map(|pos| geo.bottom(pos)));
+            } else {
+                let mut pos = top.floor().max(0.0) as usize;
+                loop {
+                    let y = geo.bottom(pos);
+                    if y > tall_px {
+                        break;
+                    }
+                    bottoms.push(y);
+                    pos += 1;
                 }
-                bottoms.push(y);
-                pos += 1;
             }
         }
 
@@ -443,7 +502,8 @@ impl Timelines {
             let last = geo.pos(g.commits.len().saturating_sub(1));
             (geo.row_top(last) + geo.height(last as usize), g.end)
         });
-        let above_px = geo.start(top);
+        // Where its first row starts: above the body's top, scrolled.
+        let first_top = geo.row_top(0.0);
         let entity = this.clone();
         let (shown, shown_path) = (this.clone(), path.clone());
         let paint_path = path.clone();
@@ -468,16 +528,23 @@ impl Timelines {
                     return;
                 }
                 let dots = window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                    table_ruler::paint_guides(bounds, &guides, time_e, &colors, window);
                     paint_column(bounds, &g, &geo, grow, copied, &colors, window)
                 });
                 let dots = Arc::new(dots);
                 let dots2 = dots.clone();
                 // A column's rows are hit across their whole width and
                 // height, text too.
+                // In time rows run into one another: the dot nearest the
+                // mouse of those whose rows it is on.
                 let at_row = move |dots: &[RowHit], pos: Point<Pixels>| {
                     let y = f32::from(pos.y);
                     dots.iter()
-                        .find(|&&(_, _, top, bottom)| y >= top && y < bottom)
+                        .filter(|&&(_, _, top, bottom)| y >= top && y < bottom)
+                        .min_by(|a, b| {
+                            let d = |h: &&RowHit| (f32::from(h.0.y) - y).abs();
+                            d(a).total_cmp(&d(b))
+                        })
                         .map(|&(at, dot, _, _)| (at, dot))
                 };
                 let quiet_geo = geo.clone();
@@ -539,14 +606,21 @@ impl Timelines {
                 let Some((bottom, end)) = span else {
                     return;
                 };
-                let h = f32::from(bounds.size.height);
-                let above = (above_px / super::FADE).clamp(0.0, 1.0);
+                // What shows of the body: laid out in time, it is lifted
+                // behind the column's header, which cuts it off.
+                let seen = bounds.intersect(&window.content_mask().bounds);
+                if seen.is_empty() {
+                    return;
+                }
+                let top = f32::from(seen.top() - bounds.top());
+                let h = f32::from(seen.bottom() - bounds.top());
+                let above = ((top - first_top) / super::FADE).clamp(0.0, 1.0);
                 let below = if end {
                     ((bottom - h) / super::FADE).clamp(0.0, 1.0)
                 } else {
                     1.0
                 };
-                super::fade_ends(bounds, surface, (above, below), true, window);
+                super::fade_ends(seen, surface, (above, below), true, window);
             },
         )
         .absolute()
@@ -582,7 +656,15 @@ impl Timelines {
                 }
                 cx.stop_propagation();
                 entity.update(cx, |t, cx| {
-                    t.scroll_column_px(&wheel_path, -y, together, true, cx)
+                    // In time every column goes through time together;
+                    // Ctrl+wheel zooms about the mouse.
+                    if !t.table_on() {
+                        t.scroll_column_px(&wheel_path, -y, together, true, cx)
+                    } else if e.modifiers.control {
+                        t.table_zoom(y / ROW, e.position.y, cx)
+                    } else {
+                        t.table_scroll(-y, cx)
+                    }
                 });
             })
             .child(painter)
@@ -613,6 +695,7 @@ impl Timelines {
             // Rows scrolled together line up across the table, so they
             // get lines like the columns'.
             lines: (together && health <= 0.0).then_some(bottoms),
+            time: time_e,
         }
     }
 
@@ -727,7 +810,7 @@ impl Timelines {
         path: &Path,
         (id, cell): (u64, usize),
         (top, h, left): (f32, f32, f32),
-        web: Option<&str>,
+        (web, ground): (Option<&str>, Option<Hsla>),
         colors: &Colors,
         p: &Palette,
         now: Instant,
@@ -811,6 +894,8 @@ impl Timelines {
             .right(px(8.))
             .h(px(h))
             .overflow_hidden()
+            // In time it opens over the rows under it.
+            .when_some(ground, |d, ground| d.bg(ground))
             .on_scroll_wheel(move |e: &ScrollWheelEvent, _, cx| {
                 if !e.modifiers.control {
                     return;
@@ -898,8 +983,10 @@ pub(super) fn at_pos(g: &RepoGraph, dirty: bool, pos: usize) -> Option<At> {
     g.commits.get(row).map(|c| At::Commit(c.id.clone()))
 }
 
-/// A row's text box, centred on `y` in the body, right of the graph.
-fn row_box(y: f32, left: f32) -> gpui::Div {
+/// A row's text box, centred on `y` in the body, right of the graph. On
+/// `ground` it covers what is under it, all but its top px, where the
+/// line over it runs.
+fn row_box(y: f32, left: f32, ground: Option<Hsla>) -> gpui::Div {
     div()
         .absolute()
         .top(px(y - ROW / 2.0))
@@ -910,6 +997,17 @@ fn row_box(y: f32, left: f32) -> gpui::Div {
         .items_center()
         .gap_2()
         .text_xs()
+        .when_some(ground, |d, ground| {
+            d.child(
+                div()
+                    .absolute()
+                    .top(px(1.0))
+                    .bottom_0()
+                    .left(px(-4.0))
+                    .right(px(-8.0))
+                    .bg(ground),
+            )
+        })
 }
 
 /// A branch, tag or stash name beside a hash.
@@ -1301,6 +1399,17 @@ struct Geometry {
     lanes: usize,
     /// The positions taller than `ROW`, in order, and how tall.
     tall: Arc<Vec<(usize, f32)>>,
+    /// Laid out in time ([`Times`]), or on the way there.
+    time: Option<Times>,
+}
+
+/// A column laid out in time: each commit's row's top, logical px from
+/// the top of the table (which the body is lifted to while it shows
+/// time), and how far from its rows to there it is, 0 to 1.
+#[derive(Clone)]
+pub(super) struct Times {
+    pub tops: Arc<Vec<f32>>,
+    pub e: f32,
 }
 
 impl Geometry {
@@ -1315,6 +1424,7 @@ impl Geometry {
             wip_lane: head.map_or(0, |h| g.layout.free_lane_above(h)),
             lanes: g.layout.width.clamp(1, LANES),
             tall: Arc::default(),
+            time: None,
         }
     }
 
@@ -1323,17 +1433,79 @@ impl Geometry {
         self
     }
 
+    fn with_times(mut self, time: Option<Times>) -> Self {
+        self.time = time.filter(|t| t.e > 0.0 && !t.tops.is_empty());
+        self
+    }
+
+    /// The commit row at position `pos`, or none for the
+    /// work-in-progress dot's.
+    fn row_at(&self, pos: usize) -> Option<usize> {
+        if !self.dirty {
+            return Some(pos);
+        }
+        if pos as f32 == self.wip_pos {
+            return None;
+        }
+        if self.head.is_none_or(|h| pos > h) {
+            Some(pos - 1)
+        } else {
+            Some(pos)
+        }
+    }
+
+    /// Where position `pos` starts laid out in time: its commit's top
+    /// (past the last commit, a row each further on), the
+    /// work-in-progress dot a row over HEAD's. Fractional between two.
+    fn time_top(&self, t: &Times, pos: f32) -> f32 {
+        let whole = pos.floor().max(0.0);
+        let at = |p: usize| -> f32 {
+            let tops = &t.tops;
+            let last = tops.len() - 1;
+            match self.row_at(p) {
+                None => tops[self.head.unwrap_or(0).min(last)] - ROW,
+                Some(r) if r <= last => tops[r],
+                Some(r) => tops[last] + (r - last) as f32 * ROW,
+            }
+        };
+        let a = at(whole as usize);
+        let f = pos - whole;
+        if f > 0.0 {
+            a + (at(whole as usize + 1) - a) * f
+        } else {
+            a
+        }
+    }
+
     fn pos(&self, row: usize) -> f32 {
         let shifted = self.dirty && self.head.is_none_or(|h| row >= h);
         row as f32 + if shifted { 1.0 } else { 0.0 }
     }
 
-    /// How tall position `pos` is.
+    /// How tall position `pos` is: in time, a row whatever opens it,
+    /// as its rows' tops stay where their times are.
     fn height(&self, pos: usize) -> f32 {
-        self.tall
+        let plain = self
+            .tall
             .iter()
             .find(|&&(p, _)| p == pos)
-            .map_or(ROW, |&(_, h)| h)
+            .map_or(ROW, |&(_, h)| h);
+        match &self.time {
+            Some(t) => plain + (ROW - plain) * t.e,
+            None => plain,
+        }
+    }
+
+    /// Where the line under position `pos` runs, from the body's top: at
+    /// its foot, or in time, where the next row starts when that comes
+    /// first.
+    fn bottom(&self, pos: usize) -> f32 {
+        let foot = self.row_top(pos as f32) + self.height(pos);
+        if self.time.is_some() {
+            foot.min(self.row_top(pos as f32 + 1.0))
+        } else {
+            foot
+        }
     }
 
     /// How far down from position 0 position `pos` starts; part way into
@@ -1370,9 +1542,14 @@ impl Geometry {
         at as f32 + y / ROW
     }
 
-    /// Where position `pos` starts, from the body's top.
+    /// Where position `pos` starts, from the body's top: in rows, or in
+    /// time, or on the way between.
     fn row_top(&self, pos: f32) -> f32 {
-        self.start(pos) - self.start(self.top)
+        let rows = self.start(pos) - self.start(self.top);
+        match &self.time {
+            Some(t) => rows + (self.time_top(t, pos) - rows) * t.e,
+            None => rows,
+        }
     }
 
     /// y of a position's dot, from the body's top: on its first line.
@@ -1407,12 +1584,37 @@ impl Geometry {
     /// The positions in view for a body this tall, as rows: a row of
     /// slack below for the shift a dirty tree makes.
     fn rows_in(&self, height: Pixels) -> std::ops::Range<usize> {
+        if let Some(t) = &self.time {
+            // Each row's top only ever goes down the column, in rows, in
+            // time and on the way: the first and the last in view.
+            let h = f32::from(height);
+            let n = t.tops.len();
+            let top_of = |r: usize| self.row_top(self.pos(r));
+            let first = partition(n, |r| top_of(r) + ROW < 0.0);
+            let last = partition(n, |r| top_of(r) <= h);
+            return first.saturating_sub(1)..(last + 2).max(first);
+        }
         let first = self.top.floor().max(0.0) as usize;
         let last = self
             .pos_at(self.start(self.top) + f32::from(height))
             .floor() as usize;
         first..last + 2
     }
+}
+
+/// How many of `0..n` come before the first for which `pred` fails, as
+/// `pred` holds for a run from 0 and then never again.
+fn partition(n: usize, pred: impl Fn(usize) -> bool) -> usize {
+    let (mut lo, mut hi) = (0, n);
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if pred(mid) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
 }
 
 /// Where a column body at its newest commits puts its tree, for the flip

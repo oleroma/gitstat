@@ -110,7 +110,14 @@ fn show_window_as(cloaked: bool, cx: &mut App) {
         return;
     };
     if let Some(t) = cx.try_global::<Ui>().map(|ui| ui.timelines.clone()) {
-        t.update(cx, |t, cx| t.show_newest(cx));
+        t.update(cx, |t, cx| {
+            t.show_newest(cx);
+            // Opened without a flip, the table the flip left in rows is
+            // in time again at once; a flip turns it as it lands.
+            if !cloaked {
+                t.resume_table(false, cx);
+            }
+        });
     }
     let remembered = last_place(cx).is_some();
     let (table, known) = {

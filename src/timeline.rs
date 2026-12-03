@@ -10,10 +10,12 @@
 //! mouse against the dots it painted.
 
 mod chrono;
+pub use chrono::Axis;
 mod column;
 mod health;
 pub(crate) mod ink;
 mod open;
+mod table_ruler;
 mod turn;
 
 pub use column::{COLUMN_WIDTH, row_lines};
@@ -354,6 +356,20 @@ pub struct Timelines {
     /// The slots of the open rows at each level, and what they were made
     /// from.
     chrono_layouts: chrono::Layouts,
+    /// The big window's table laid out in time ([`column`]): whether it
+    /// is and how far on its way, the ruler down its columns, how long
+    /// that ruler is, its slots at each level, whether the flip turned it
+    /// off (to turn it on again as the window opens), the mouse on its
+    /// ruler, the ruler's top in its window, logical px, and the time the
+    /// last Ctrl+wheel kept put.
+    table_chrono: chrono::Chrono,
+    table_ruler: chrono::Ruler,
+    table_len: f32,
+    table_layouts: chrono::Layouts,
+    table_parked: bool,
+    table_lit: bool,
+    table_at: f32,
+    table_pivot: Option<(f64, Instant)>,
 }
 
 /// A repo's strip in the panel ([`Timelines::strip`]).
@@ -439,6 +455,14 @@ impl Timelines {
             chrono_glides: Default::default(),
             chrono_focus: None,
             chrono_layouts: Default::default(),
+            table_chrono: chrono::Chrono::closed(),
+            table_ruler: chrono::Ruler::table(),
+            table_len: 0.0,
+            table_layouts: Default::default(),
+            table_parked: false,
+            table_lit: false,
+            table_at: 0.0,
+            table_pivot: None,
         }
     }
 
@@ -1583,11 +1607,11 @@ impl Timelines {
                         .min_by(|a, b| (a.0 - at).abs().total_cmp(&(b.0 - at).abs()));
                     match near {
                         Some(&(home, time)) => t.zoom_about(y / (STEP * 3.0), (time, home), cx),
-                        None => t.zoom(y / (STEP * 3.0), at, width, cx),
+                        None => t.zoom(Axis::Panel, y / (STEP * 3.0), at, width, cx),
                     }
                     return;
                 }
-                t.pan_by(if x.abs() > y.abs() { x } else { y }, cx);
+                t.pan_by(Axis::Panel, if x.abs() > y.abs() { x } else { y }, cx);
             });
         };
         let graph_slot = div()
@@ -1694,7 +1718,7 @@ impl Timelines {
             .collect();
         times.sort_unstable();
         let marks = RulerMarks {
-            side: t.layout().is_some(),
+            side: t.layout(Axis::Panel).is_some(),
             scale,
             strip: t.chrono_width,
             times,
@@ -1706,7 +1730,7 @@ impl Timelines {
         // Beside the trees, under what is in view: how they are laid out,
         // in time or side by side, and side by side, a card for each
         // commit, hour, day, week, month or year.
-        let layout = t.layout();
+        let layout = t.layout(Axis::Panel);
         let chips_left = t.chrono_width + 10.0;
         let chip = |key: &str, words: &'static str, on: bool| {
             div()
@@ -1728,7 +1752,7 @@ impl Timelines {
             .map(|(key, words, on)| {
                 let toggle = this.clone();
                 chip(key, words, on).on_click(move |_, _, cx| {
-                    toggle.update(cx, |t, cx| t.toggle_side(cx));
+                    toggle.update(cx, |t, cx| t.toggle_side(Axis::Panel, cx));
                 })
             }),
         );
@@ -1739,7 +1763,7 @@ impl Timelines {
                 .children(chrono::Level::ALL.into_iter().map(|to| {
                     let pick = this.clone();
                     chip(to.name(), to.name(), to == layout).on_click(move |_, _, cx| {
-                        pick.update(cx, |t, cx| t.set_layout(Some(to), cx));
+                        pick.update(cx, |t, cx| t.set_layout(Axis::Panel, Some(to), cx));
                     })
                 }))
         });
@@ -1800,7 +1824,7 @@ impl Timelines {
                 cx.stop_propagation();
                 wheel.update(cx, |t, cx| {
                     if x.abs() > y.abs() || e.modifiers.shift {
-                        t.pan_by(if x != 0.0 { x } else { y }, cx);
+                        t.pan_by(Axis::Panel, if x != 0.0 { x } else { y }, cx);
                     } else {
                         t.zoom_at(y / (STEP * 3.0), e.position.x, cx);
                     }

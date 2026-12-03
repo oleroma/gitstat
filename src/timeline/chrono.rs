@@ -16,6 +16,15 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+pub use gitstat_core::chrono::{
+    Level, days_from_civil, slot_words, snap, span_words, tiers, unit, unit_words, weekday,
+};
+
+/// When the commit at `row` of `g` was made: see [`gitstat_core::chrono::moment`].
+pub(super) fn moment(g: &RepoGraph, row: usize) -> f64 {
+    gitstat_core::chrono::moment(&g.commits, row)
+}
+
 /// Logical px the time ruler under the panel's top bar takes: a tier of
 /// coarse labels (the month or year), a tier of fine ones, and a band
 /// showing where the open rows' commits fall.
@@ -30,10 +39,9 @@ const MORPH: Duration = Duration::from_millis(340);
 const ZOOM_GLIDE: Duration = Duration::from_millis(160);
 /// One wheel notch zooms by this much.
 const ZOOM_STEP: f32 = 1.3;
-/// The closest and the farthest the ruler zooms: seconds per px. Closest,
-/// a second is a card wide; side by side (the ruler's toggle) lays each
-/// commit out in its own slot.
-const MIN_SPP: f32 = 1.0 / SLOT;
+/// The farthest the ruler zooms: seconds per px. The closest is a second
+/// a slot ([`Ruler::min_spp`]); side by side (the ruler's toggle) lays
+/// each commit out in its own slot.
 const MAX_SPP: f32 = 86_400.0 * 30.0;
 /// Opened alone, a row's newest this many commits fill its strip.
 const FIT: usize = 20;
@@ -67,6 +75,16 @@ pub(super) struct Chrono {
 }
 
 impl Chrono {
+    /// Shut, and at rest.
+    pub(super) fn closed() -> Self {
+        Self {
+            open: false,
+            from: 0.0,
+            start: Instant::now(),
+            over: MORPH,
+        }
+    }
+
     /// How far open it is at `now` along a straight time line.
     fn linear(&self, now: Instant) -> f32 {
         let d = now.saturating_duration_since(self.start).as_secs_f32() / self.over.as_secs_f32();
@@ -109,117 +127,25 @@ pub(super) struct Ruler {
     shift: Option<Shift>,
     /// The level side by side lays out at, kept while in time.
     side: Level,
+    /// Px a slot takes side by side: a card along the panel's strips, a
+    /// row down the table's columns.
+    slot: f32,
 }
 
-/// How the strip lays its commits out side by side: each commit in its
-/// own slot, a card wide, or each hour, day, week, month or year in one,
-/// its commits stacked there.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Level {
-    Each,
-    Hour,
-    Day,
-    Week,
-    Month,
-    Year,
+/// Which ruler: the panel's, along its rows opened into their chronology,
+/// or the big window's, down every column of its table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Axis {
+    Panel,
+    Table,
 }
 
-impl Level {
-    pub const ALL: [Level; 6] = [
-        Level::Each,
-        Level::Hour,
-        Level::Day,
-        Level::Week,
-        Level::Month,
-        Level::Year,
-    ];
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Level::Each => "each",
-            Level::Hour => "hour",
-            Level::Day => "day",
-            Level::Week => "week",
-            Level::Month => "month",
-            Level::Year => "year",
-        }
-    }
-
-    /// The next finer level, which a zoom in goes to.
-    fn finer(self) -> Option<Level> {
-        let i = Level::ALL.iter().position(|&l| l == self)?;
-        i.checked_sub(1).map(|i| Level::ALL[i])
-    }
-
-    /// The next coarser level, which a zoom out goes to.
-    fn coarser(self) -> Option<Level> {
-        let i = Level::ALL.iter().position(|&l| l == self)?;
-        Level::ALL.get(i + 1).copied()
-    }
-
-    /// Where the slot holding `time` starts (local time `offset` seconds
-    /// ahead of UTC): for `Each`, the commit's own moment.
-    fn start(self, time: f64, offset: i64) -> f64 {
-        let local = time.floor() as i64 + offset;
-        let days = local.div_euclid(86_400);
-        let day = match self {
-            Level::Each => return time,
-            Level::Hour => return (local.div_euclid(3_600) * 3_600 - offset) as f64,
-            Level::Day => days,
-            Level::Week => days - ((weekday(days) + 6) % 7) as i64,
-            Level::Month => {
-                let (y, m, _) = civil(days);
-                days_from_civil(y, m, 1)
-            }
-            Level::Year => {
-                let (y, _, _) = civil(days);
-                days_from_civil(y, 1, 1)
-            }
-        };
-        (day * 86_400 - offset) as f64
-    }
-}
 
 /// The slots of the open rows at each level, and what they were made
 /// from.
 pub(super) type Layouts =
     std::cell::RefCell<std::collections::HashMap<Level, (Vec<(usize, i64)>, Arc<Slots>)>>;
 
-/// What a slot of `level` starting at `start` (local time `offset`
-/// seconds ahead of UTC) says on the ruler, and the span around it the
-/// ruler's coarse tier marks: its key, and what it says.
-pub(super) fn slot_words(level: Level, start: f64, offset: i64) -> (String, i64, String) {
-    let local = start.floor() as i64 + offset;
-    let days = local.div_euclid(86_400);
-    let (y, m, d) = civil(days);
-    let mon = MONTHS[(m - 1) as usize];
-    let secs = local.rem_euclid(86_400);
-    match level {
-        Level::Each => (
-            format!(
-                "{:02}:{:02}:{:02}",
-                secs / 3_600,
-                secs % 3_600 / 60,
-                secs % 60
-            ),
-            days,
-            format!("{} {mon} {d}, {y}", DAYS[weekday(days)]),
-        ),
-        Level::Hour => (
-            format!("{:02}:00", secs / 3_600),
-            days,
-            format!("{} {mon} {d}, {y}", DAYS[weekday(days)]),
-        ),
-        Level::Day => (
-            format!("{} {d}", DAYS[weekday(days)]),
-            y * 12 + m,
-            format!("{mon} {y}"),
-        ),
-        Level::Week => (format!("{mon} {d}"), y * 12 + m, format!("{mon} {y}")),
-        Level::Month => (mon.to_string(), y, y.to_string()),
-        Level::Year => (y.to_string(), 0, String::new()),
-    }
-}
 
 /// A change of layout: from `from` (None: in time) at `pan`, how far.
 #[derive(Clone, Copy)]
@@ -277,7 +203,28 @@ impl Default for Ruler {
             level: None,
             shift: None,
             side: Level::Each,
+            slot: SLOT,
         }
+    }
+}
+
+impl Ruler {
+    /// The table's ruler: a slot a row tall.
+    pub(super) fn table() -> Self {
+        Self {
+            slot: super::column::ROW,
+            ..Self::default()
+        }
+    }
+
+    /// The closest it zooms: a second a slot.
+    fn min_spp(&self) -> f32 {
+        1.0 / self.slot
+    }
+
+    /// Its scale at `spp` and `pan`, from its anchor.
+    fn at(&self, spp: f32, pan: f64) -> Scale {
+        Scale::plain(spp, pan, self.anchor).with_slot(self.slot)
     }
 }
 
@@ -290,6 +237,8 @@ pub(super) struct Scale {
     pub anchor: f64,
     pub slots: Option<Arc<Slots>>,
     pub was: Option<Was>,
+    /// Px a slot takes.
+    pub slot: f32,
 }
 
 impl Scale {
@@ -300,7 +249,13 @@ impl Scale {
             anchor,
             slots: None,
             was: None,
+            slot: SLOT,
         }
+    }
+
+    pub fn with_slot(mut self, slot: f32) -> Self {
+        self.slot = slot;
+        self
     }
 
     fn lay(&self, slots: Option<&Slots>, pan: f64, right: f32, time: f64) -> f32 {
@@ -310,10 +265,10 @@ impl Scale {
             Some(s) => {
                 // The newest slot's card ends at the strip's end, so no
                 // card is pushed into its neighbour's place.
-                let end = (right - SLOT / 2.0) as f64 + pan;
+                let end = (right - self.slot / 2.0) as f64 + pan;
                 let n = s.starts.len();
                 let i = s.index(time);
-                (end - SLOT as f64 * n.saturating_sub(1 + i) as f64) as f32
+                (end - self.slot as f64 * n.saturating_sub(1 + i) as f64) as f32
             }
         }
     }
@@ -338,9 +293,9 @@ impl Scale {
         match &self.slots {
             None => self.anchor - back * self.spp as f64,
             Some(s) if !s.starts.is_empty() => {
-                let back = (right - SLOT / 2.0 - x) as f64 + self.pan;
+                let back = (right - self.slot / 2.0 - x) as f64 + self.pan;
                 let n = s.starts.len() as f64;
-                let i = ((n - 1.0) - (back / SLOT as f64).round()).clamp(0.0, n - 1.0);
+                let i = ((n - 1.0) - (back / self.slot as f64).round()).clamp(0.0, n - 1.0);
                 s.starts[i as usize]
             }
             Some(_) => self.anchor,
@@ -360,25 +315,10 @@ impl Scale {
     }
 }
 
-/// When the commit at `row` of `g` was made, to the second, and placed
-/// within its second: commits made in the same second share it evenly,
-/// in their order (the oldest first), so a zoom into the second parts
-/// them.
-pub(super) fn moment(g: &RepoGraph, row: usize) -> f64 {
-    let Some(c) = g.commits.get(row) else {
-        return 0.0;
-    };
-    let same = |r: &usize| g.commits[*r].time == c.time;
-    // Newer rows come first.
-    let newer = (0..row).rev().take_while(same).count();
-    let older = (row + 1..g.commits.len()).take_while(same).count();
-    let n = newer + older + 1;
-    c.time as f64 + older as f64 / n as f64
-}
 
 impl Ruler {
     pub(super) fn shown(&self, now: Instant) -> (Scale, bool) {
-        let to = Scale::plain(self.spp, self.pan, self.anchor);
+        let to = self.at(self.spp, self.pan);
         let Some((spp, pan, anchor, start, over)) = self.glide else {
             return (to, false);
         };
@@ -389,7 +329,7 @@ impl Ruler {
         // Zoomed in steps of a ratio: glides evenly in its log.
         let spp = (spp.ln() + (self.spp.ln() - spp.ln()) * t).exp();
         let anchor = anchor + (self.anchor - anchor) * t as f64;
-        let mut s = Scale::plain(spp, pan + (self.pan - pan) * t as f64, anchor);
+        let mut s = Scale::plain(spp, pan + (self.pan - pan) * t as f64, anchor).with_slot(self.slot);
         // A zoom: its pivot stays exactly where it is on every frame, not
         // only where the glide ends.
         if let Some(p) = self.pivot {
@@ -441,24 +381,75 @@ impl Timelines {
     }
 
     pub(super) fn chrono_moving(&self, now: Instant) -> bool {
+        let ruler = |r: &Ruler| r.shown(now).1 || r.shift.is_some_and(|s| s.morph.shown(now).1);
         self.chrono.values().any(|c| c.shown(now).1)
-            || self.ruler.shown(now).1
-            || self.ruler.shift.is_some_and(|s| s.morph.shown(now).1)
+            || ruler(&self.ruler)
+            || ruler(&self.table_ruler)
+            || self.table_chrono.shown(now).1
             || self.big_moving(now)
+    }
+
+    pub(super) fn ruler_of(&self, a: Axis) -> &Ruler {
+        match a {
+            Axis::Panel => &self.ruler,
+            Axis::Table => &self.table_ruler,
+        }
+    }
+
+    fn ruler_mut(&mut self, a: Axis) -> &mut Ruler {
+        match a {
+            Axis::Panel => &mut self.ruler,
+            Axis::Table => &mut self.table_ruler,
+        }
+    }
+
+    /// How long the ruler's strip is, logical px: the panel's rows' width,
+    /// or the table's height under the columns' headers.
+    pub(super) fn length(&self, a: Axis) -> f32 {
+        match a {
+            Axis::Panel => self.chrono_width,
+            Axis::Table => self.table_len,
+        }
+    }
+
+    /// The trees laid out on the ruler: the panel's rows open into their
+    /// chronology, or every column of the table.
+    fn ruled(&self, a: Axis) -> Vec<(&PathBuf, &RepoGraph)> {
+        let mut out: Vec<(&PathBuf, &RepoGraph)> = match a {
+            Axis::Panel => self
+                .chrono
+                .iter()
+                .filter(|(_, c)| c.open)
+                .filter_map(|(p, _)| Some((p, self.slots.get(p)?.graph.as_deref()?)))
+                .collect(),
+            Axis::Table => self
+                .slots
+                .iter()
+                .filter_map(|(p, s)| Some((p, s.graph.as_deref()?)))
+                .collect(),
+        };
+        // In one order, for the layouts' keys.
+        out.sort_by(|a, b| a.0.cmp(b.0));
+        out
     }
 
     /// The ruler as it shows now: side by side in slots, and on
     /// its way from one layout to another.
     pub(super) fn scale(&self, now: Instant) -> (Scale, bool) {
-        let (mut s, moving) = self.ruler.shown(now);
-        s.slots = self.ruler.level.map(|l| self.slots_for(l));
+        self.scale_on(Axis::Panel, now)
+    }
+
+    pub(super) fn scale_on(&self, a: Axis, now: Instant) -> (Scale, bool) {
+        let r = self.ruler_of(a);
+        let (mut s, moving) = r.shown(now);
+        s.slots = r.level.map(|l| self.slots_for(a, l));
         let mut shifting = false;
-        if let Some(sh) = self.ruler.shift {
+        if let Some(sh) = r.shift {
             let (e, going) = sh.morph.shown(now);
             shifting = going;
             if e < 1.0 {
                 s.was = Some(Was {
-                    slots: sh.from.map(|l| self.slots_for(l)),
+                    slots: sh.from.map(|l| self.slots_for(a, l)),
                     pan: sh.pan,
                     e,
                 });
@@ -467,20 +458,19 @@ impl Timelines {
         (s, moving || shifting)
     }
 
-    /// The slots of the open rows' commits at `level`, kept until their
+    /// The slots of the ruled trees' commits at `level`, kept until their
     /// history changes.
-    fn slots_for(&self, level: Level) -> Arc<Slots> {
-        let rows: Vec<&RepoGraph> = self
-            .chrono
-            .iter()
-            .filter(|(_, c)| c.open)
-            .filter_map(|(p, _)| self.slots.get(p)?.graph.as_deref())
-            .collect();
+    fn slots_for(&self, a: Axis, level: Level) -> Arc<Slots> {
+        let rows = self.ruled(a);
+        let layouts = match a {
+            Axis::Panel => &self.chrono_layouts,
+            Axis::Table => &self.table_layouts,
+        };
         let key: Vec<(usize, i64)> = rows
             .iter()
-            .map(|g| (g.commits.len(), g.commits.first().map_or(0, |c| c.time)))
+            .map(|(_, g)| (g.commits.len(), g.commits.first().map_or(0, |c| c.time)))
             .collect();
-        if let Some((k, s)) = self.chrono_layouts.borrow().get(&level)
+        if let Some((k, s)) = layouts.borrow().get(&level)
             && *k == key
         {
             return s.clone();
@@ -488,36 +478,43 @@ impl Timelines {
         let offset = local_offset();
         let mut starts: Vec<f64> = rows
             .iter()
-            .flat_map(|g| (0..g.commits.len()).map(|r| level.start(moment(g, r), offset)))
+            .flat_map(|(_, g)| (0..g.commits.len()).map(|r| level.start(moment(g, r), offset)))
             .collect();
         starts.sort_by(f64::total_cmp);
         starts.dedup();
         let s = Arc::new(Slots { level, starts });
-        self.chrono_layouts
-            .borrow_mut()
-            .insert(level, (key, s.clone()));
+        layouts.borrow_mut().insert(level, (key, s.clone()));
         s
     }
 
     /// The layout: in time (None), or in slots at a level; changed about
-    /// `x` px along a strip `right` px wide, where what shows stays put.
-    fn lay_out(&mut self, to: Option<Level>, x: f32, right: f32, cx: &mut Context<Self>) {
-        if self.ruler.level == to {
+    /// `x` px along a strip `right` px long, where what shows stays put.
+    fn lay_out(
+        &mut self,
+        a: Axis,
+        to: Option<Level>,
+        x: f32,
+        right: f32,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ruler_of(a).level == to {
             return;
         }
         let now = Instant::now();
-        let (shown, _) = self.scale(now);
+        let (shown, _) = self.scale_on(a, now);
         let time = shown.time(right, x);
-        self.ruler.settle(now);
-        let from = (self.ruler.level, self.ruler.pan);
-        self.ruler.level = to;
+        let slots = to.map(|l| self.slots_for(a, l));
+        let r = self.ruler_mut(a);
+        r.settle(now);
+        let from = (r.level, r.pan);
+        r.level = to;
         if let Some(l) = to {
-            self.ruler.side = l;
+            r.side = l;
         }
-        let mut new = Scale::plain(self.ruler.spp, 0.0, self.ruler.anchor);
-        new.slots = to.map(|l| self.slots_for(l));
-        self.ruler.pan = (x - new.x(right, time)) as f64;
-        self.ruler.shift = Some(Shift {
+        let mut new = r.at(r.spp, 0.0);
+        new.slots = slots;
+        r.pan = (x - new.x(right, time)) as f64;
+        r.shift = Some(Shift {
             from: from.0,
             pan: from.1,
             morph: Chrono {
@@ -527,34 +524,38 @@ impl Timelines {
                 over: MORPH,
             },
         });
-        self.ruler_pivot = None;
-        self.chrono_more(cx);
+        match a {
+            Axis::Panel => self.ruler_pivot = None,
+            Axis::Table => self.table_pivot = None,
+        }
+        self.chrono_more(a, cx);
         self.unhover();
         cx.notify();
     }
 
     /// The strip laid out in time, or side by side, at the level it had
     /// there: the ruler's toggle, about the middle of the strip.
-    pub(super) fn toggle_side(&mut self, cx: &mut Context<Self>) {
-        let to = match self.ruler.level {
+    pub(super) fn toggle_side(&mut self, a: Axis, cx: &mut Context<Self>) {
+        let r = self.ruler_of(a);
+        let to = match r.level {
             Some(_) => None,
-            None => Some(self.ruler.side),
+            None => Some(r.side),
         };
-        self.set_layout(to, cx);
+        self.set_layout(a, to, cx);
     }
 
     /// The strip laid out in time, or in slots at `level`, from the ruler's
     /// buttons: about the middle of the strip.
-    pub(super) fn set_layout(&mut self, to: Option<Level>, cx: &mut Context<Self>) {
-        let width = self.chrono_width;
+    pub(super) fn set_layout(&mut self, a: Axis, to: Option<Level>, cx: &mut Context<Self>) {
+        let width = self.length(a);
         if width > 0.0 {
-            self.lay_out(to, width / 2.0, width, cx);
+            self.lay_out(a, to, width / 2.0, width, cx);
         }
     }
 
     /// The layout the strip has, or goes to.
-    pub(super) fn layout(&self) -> Option<Level> {
-        self.ruler.level
+    pub(super) fn layout(&self, a: Axis) -> Option<Level> {
+        self.ruler_of(a).level
     }
 
     /// Whether `path`'s row is open, or opening.
@@ -564,10 +565,9 @@ impl Timelines {
 
     /// The newest commit among the open rows.
     fn open_newest(&self) -> Option<i64> {
-        self.chrono
-            .iter()
-            .filter(|(_, c)| c.open)
-            .filter_map(|(p, _)| self.slots.get(p)?.graph.as_deref().and_then(newest))
+        self.ruled(Axis::Panel)
+            .into_iter()
+            .filter_map(|(_, g)| newest(g))
             .max()
     }
 
@@ -599,14 +599,13 @@ impl Timelines {
                 let room = (width - 2.0 * PAD).max(STEP);
                 let span = (top - oldest).max(60) as f32;
                 self.ruler = Ruler {
-                    spp: (span / room).clamp(MIN_SPP, MAX_SPP),
+                    spp: (span / room).clamp(self.ruler.min_spp(), MAX_SPP),
                     pan: 0.0,
                     anchor: top as f64,
                     glide: None,
                     pivot: None,
-                    level: self.ruler.level,
-                    side: self.ruler.side,
                     shift: None,
+                    ..self.ruler
                 };
             }
         } else if let Some(top) = self.open_newest() {
@@ -616,7 +615,7 @@ impl Timelines {
                 self.ruler.anchor = top as f64;
             }
         }
-        self.chrono_more(cx);
+        self.chrono_more(Axis::Panel, cx);
         self.unhover();
         cx.notify();
     }
@@ -667,7 +666,7 @@ impl Timelines {
         // Over the words beside the trees, it zooms about the newest end.
         let x = (f32::from(x) - left).min(width);
         self.ruler_pivot = None;
-        self.zoom(notches, x, width, cx);
+        self.zoom(Axis::Panel, notches, x, width, cx);
     }
 
     /// Zooms the ruler by `notches` about the commit made at `time` (the
@@ -702,7 +701,7 @@ impl Timelines {
         } else {
             home.clamp(0.0, width)
         };
-        self.zoom(notches, x, width, cx);
+        self.zoom(Axis::Panel, notches, x, width, cx);
     }
 
     /// Ctrl+wheel on a dot: zooms about its commit, at `time` (its
@@ -716,19 +715,30 @@ impl Timelines {
         let now = Instant::now();
         self.ruler_pivot = Some((time, now));
         let (at, _) = self.scale(now);
-        self.zoom(notches, at.x(width, time), width, cx);
+        self.zoom(Axis::Panel, notches, at.x(width, time), width, cx);
     }
 
     /// Zooms the ruler by `notches` of the wheel (up zooms in), keeping the
-    /// time at `x` (px from the left end of a strip `right` px wide) put.
-    pub(super) fn zoom(&mut self, notches: f32, x: f32, right: f32, cx: &mut Context<Self>) {
+    /// time at `x` (px from the left end of a strip `right` px long) put.
+    pub(super) fn zoom(
+        &mut self,
+        a: Axis,
+        notches: f32,
+        x: f32,
+        right: f32,
+        cx: &mut Context<Self>,
+    ) {
         let now = Instant::now();
-        self.chrono_width = right;
+        match a {
+            Axis::Panel => self.chrono_width = right,
+            Axis::Table => self.table_len = right,
+        }
+        let r = *self.ruler_of(a);
         // Not while the layout changes: one notch, one step.
-        if self.ruler.shift.is_some_and(|s| s.morph.shown(now).1) {
+        if r.shift.is_some_and(|s| s.morph.shown(now).1) {
             return;
         }
-        if let Some(level) = self.ruler.level {
+        if let Some(level) = r.level {
             // Side by side, zooming in goes finer, down to each commit, and
             // zooming out coarser, up to a year: never back to time, which
             // only the toggle does.
@@ -740,55 +750,56 @@ impl Timelines {
                 None
             };
             if let Some(to) = to {
-                self.lay_out(Some(to), x, right, cx);
+                self.lay_out(a, Some(to), x, right, cx);
             }
             return;
         }
-        let to = (self.ruler.spp / ZOOM_STEP.powf(notches)).clamp(MIN_SPP, MAX_SPP);
-        let mut to = snap(self.ruler.spp, to, (right - 2.0 * PAD).max(STEP));
-        if to > self.ruler.spp {
+        let to = (r.spp / ZOOM_STEP.powf(notches)).clamp(r.min_spp(), MAX_SPP);
+        let mut to = snap(r.spp, to, (right - 2.0 * PAD).max(STEP));
+        if to > r.spp {
             // Zoomed out no further than the whole history across the strip.
-            to = to.min(self.max_spp(right).max(self.ruler.spp));
+            to = to.min(self.max_spp(a, right).max(r.spp));
         }
-        if (to - self.ruler.spp).abs() < f32::EPSILON {
-            // The deepest zoom (a second a card) or the widest: it stays.
+        if (to - r.spp).abs() < f32::EPSILON {
+            // The deepest zoom (a second a slot) or the widest: it stays.
             return;
         }
         // The time shown at `x` now stays there, through the glide and
         // after: past the newest end too, rather than move.
-        let (shown, _) = self.scale(now);
+        let (shown, _) = self.scale_on(a, now);
         let time = shown.time(right, x);
-        let new = Scale::plain(to, 0.0, self.ruler.anchor);
-        self.ruler.glide_from(now, ZOOM_GLIDE);
-        self.ruler.pivot = Some(Pivot { time, x, right });
-        self.ruler.spp = to;
-        self.ruler.pan = (x - new.x(right, time)) as f64;
-        let (_, hi) = self.pan_bounds();
-        if self.ruler.pan > hi {
+        let new = r.at(to, 0.0);
+        {
+            let r = self.ruler_mut(a);
+            r.glide_from(now, ZOOM_GLIDE);
+            r.pivot = Some(Pivot { time, x, right });
+            r.spp = to;
+            r.pan = (x - new.x(right, time)) as f64;
+        }
+        let (_, hi) = self.pan_bounds(a);
+        let r = self.ruler_mut(a);
+        if r.pan > hi {
             // Kept from going past the first commit: the pan glides there
             // with the zoom, rather than the pivot holding still and the
             // strip jumping back when it lands.
-            self.ruler.pan = hi;
-            self.ruler.pivot = None;
+            r.pan = hi;
+            r.pivot = None;
         }
-        self.chrono_more(cx);
+        self.chrono_more(a, cx);
         self.unhover();
         cx.notify();
     }
 
-    /// The pan the ruler may have: the open rows' newest commit kept in
+    /// The pan the ruler may have: the ruled trees' newest commit kept in
     /// view on its left, and their oldest commit read so far on its right,
     /// so the strip never shows time before a repo's first commit (older
     /// history loads as that end comes near, and the bound moves with it).
     /// Past the newest end only as far as a zoom has already left it.
-    fn pan_bounds(&self) -> (f64, f64) {
-        let right = self.chrono_width;
+    fn pan_bounds(&self, a: Axis) -> (f64, f64) {
+        let right = self.length(a);
         let mut top = None::<f64>;
         let mut oldest = None::<f64>;
-        for (p, _) in self.chrono.iter().filter(|(_, c)| c.open) {
-            let Some(g) = self.slots.get(p).and_then(|s| s.graph.as_deref()) else {
-                continue;
-            };
+        for (_, g) in self.ruled(a) {
             if let Some(n) = newest(g) {
                 let n = n as f64 + 0.999;
                 top = Some(top.map_or(n, |t: f64| t.max(n)));
@@ -799,9 +810,10 @@ impl Timelines {
             }
         }
         // Where they are, unpanned, in the layout the ruler goes to.
-        let mut at = Scale::plain(self.ruler.spp, 0.0, self.ruler.anchor);
-        at.slots = self.ruler.level.map(|l| self.slots_for(l));
-        let floor = self.ruler.pan.min(0.0);
+        let r = self.ruler_of(a);
+        let mut at = r.at(r.spp, 0.0);
+        at.slots = r.level.map(|l| self.slots_for(a, l));
+        let floor = r.pan.min(0.0);
         let lo = top.map_or(floor, |n| floor.max((PAD - at.x(right, n)) as f64));
         let hi = oldest.map_or(f64::INFINITY, |o| {
             ((right - PAD - at.x(right, o)) as f64).max(lo)
@@ -809,15 +821,13 @@ impl Timelines {
         (lo, hi)
     }
 
-    /// The widest zoom, seconds per px, on a strip `right` px wide: once
-    /// the open rows' whole history is loaded, all of it from their first
-    /// commit to their newest fits the strip, and no wider.
-    fn max_spp(&self, right: f32) -> f32 {
+    /// The widest zoom, seconds per px, on a strip `right` px long: once
+    /// the ruled trees' whole history is loaded, all of it from their
+    /// first commit to their newest fits the strip, and no wider.
+    fn max_spp(&self, a: Axis, right: f32) -> f32 {
+        let min = self.ruler_of(a).min_spp();
         let mut span = None::<(i64, i64)>;
-        for (p, _) in self.chrono.iter().filter(|(_, c)| c.open) {
-            let Some(g) = self.slots.get(p).and_then(|s| s.graph.as_deref()) else {
-                continue;
-            };
+        for (_, g) in self.ruled(a) {
             if !g.end {
                 return MAX_SPP;
             }
@@ -830,51 +840,51 @@ impl Timelines {
             span = Some(span.map_or((lo, hi), |(a, b)| (a.min(lo), b.max(hi))));
         }
         span.map_or(MAX_SPP, |(lo, hi)| {
-            ((hi - lo) as f32 / (right - 2.0 * PAD).max(STEP)).clamp(MIN_SPP, MAX_SPP)
+            ((hi - lo) as f32 / (right - 2.0 * PAD).max(STEP)).clamp(min, MAX_SPP)
         })
     }
 
     /// Pans the ruler to `pan` px into the past, at once (a drag).
-    pub(super) fn pan_to(&mut self, pan: f64, cx: &mut Context<Self>) {
+    pub(super) fn pan_to(&mut self, a: Axis, pan: f64, cx: &mut Context<Self>) {
         let now = Instant::now();
-        let (shown, gliding) = self.ruler.shown(now);
+        let (lo, hi) = self.pan_bounds(a);
+        let r = self.ruler_mut(a);
+        let (shown, gliding) = r.shown(now);
         if gliding {
             // Whatever glides finishes where it shows now.
-            self.ruler.spp = shown.spp;
-            self.ruler.anchor = shown.anchor;
-            self.ruler.glide = None;
+            r.spp = shown.spp;
+            r.anchor = shown.anchor;
+            r.glide = None;
         }
-        let (lo, hi) = self.pan_bounds();
-        self.ruler.pan = pan.clamp(lo, hi);
+        r.pan = pan.clamp(lo, hi);
         // Not held by a zoom's pivot any more.
-        self.ruler.pivot = None;
-        self.chrono_more(cx);
+        r.pivot = None;
+        self.chrono_more(a, cx);
         self.unhover();
         cx.notify();
     }
 
     /// Pans the ruler by `dx` px into the past, gliding (the wheel).
-    pub(super) fn pan_by(&mut self, dx: f32, cx: &mut Context<Self>) {
+    pub(super) fn pan_by(&mut self, a: Axis, dx: f32, cx: &mut Context<Self>) {
         let now = Instant::now();
-        self.ruler.glide_from(now, ZOOM_GLIDE);
-        let (lo, hi) = self.pan_bounds();
-        self.ruler.pan = (self.ruler.pan + dx as f64).clamp(lo, hi);
-        self.chrono_more(cx);
+        let (lo, hi) = self.pan_bounds(a);
+        let r = self.ruler_mut(a);
+        r.glide_from(now, ZOOM_GLIDE);
+        r.pan = (r.pan + dx as f64).clamp(lo, hi);
+        self.chrono_more(a, cx);
         self.unhover();
         cx.notify();
     }
 
-    /// Loads older history for open rows whose loaded commits end within
+    /// Loads older history for ruled trees whose loaded commits end within
     /// reach of the strip's left end.
-    fn chrono_more(&mut self, cx: &mut Context<Self>) {
-        let (s, _) = self.scale(Instant::now());
-        let width = self.chrono_width;
+    fn chrono_more(&mut self, a: Axis, cx: &mut Context<Self>) {
+        let (s, _) = self.scale_on(a, Instant::now());
+        let width = self.length(a);
         let more: Vec<PathBuf> = self
-            .chrono
-            .iter()
-            .filter(|(_, c)| c.open)
-            .filter_map(|(p, _)| {
-                let g = self.slots.get(p)?.graph.as_deref()?;
+            .ruled(a)
+            .into_iter()
+            .filter_map(|(p, g)| {
                 let oldest = g.commits.last()?.time as f64;
                 // In strip units: the right end at `width`.
                 (!g.end && s.x(width, oldest) > -PRELOAD).then(|| p.clone())
@@ -906,7 +916,7 @@ impl Timelines {
         }
         press.moved = true;
         let pan = press.pan + (x - press.x) as f64;
-        self.pan_to(pan, cx);
+        self.pan_to(Axis::Panel, pan, cx);
         true
     }
 
@@ -920,25 +930,199 @@ impl Timelines {
     }
 }
 
-/// Spans the zoom settles on, seconds: the strip showing a day, a week or
-/// a year.
-const SNAPS: [f32; 3] = [86_400.0, 7.0 * 86_400.0, 365.25 * 86_400.0];
-/// How near a snap a zoom has to land to settle on it, as a ratio.
-const SNAP_NEAR: f32 = 1.15;
+/// Logical px down from the table's top where its time starts: under the
+/// columns' headers, where the newest commit sits unpanned.
+pub const TABLE_HEAD: f32 = 92.0;
+/// The table's time ruler's width, logical px.
+pub const TABLE_RULER: f32 = 112.0;
 
-/// Where a zoom from `from` to `to` seconds per px settles, on a strip
-/// whose ruler shows `room` px: on a day, a week or a year across it when
-/// it passes one or lands near one, unless it starts there (the next
-/// step goes on past it).
-fn snap(from: f32, to: f32, room: f32) -> f32 {
-    let (lo, hi) = (from.min(to), from.max(to));
-    SNAPS
-        .iter()
-        .map(|span| span / room)
-        .filter(|&at| (from / at).ln().abs() > 1e-3)
-        .filter(|&at| (lo..=hi).contains(&at) || (to / at).ln().abs() < SNAP_NEAR.ln())
-        .min_by(|a, b| (to / a).ln().abs().total_cmp(&(to / b).ln().abs()))
-        .unwrap_or(to)
+/// Where `time` sits down the table laid out on `s`, logical px from the
+/// table's top, the ruler `len` px long under [`TABLE_HEAD`]: newest at
+/// the top. Its length cancels out unless the ruler is laid out side by
+/// side from its other end, so a column needs no more than the ruler.
+pub(super) fn table_y(s: &Scale, len: f32, time: f64) -> f32 {
+    TABLE_HEAD + len - s.x(len, time)
+}
+
+/// The time at `y` px down the table: [`table_y`]'s inverse.
+pub(super) fn table_time(s: &Scale, len: f32, y: f32) -> f64 {
+    s.time(len, TABLE_HEAD + len - y)
+}
+
+impl Timelines {
+    /// How far the table is laid out in time at `now`, 0 in rows to 1 in
+    /// time, and whether it is on its way.
+    pub fn table_shown(&self, now: Instant) -> (f32, bool) {
+        self.table_chrono.shown(now)
+    }
+
+    /// Whether the table is laid out in time, or on its way there.
+    pub fn table_on(&self) -> bool {
+        self.table_chrono.open
+    }
+
+    /// Whether the table is to be laid out in time: on, or turned back
+    /// into rows by the flip until the window opens again.
+    pub fn table_chosen(&self) -> bool {
+        self.table_chrono.open || self.table_parked
+    }
+
+    /// Lays the table out in time, or back in rows: the top bar's button.
+    pub fn toggle_table(&mut self, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        let from = self.table_chrono.linear(now);
+        let open = !self.table_chrono.open;
+        self.table_chrono = Chrono {
+            open,
+            from,
+            start: now,
+            over: MORPH,
+        };
+        self.table_parked = false;
+        // Open rows push the rows under them down, which time can't: they
+        // close as the table turns, either way.
+        self.close_all(MORPH, cx);
+        if open && from <= 0.0 {
+            self.fit_table();
+        }
+        self.chrono_more(Axis::Table, cx);
+        self.unhover();
+        cx.notify();
+    }
+
+    /// Sets the table's ruler as it turns on: its newest commit at the
+    /// top, zoomed so that a column of the usual pace shows about as many
+    /// commits as it did in rows.
+    fn fit_table(&mut self) {
+        let len = if self.table_len > 0.0 {
+            self.table_len
+        } else {
+            600.0
+        };
+        let room = (len - 2.0 * PAD).max(STEP);
+        let fit = ((room / super::column::ROW) as usize).max(2);
+        let mut top = None::<i64>;
+        let mut spps: Vec<f32> = Vec::new();
+        for (_, g) in self.ruled(Axis::Table) {
+            let Some(n) = newest(g) else { continue };
+            top = Some(top.map_or(n, |t| t.max(n)));
+            let k = g.commits.len().min(fit);
+            if k < 2 {
+                continue;
+            }
+            let oldest = g.commits[..k].iter().map(|c| c.time).min().unwrap_or(n);
+            spps.push((n - oldest).max(60) as f32 / room);
+        }
+        let Some(top) = top else { return };
+        spps.sort_by(f32::total_cmp);
+        let r = &mut self.table_ruler;
+        let spp = spps.get(spps.len() / 2).copied().unwrap_or(r.spp);
+        *r = Ruler {
+            spp: spp.clamp(r.min_spp(), MAX_SPP),
+            pan: 0.0,
+            anchor: top as f64,
+            glide: None,
+            pivot: None,
+            shift: None,
+            ..*r
+        };
+        self.table_pivot = None;
+    }
+
+    /// The table turns back into rows over `over` at most, as the flip
+    /// starts from them: true when it was in time. It turns back as the
+    /// window next opens.
+    pub fn close_table(&mut self, over: Duration) -> bool {
+        if !self.table_chrono.open {
+            return false;
+        }
+        let now = Instant::now();
+        self.table_parked = true;
+        self.table_chrono = Chrono {
+            open: false,
+            from: self.table_chrono.linear(now),
+            start: now,
+            over: over.min(MORPH),
+        };
+        true
+    }
+
+    /// The table, laid out in time, is in rows at once until the window
+    /// next opens: the flip that opens it starts from rows.
+    pub fn park_table(&mut self) {
+        if self.table_chrono.open {
+            self.table_parked = true;
+            self.table_chrono = Chrono::closed();
+        }
+    }
+
+    /// The table the flip turned into rows lays out in time again: as it
+    /// turned (`glide`), or at once.
+    pub fn resume_table(&mut self, glide: bool, cx: &mut Context<Self>) {
+        if !std::mem::take(&mut self.table_parked) {
+            return;
+        }
+        let now = Instant::now();
+        self.table_chrono = Chrono {
+            open: true,
+            from: if glide { 0.0 } else { 1.0 },
+            start: now,
+            over: MORPH,
+        };
+        self.table_lit = false;
+        self.chrono_more(Axis::Table, cx);
+        cx.notify();
+    }
+
+    /// The ruler's strip coordinate at window y `y`, logical px.
+    fn table_x(&self, y: f32) -> f32 {
+        self.table_len - (y - self.table_at - TABLE_HEAD)
+    }
+
+    /// The wheel on the table's ruler, or Ctrl+wheel on a column: zooms
+    /// by `notches` (up zooms in) about the mouse at window y `y`, whose
+    /// time stays put.
+    pub fn table_zoom(&mut self, notches: f32, y: Pixels, cx: &mut Context<Self>) {
+        let len = self.table_len;
+        if len <= 0.0 {
+            return;
+        }
+        let x = self.table_x(f32::from(y)).clamp(0.0, len);
+        let (s, _) = self.scale_on(Axis::Table, Instant::now());
+        self.table_pivot = Some((s.time(len, x), Instant::now()));
+        self.zoom(Axis::Table, notches, x, len, cx);
+    }
+
+    /// The wheel on a column: every column scrolls `dy` px through time,
+    /// down into the past, gliding.
+    pub fn table_scroll(&mut self, dy: f32, cx: &mut Context<Self>) {
+        self.pan_by(Axis::Table, dy, cx);
+    }
+
+    /// A drag on a column: every column follows the mouse `dy` px down,
+    /// at once.
+    pub fn table_drag(&mut self, dy: f32, cx: &mut Context<Self>) {
+        let pan = self.table_ruler.pan - dy as f64;
+        self.pan_to(Axis::Table, pan, cx);
+    }
+
+    /// Back to the newest commits, gliding: a double click on the health
+    /// bar.
+    pub fn table_home(&mut self, cx: &mut Context<Self>) {
+        let (lo, hi) = self.pan_bounds(Axis::Table);
+        let r = &mut self.table_ruler;
+        r.glide_from(Instant::now(), MORPH);
+        r.pan = 0.0f64.clamp(lo, hi);
+        self.unhover();
+        cx.notify();
+    }
+
+    /// Where the table's ruler is in its window: its top, and how tall it
+    /// is, logical px.
+    pub(super) fn place_table(&mut self, top: f32, height: f32) {
+        self.table_at = top;
+        self.table_len = (height - TABLE_HEAD).max(0.0);
+    }
 }
 
 /// A card under an open row's tree: the commits it holds, newest first
@@ -1388,7 +1572,7 @@ impl Timelines {
                                 cx.stop_propagation()
                             })
                             .on_click(move |_, _, cx| {
-                                zoomer.update(cx, |t, cx| t.zoom(3.0, attach, width, cx));
+                                zoomer.update(cx, |t, cx| t.zoom(Axis::Panel, 3.0, attach, width, cx));
                             }),
                     )
                 });
@@ -2347,255 +2531,6 @@ const FLIP_NOTCH: f32 = 20.0;
 /// Px inside a card's edge.
 const CARD_PAD: f32 = 8.0;
 
-/// A tick's step on the ruler, seconds, and how its labels read.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) enum Unit {
-    Seconds(i64),
-    Minutes(i64),
-    Hours(i64),
-    Days(i64),
-    Months(i64),
-    Years(i64),
-}
-
-/// The finest step whose ticks are at least `min_px` apart at `spp`.
-pub(super) fn unit(spp: f32, min_px: f32) -> Unit {
-    let secs = spp as f64 * min_px as f64;
-    const STEPS: [Unit; 21] = [
-        Unit::Seconds(1),
-        Unit::Seconds(5),
-        Unit::Seconds(15),
-        Unit::Seconds(30),
-        Unit::Minutes(1),
-        Unit::Minutes(5),
-        Unit::Minutes(15),
-        Unit::Minutes(30),
-        Unit::Hours(1),
-        Unit::Hours(3),
-        Unit::Hours(6),
-        Unit::Hours(12),
-        Unit::Days(1),
-        Unit::Days(2),
-        Unit::Days(7),
-        Unit::Months(1),
-        Unit::Months(3),
-        Unit::Months(6),
-        Unit::Years(1),
-        Unit::Years(5),
-        Unit::Years(10),
-    ];
-    STEPS
-        .into_iter()
-        .find(|u| u.approx_secs() >= secs)
-        .unwrap_or(Unit::Years(10))
-}
-
-impl Unit {
-    fn approx_secs(self) -> f64 {
-        match self {
-            Unit::Seconds(n) => n as f64,
-            Unit::Minutes(n) => n as f64 * 60.0,
-            Unit::Hours(n) => n as f64 * 3_600.0,
-            Unit::Days(n) => n as f64 * 86_400.0,
-            Unit::Months(n) => n as f64 * 30.44 * 86_400.0,
-            Unit::Years(n) => n as f64 * 365.25 * 86_400.0,
-        }
-    }
-}
-
-/// Days from 1970-01-01 to `y-m-d` (Howard Hinnant's days_from_civil).
-fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let mp = (m + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
-}
-
-/// `(y, m, d)` of day `days` from 1970-01-01.
-fn civil(days: i64) -> (i64, i64, i64) {
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    (yoe + era * 400 + i64::from(m <= 2), m, d)
-}
-
-const MONTHS: [&str; 12] = [
-    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-];
-
-/// The ticks of `unit` from `from` to `to` (Unix seconds, local time
-/// `offset` seconds ahead of UTC): each one's time and its label.
-pub(super) fn ticks(unit: Unit, from: f64, to: f64, offset: i64) -> Vec<(i64, String)> {
-    let mut out = Vec::new();
-    let (from, to) = (from.floor() as i64 + offset, to.ceil() as i64 + offset);
-    let label_day = |t: i64| {
-        let (_, m, d) = civil(t.div_euclid(86_400));
-        format!("{} {d}", MONTHS[(m - 1) as usize])
-    };
-    match unit {
-        Unit::Seconds(_) | Unit::Minutes(_) | Unit::Hours(_) | Unit::Days(_) => {
-            let step = unit.approx_secs() as i64;
-            // Days and weeks from midnight; a week from a Monday.
-            let base = match unit {
-                Unit::Days(7) => 4 * 86_400,
-                _ => 0,
-            };
-            let mut t = (from - base).div_euclid(step) * step + base;
-            while t <= to && out.len() < 400 {
-                if t >= from {
-                    let secs = t.rem_euclid(86_400);
-                    let label = if secs == 0 {
-                        label_day(t)
-                    } else if secs % 60 != 0 {
-                        format!(
-                            "{:02}:{:02}:{:02}",
-                            secs / 3_600,
-                            secs % 3_600 / 60,
-                            secs % 60
-                        )
-                    } else {
-                        format!("{:02}:{:02}", secs / 3_600, secs % 3_600 / 60)
-                    };
-                    out.push((t - offset, label));
-                }
-                t += step;
-            }
-        }
-        Unit::Months(n) | Unit::Years(n) => {
-            let months = if let Unit::Years(_) = unit { n * 12 } else { n };
-            let (y0, m0, _) = civil(from.div_euclid(86_400));
-            let mut k = (y0 * 12 + m0 - 1).div_euclid(months) * months;
-            loop {
-                let (y, m) = (k.div_euclid(12), k.rem_euclid(12) + 1);
-                let t = days_from_civil(y, m, 1) * 86_400;
-                if t > to || out.len() >= 400 {
-                    break;
-                }
-                if t >= from {
-                    let label = if m == 1 {
-                        y.to_string()
-                    } else {
-                        MONTHS[(m - 1) as usize].to_string()
-                    };
-                    out.push((t - offset, label));
-                }
-                k += months;
-            }
-        }
-    }
-    out
-}
-
-/// Ticks on the ruler: each one's time and its label.
-pub(super) type Ticks = Vec<(i64, String)>;
-
-const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-
-/// The weekday of local day `days` from 1970-01-01, 0 for Sunday.
-pub(super) fn weekday(days: i64) -> usize {
-    (days + 4).rem_euclid(7) as usize
-}
-
-/// The ruler's two tiers for fine ticks of `unit` from `from` to `to`
-/// (Unix seconds, local time `offset` seconds ahead of UTC): the fine
-/// ticks, labelled within the coarse ones, and the coarse ones (each
-/// day, month or year), with the one the view starts inside first.
-pub(super) fn tiers(unit: Unit, from: f64, to: f64, offset: i64) -> (Ticks, Ticks) {
-    let fine = ticks(unit, from, to, offset)
-        .into_iter()
-        .map(|(t, _)| {
-            let local = t + offset;
-            let (y, m, d) = civil(local.div_euclid(86_400));
-            let label = match unit {
-                Unit::Seconds(_) => {
-                    let secs = local.rem_euclid(86_400);
-                    format!(
-                        "{:02}:{:02}:{:02}",
-                        secs / 3_600,
-                        secs % 3_600 / 60,
-                        secs % 60
-                    )
-                }
-                Unit::Minutes(_) | Unit::Hours(_) => {
-                    let secs = local.rem_euclid(86_400);
-                    format!("{:02}:{:02}", secs / 3_600, secs % 3_600 / 60)
-                }
-                Unit::Days(_) => d.to_string(),
-                Unit::Months(_) => MONTHS[(m - 1) as usize].to_string(),
-                Unit::Years(_) => y.to_string(),
-            };
-            (t, label)
-        })
-        .collect();
-    let coarse = match unit {
-        Unit::Seconds(_) | Unit::Minutes(_) | Unit::Hours(_) => Unit::Days(1),
-        Unit::Days(_) => Unit::Months(1),
-        Unit::Months(_) => Unit::Years(1),
-        Unit::Years(_) => return (fine, Vec::new()),
-    };
-    let coarse = ticks(coarse, from - coarse.approx_secs() * 1.1, to, offset)
-        .into_iter()
-        .map(|(t, _)| {
-            let local = t + offset;
-            let days = local.div_euclid(86_400);
-            let (y, m, d) = civil(days);
-            let label = match unit {
-                Unit::Seconds(_) | Unit::Minutes(_) | Unit::Hours(_) => format!(
-                    "{} {} {d}, {y}",
-                    DAYS[weekday(days)],
-                    MONTHS[(m - 1) as usize]
-                ),
-                Unit::Days(_) => format!("{} {y}", MONTHS[(m - 1) as usize]),
-                _ => y.to_string(),
-            };
-            (t, label)
-        })
-        .collect();
-    (fine, coarse)
-}
-
-/// The span from `from` to `to` (Unix seconds, local time `offset`
-/// seconds ahead of UTC) in words: "Mar 12 – Jun 3, 2026".
-pub(super) fn span_words(from: f64, to: f64, offset: i64) -> String {
-    let day = |t: f64| civil((t.floor() as i64 + offset).div_euclid(86_400));
-    let ((y0, m0, d0), (y1, m1, d1)) = (day(from), day(to));
-    let (a, b) = (MONTHS[(m0 - 1) as usize], MONTHS[(m1 - 1) as usize]);
-    if (y0, m0, d0) == (y1, m1, d1) {
-        format!("{a} {d0}, {y0}")
-    } else if y0 == y1 {
-        format!("{a} {d0} – {b} {d1}, {y1}")
-    } else {
-        format!("{a} {d0}, {y0} – {b} {d1}, {y1}")
-    }
-}
-
-/// What one fine tick of `unit` is, in words.
-pub(super) fn unit_words(unit: Unit) -> String {
-    let n = |n: i64, one: &str, many: &str| {
-        if n == 1 {
-            one.to_string()
-        } else {
-            format!("{n} {many}")
-        }
-    };
-    match unit {
-        Unit::Seconds(k) => n(k, "second", "seconds"),
-        Unit::Minutes(k) => n(k, "minute", "minutes"),
-        Unit::Hours(k) => n(k, "hour", "hours"),
-        Unit::Days(7) => "week".to_string(),
-        Unit::Days(k) => n(k, "day", "days"),
-        Unit::Months(k) => n(k, "month", "months"),
-        Unit::Years(k) => n(k, "year", "years"),
-    }
-}
 
 /// Seconds local time is ahead of UTC now.
 #[cfg(windows)]
@@ -2626,22 +2561,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ruler_tiers() {
-        // 2025-12-02 12:00 UTC, an hour ahead locally.
-        let t = 1_764_676_800.0;
-        let (fine, coarse) = tiers(Unit::Days(1), t - 10.0 * 86_400.0, t, 3_600);
-        assert_eq!(fine[0].1, "23");
-        assert_eq!(coarse.last().unwrap().1, "Dec 2025");
-        let (_, coarse) = tiers(Unit::Hours(3), t - 86_400.0, t, 3_600);
-        assert_eq!(coarse.last().unwrap().1, "Tue Dec 2, 2025");
-        assert_eq!(
-            span_words(t - 4.0 * 86_400.0, t, 3_600),
-            "Nov 28 – Dec 2, 2025"
-        );
-        assert_eq!(unit_words(Unit::Days(7)), "week");
-    }
-
-    #[test]
     fn cards_stack_until_they_fit_side_by_side() {
         // Three commits close together, one far older.
         let g = groups(&[(0, 600.0), (1, 560.0), (2, 500.0), (3, 100.0)], 640.0);
@@ -2654,43 +2573,6 @@ mod tests {
         // Spread apart, each has its own.
         let g = groups(&[(0, 900.0), (1, 600.0), (2, 300.0)], 1000.0);
         assert_eq!(g.len(), 3);
-    }
-
-    #[test]
-    fn zoom_settles_on_a_day_then_goes_on_past_it() {
-        let room = 300.0;
-        let day = 86_400.0 / room;
-        // Zooming out across a day stops on it.
-        assert_eq!(snap(day / 1.5, day * 1.2, room), day);
-        // Landing near one settles on it.
-        assert_eq!(snap(day * 1.4, day * 1.1, room), day);
-        // From it, the next step leaves it.
-        assert_eq!(snap(day, day * 1.3, room), day * 1.3);
-        // Far from any, nothing changes.
-        assert_eq!(snap(day * 2.0, day * 2.6, room), day * 2.6);
-    }
-
-    #[test]
-    fn civil_round_trips() {
-        for days in [-1000, 0, 1, 59, 365, 10_957, 20_000, 20_789] {
-            let (y, m, d) = civil(days);
-            assert_eq!(days_from_civil(y, m, d), days);
-        }
-        assert_eq!(civil(0), (1970, 1, 1));
-    }
-
-    #[test]
-    fn levels_step_finer_and_coarser_and_hours_start_on_the_hour() {
-        assert_eq!(Level::Day.finer(), Some(Level::Hour));
-        assert_eq!(Level::Hour.finer(), Some(Level::Each));
-        assert_eq!(Level::Each.finer(), None);
-        assert_eq!(Level::Each.coarser(), Some(Level::Hour));
-        assert_eq!(Level::Year.coarser(), None);
-        let t = (days_from_civil(2025, 12, 3) * 86_400 + 14 * 3_600 + 1_234) as f64;
-        assert_eq!(Level::Hour.start(t, 0), t - 1_234.0);
-        // Half an hour ahead, 14:50 local: its hour began at 13:30 UTC.
-        assert_eq!(Level::Hour.start(t, 1_800), t - 1_234.0 - 1_800.0);
-        assert_eq!(slot_words(Level::Hour, t - 1_234.0, 0).0, "14:00");
     }
 
     #[test]
@@ -2727,29 +2609,4 @@ mod tests {
         assert!((s.x(400.0, 1_000_000.0) - (400.0 - PAD + 30.0)).abs() < 1e-3);
     }
 
-    #[test]
-    fn units_grow_with_zoom() {
-        assert_eq!(unit(1.0, 60.0), Unit::Minutes(1));
-        assert_eq!(unit(60.0, 60.0), Unit::Hours(1));
-        assert_eq!(unit(86_400.0, 60.0), Unit::Months(3));
-    }
-
-    #[test]
-    fn day_ticks_land_on_local_midnight() {
-        // 2026-12-01 00:00 UTC, an hour ahead.
-        let t0 = days_from_civil(2026, 12, 1) * 86_400;
-        let ticks = ticks(Unit::Days(1), t0 as f64, (t0 + 2 * 86_400) as f64, 3_600);
-        assert_eq!(ticks[0], (t0 + 86_400 - 3_600, "Dec 2".to_string()));
-    }
-
-    #[test]
-    fn month_ticks_say_the_year_in_january() {
-        let t0 = days_from_civil(2025, 11, 15) * 86_400;
-        let t1 = days_from_civil(2026, 2, 15) * 86_400;
-        let labels: Vec<String> = ticks(Unit::Months(1), t0 as f64, t1 as f64, 0)
-            .into_iter()
-            .map(|(_, l)| l)
-            .collect();
-        assert_eq!(labels, ["Dec", "2026", "Feb"]);
-    }
 }

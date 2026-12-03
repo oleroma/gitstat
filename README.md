@@ -115,6 +115,22 @@ the top without closing the row. **Ctrl+click** a commit to open that one
 whole in its own column until the next row opens; in an open row, Ctrl+click
 shows that cell whole until the next click.
 
+**The clock button** in the top bar lays the table out in **time**: a time
+ruler slides out at the window's left, and every column's commits glide
+from their rows to where their times are on it, newest at the top, so
+commits made at the same time line up across the table (time runs on
+evenly, gaps and all). Faint lines run across the columns at each day,
+month or year. The wheel on a column, or a drag, moves every column
+through time together; Ctrl+wheel on a column, or the wheel on the
+ruler, zooms about the mouse, down to a second a row. Commits too close
+together overlap, the newest on top, until you zoom in. At the ruler's
+top, **timeline** and **side by side** switch, as on the panel's
+chronology, to a row for each commit, hour, day, week, month or year;
+the wheel there steps finer or coarser. A click on a row opens that
+commit's card over the rows under it. The button again glides the rows
+back. Closing the window turns the table back into rows before the flip,
+and opening it turns it into time again after.
+
 ### Categories
 
 The panel and the window sort the cloned repos into **categories**, each
@@ -638,7 +654,8 @@ folder-icon tests. They also run on Linux, where only `--once` is available.
   own; `src/notify.rs` works out and shows the notifications;
   `src/settings.rs` is the settings window.
 - `core/` is the crate the PC and the phone share: the tree layout
-  (`graph.rs`) and its commits and refs, status words (`status.rs`), repo
+  (`graph.rs`) and its commits and refs, the chronology's calendar, ruler
+  ticks and column time layout (`chrono.rs`), status words (`status.rs`), repo
   health (`health.rs`), pull request news (`news.rs`) and how pull requests
   and commits are read from GitHub (`github.rs`). `phone.rs` and
   `phone_github.rs` (the phone's GitHub queries and their reading) are the

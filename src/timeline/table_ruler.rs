@@ -1,0 +1,501 @@
+//! The big window's table laid out in time: the ruler at its left, down
+//! which every column's commits sit where their times are, so commits
+//! made together line up across the table. It is the panel's chronology
+//! turned upright (newest at the top) and shares its ruler: the same
+//! zoom, pan, timeline and side by side levels.
+
+use super::chrono::{
+    self, Axis, Level, Scale, TABLE_HEAD, TABLE_RULER, local_offset, slot_words, table_y, tiers,
+    unit,
+};
+use super::{Colors, Timelines, ink, progress};
+use crate::scene::text::{self, Align, Look};
+use crate::view::Palette;
+use gpui::{
+    AnyElement, App, Bounds, ContentMask, DispatchPhase, Entity, HitboxBehavior, Hsla,
+    InteractiveElement, IntoElement, MouseMoveEvent, ParentElement, Pixels, ScrollWheelEvent,
+    StatefulInteractiveElement, Styled, Window, canvas, div, fill, point, prelude::FluentBuilder,
+    px, size,
+};
+use std::time::Instant;
+
+/// Px between the ruler's fine ticks, at least.
+const TICK_GAP: f32 = 30.0;
+
+/// The ruler's marks down the table, logical px from its top: the coarse
+/// ones (each day, month or year, or where a slot's span changes side by
+/// side) and the fine ones, each with its words, and how strongly each
+/// layout shows as one gives way to the other.
+pub(super) struct Marks {
+    pub coarse: Vec<(f32, String, f32)>,
+    pub fine: Vec<(f32, String, f32)>,
+    pub weekends: Vec<(f32, f32, f32)>,
+}
+
+/// The marks of the ruler on `s`, `len` px long, for a table `height` px
+/// tall (local time `offset` seconds ahead of UTC).
+pub(super) fn marks(s: &Scale, len: f32, height: f32, offset: i64) -> Marks {
+    let mut m = Marks {
+        coarse: Vec::new(),
+        fine: Vec::new(),
+        weekends: Vec::new(),
+    };
+    if len <= 0.0 {
+        return m;
+    }
+    let y_of = |time: f64| table_y(s, len, time);
+    let slotted = s.slotted();
+    // In time.
+    let k = 1.0 - slotted;
+    if k > 0.0 {
+        let from = chrono::table_time(s, len, height + 40.0);
+        let to = chrono::table_time(s, len, TABLE_HEAD - 40.0);
+        let (from, to) = (from.min(to), from.max(to));
+        let (fine, coarse) = tiers(unit(s.spp, TICK_GAP), from, to, offset);
+        m.fine
+            .extend(fine.into_iter().map(|(t, w)| (y_of(t as f64), w, k)));
+        m.coarse
+            .extend(coarse.into_iter().map(|(t, w)| (y_of(t as f64), w, k)));
+        // Weekends, while a day is tall enough to see.
+        if s.spp * 20.0 < 86_400.0 {
+            let first = (from.floor() as i64 + offset).div_euclid(86_400);
+            let last = (to.ceil() as i64 + offset).div_euclid(86_400);
+            for day in first..=last.min(first + 400) {
+                if matches!(chrono::weekday(day), 0 | 6) {
+                    let a = y_of(((day + 1) * 86_400 - offset) as f64);
+                    let b = y_of((day * 86_400 - offset) as f64);
+                    m.weekends.push((a.min(b), a.max(b), k));
+                }
+            }
+        }
+    }
+    // Side by side: a tick at each slot, and where the day (or month, or
+    // year) changes, a coarse mark.
+    let slots = s
+        .slots
+        .clone()
+        .or_else(|| s.was.as_ref().and_then(|w| w.slots.clone()));
+    if let Some(slots) = slots.filter(|_| slotted > 0.0) {
+        // Only the slots near the view are read: their y only ever goes
+        // up the table as they get newer.
+        let st = &slots.starts;
+        let reach = s.slot * 2.0;
+        let lo = partition(st.len(), |i| y_of(st[i]) >= height + reach);
+        let hi = partition(st.len(), |i| y_of(st[i]) > TABLE_HEAD - reach);
+        let mut last_key = None;
+        for &start in &st[lo..hi.max(lo)] {
+            let y = y_of(start);
+            let (words, key, span) = slot_words(slots.level, start, offset);
+            if last_key != Some(key) {
+                // A span starts at its oldest slot, the line under it; the
+                // one the view's foot is in began further down, its line
+                // out of sight and its words held at the foot.
+                let foot = if last_key.is_none() {
+                    height + 1_000.0
+                } else {
+                    y + s.slot / 2.0
+                };
+                last_key = Some(key);
+                if !span.is_empty() {
+                    m.coarse.push((foot, span, slotted));
+                }
+            }
+            m.fine.push((y, words, slotted));
+        }
+    }
+    // The oldest first, as in time: the next newer one is above each.
+    m.coarse.sort_by(|a, b| b.0.total_cmp(&a.0));
+    m
+}
+
+/// How many of `0..n` come before the first for which `pred` fails, as
+/// `pred` holds for a run from 0 and then never again.
+fn partition(n: usize, pred: impl Fn(usize) -> bool) -> usize {
+    let (mut lo, mut hi) = (0, n);
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if pred(mid) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+impl Timelines {
+    /// The table's time ruler, at the window's left beside the table,
+    /// while the table is laid out in time: how wide it is now, logical
+    /// px, and the element that draws it. The wheel on it zooms the time
+    /// under the mouse in or out, and Shift+wheel scrolls it.
+    pub fn table_ruler(
+        this: &Entity<Timelines>,
+        p: &Palette,
+        dark: bool,
+        cx: &App,
+    ) -> (f32, Option<AnyElement>) {
+        let t = this.read(cx);
+        let now = Instant::now();
+        let (e, turning) = t.table_shown(now);
+        if e <= 0.0 {
+            return (0.0, None);
+        }
+        let width = e * TABLE_RULER;
+        let (scale, moving) = t.scale_on(Axis::Table, now);
+        let pivot = t.table_pivot.and_then(|(time, at)| {
+            let k = progress(at, now, chrono::PIVOT);
+            (k < 1.0).then_some((time, 1.0 - k))
+        });
+        let moving = moving || turning || pivot.is_some();
+        let mut times: Vec<i64> = t
+            .slots
+            .values()
+            .filter_map(|s| s.graph.as_deref())
+            .flat_map(|g| g.commits.iter().map(|c| c.time))
+            .collect();
+        times.sort_unstable();
+        let colors = Colors::new(dark, p);
+        let lit = t.table_lit;
+        let len = t.length(Axis::Table);
+        let layout = t.layout(Axis::Table);
+        let (surface, border) = (p.surface, p.border);
+
+        // Its buttons, at its top beside the columns' headers: in time or
+        // side by side, and side by side, at what level.
+        let chip = |key: &str, words: &'static str, on: bool| {
+            div()
+                .id(gpui::ElementId::Name(format!("table-layout-{key}").into()))
+                .cursor_pointer()
+                .text_color(if on { p.text } else { p.muted })
+                .when(on, |d| d.font_weight(gpui::FontWeight::SEMIBOLD))
+                .hover(|d| d.text_color(p.text))
+                .child(words)
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        };
+        let modes = [
+            ("timeline", "timeline", layout.is_none()),
+            ("side", "side by side", layout.is_some()),
+        ]
+        .into_iter()
+        .map(|(key, words, on)| {
+            let toggle = this.clone();
+            chip(key, words, on)
+                .on_click(move |_, _, cx| {
+                    toggle.update(cx, |t, cx| t.toggle_side(Axis::Table, cx));
+                })
+                .into_any_element()
+        });
+        // The levels two to a line.
+        let levels = Level::ALL.chunks(2).map(|pair| {
+            div()
+                .flex()
+                .gap(px(8.0))
+                .children(pair.iter().map(|&to| {
+                    let pick = this.clone();
+                    let on = layout == Some(to);
+                    chip(to.name(), to.name(), on)
+                        .when(layout.is_none(), |d| d.text_color(p.muted.opacity(0.6)))
+                        .on_click(move |_, _, cx| {
+                            pick.update(cx, |t, cx| t.set_layout(Axis::Table, Some(to), cx));
+                        })
+                }))
+                .into_any_element()
+        });
+        let chips = div()
+            .absolute()
+            .top(px(8.0))
+            .right(px(0.0))
+            .w(px(TABLE_RULER))
+            .pl(px(10.0))
+            .flex()
+            .flex_col()
+            .text_size(px(10.5))
+            .line_height(px(13.0))
+            .children(modes)
+            .child(div().h(px(4.0)))
+            .children(levels);
+
+        let (hover, wheel, placed) = (this.clone(), this.clone(), this.clone());
+        let painter = canvas(
+            move |bounds, window, cx| {
+                // Where the table's time runs, for the wheel to zoom about
+                // the mouse and the columns to load their history.
+                placed.update(cx, |t, _| {
+                    t.place_table(f32::from(bounds.top()), f32::from(bounds.size.height));
+                });
+                window.insert_hitbox(bounds, HitboxBehavior::Normal)
+            },
+            move |bounds, hitbox, window, cx| {
+                if moving {
+                    window.request_animation_frame();
+                }
+                window.paint_quad(fill(bounds, surface));
+                paint_ruler(
+                    bounds,
+                    &Look::new(10.5, colors.ruler),
+                    Ruled {
+                        scale: &scale,
+                        len,
+                        times: &times,
+                        pivot,
+                        lit,
+                    },
+                    &colors,
+                    window,
+                );
+                // Its edge beside the table.
+                let s = window.scale_factor();
+                let line = 1.0 / s;
+                window.paint_quad(fill(
+                    Bounds::new(
+                        point(bounds.right() - px(line), bounds.top()),
+                        size(px(line), bounds.size.height),
+                    ),
+                    border,
+                ));
+                window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
+                    if phase != DispatchPhase::Bubble {
+                        return;
+                    }
+                    let on = hitbox.is_hovered(window);
+                    hover.update(cx, |t, cx| {
+                        if t.table_lit != on {
+                            t.table_lit = on;
+                            cx.notify();
+                        }
+                    });
+                });
+            },
+        )
+        .absolute()
+        .inset_0();
+        let bar = div()
+            .id("table-ruler")
+            .relative()
+            .size_full()
+            .overflow_hidden()
+            .on_scroll_wheel(move |e: &ScrollWheelEvent, _, cx| {
+                let d = e.delta.pixel_delta(px(super::column::ROW));
+                let (x, y) = (f32::from(d.x), f32::from(d.y));
+                cx.stop_propagation();
+                wheel.update(cx, |t, cx| {
+                    if e.modifiers.shift || x.abs() > y.abs() {
+                        t.table_scroll(-(if x != 0.0 { x } else { y }), cx);
+                    } else {
+                        t.table_zoom(y / super::column::ROW, e.position.y, cx);
+                    }
+                });
+            })
+            .child(painter)
+            .child(chips)
+            .into_any_element();
+        (width, Some(bar))
+    }
+}
+
+/// What the ruler shows: the scale, how long it is, when the commits
+/// were made (sorted), the time a zoom kept put and how much of its mark
+/// is left, and whether the mouse is on it.
+struct Ruled<'a> {
+    scale: &'a Scale,
+    len: f32,
+    times: &'a [i64],
+    pivot: Option<(f64, f32)>,
+    lit: bool,
+}
+
+/// Paints the ruler in `bounds` (the table's height, its width as far as
+/// it has come out), its words held at its right edge so that it slides
+/// out from the window's side: under its buttons, weekends shaded, each
+/// coarse mark a line with its words above it (held at the foot while
+/// its span reaches past it), the fine ticks with their words, where the
+/// commits fall, now, and the time the last zoom kept put.
+fn paint_ruler(bounds: Bounds<Pixels>, small: &Look, r: Ruled, colors: &Colors, window: &mut Window) {
+    let s = window.scale_factor();
+    let dev = |v: f32| (v * s).round() as i32;
+    let top = f32::from(bounds.top());
+    let bottom = f32::from(bounds.bottom());
+    let right = f32::from(bounds.right());
+    let left = right - TABLE_RULER;
+    let height = f32::from(bounds.size.height);
+    let t = if r.lit { 1.0 } else { 0.8 };
+    if r.lit {
+        window.paint_quad(fill(bounds, colors.ruler.opacity(0.06)));
+    }
+    let m = marks(r.scale, r.len, height, local_offset());
+    let axis = Bounds::new(
+        point(bounds.left(), px(top + TABLE_HEAD)),
+        size(bounds.size.width, px((height - TABLE_HEAD).max(0.0))),
+    );
+    // A hair line under its buttons, where time starts.
+    ink::line(
+        window,
+        (left, ink::pos(s, top + TABLE_HEAD - 0.5, 1.0)),
+        (right, ink::pos(s, top + TABLE_HEAD - 0.5, 1.0)),
+        1.0,
+        colors.ruler.opacity(0.2 * t),
+        None,
+    );
+    window.with_content_mask(Some(ContentMask { bounds: axis }), |window| {
+        for &(a, b, k) in &m.weekends {
+            let (a, b) = ((top + a).max(top + TABLE_HEAD), (top + b).min(bottom));
+            if b > a {
+                window.paint_quad(fill(
+                    Bounds::new(point(px(left), px(a)), size(px(TABLE_RULER), px(b - a))),
+                    colors.ruler.opacity(0.07 * t * k),
+                ));
+            }
+        }
+        // Where the commits fall: how many in each few px, as bars in
+        // from its right edge.
+        let bin = 3.0;
+        let n = (height / bin).ceil().max(1.0) as usize;
+        let mut counts = vec![0u32; n];
+        for &c in r.times {
+            let y = table_y(r.scale, r.len, c as f64);
+            if (TABLE_HEAD..height).contains(&y) {
+                counts[((y / bin) as usize).min(n - 1)] += 1;
+            }
+        }
+        let most = counts.iter().copied().max().unwrap_or(0).max(1) as f32;
+        let band = 10.0;
+        let bars = colors.ruler.opacity(0.45 * t);
+        for (i, &c) in counts.iter().enumerate() {
+            if c == 0 {
+                continue;
+            }
+            let long = (2.0 + (band - 2.0) * ((c as f32).ln_1p() / most.ln_1p())).round();
+            window.paint_quad(fill(
+                Bounds::new(
+                    point(px(right - 2.0 - long), px(top + i as f32 * bin)),
+                    size(px(long), px(bin - 1.0)),
+                ),
+                bars,
+            ));
+        }
+        let words_right = right - 16.0;
+        // The coarse marks: a line across, its words above it, held at the
+        // foot while its span runs on below the view.
+        let big = Look::new(11.0, colors.ruler.opacity(t)).bold();
+        let ys: Vec<f32> = m.coarse.iter().map(|c| top + c.0).collect();
+        let mut held: Vec<(f32, f32)> = Vec::new();
+        for (i, (_, words, k)) in m.coarse.iter().enumerate() {
+            let y = ink::pos(s, ys[i], 1.0);
+            let line = colors.ruler.opacity(0.25 * t * k);
+            if y >= top + TABLE_HEAD && y <= bottom {
+                ink::line(window, (left, y), (right, y), 1.0, line, None);
+            }
+            // The next newer mark is above it.
+            let above = ys.get(i + 1).copied().unwrap_or(f32::NEG_INFINITY);
+            let at = (y - 15.0).min(bottom - 15.0).max(above + 2.0);
+            if at < top + TABLE_HEAD - 15.0 || at > bottom || above > bottom {
+                continue;
+            }
+            held.push((at, at + 14.0));
+            text::paint(
+                window,
+                &words.clone().into(),
+                &Look {
+                    color: big.color.opacity(*k),
+                    ..big
+                },
+                (dev(left + 8.0), dev(at)),
+                14.0,
+                Some(dev(TABLE_RULER - 26.0)),
+                Align::Left,
+            );
+        }
+        // The fine ticks, their words right-aligned beside them, unless a
+        // coarse mark's words are there.
+        let tick = colors.ruler.opacity(0.5 * t);
+        for (y, words, k) in &m.fine {
+            let y = ink::pos(s, top + y, 1.0);
+            if y < top + TABLE_HEAD - 8.0 || y > bottom + 8.0 {
+                continue;
+            }
+            ink::line(
+                window,
+                (words_right + 2.0, y),
+                (words_right + 6.0, y),
+                1.0,
+                tick.opacity(*k),
+                None,
+            );
+            let (a, b) = (y - 7.0, y + 7.0);
+            if held.iter().any(|&(h0, h1)| a < h1 && b > h0) {
+                continue;
+            }
+            let look = Look {
+                color: small.color.opacity(0.85 * t * k),
+                ..*small
+            };
+            let w = text::width(words, &look, window);
+            text::paint(
+                window,
+                &words.clone().into(),
+                &look,
+                (dev(words_right - w), dev(y - 6.5)),
+                13.0,
+                None,
+                Align::Left,
+            );
+        }
+        // Now, when it is in view.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0.0, |d| d.as_secs_f64());
+        let y = ink::pos(s, top + table_y(r.scale, r.len, now), 1.0);
+        if y >= top + TABLE_HEAD && y <= bottom {
+            ink::line(
+                window,
+                (left, y),
+                (right, y),
+                1.0,
+                colors.unpulled.opacity(0.7 * t),
+                None,
+            );
+        }
+        // The time the last zoom kept put.
+        if let Some((time, left_of)) = r.pivot {
+            let y = ink::pos(s, top + table_y(r.scale, r.len, time), 1.0);
+            let c: Hsla = colors.unpushed.opacity(left_of * t);
+            ink::line(window, (left, y), (right, y), 1.0, c, None);
+            let tri = 4.0;
+            window.paint_quad(fill(
+                Bounds::new(
+                    point(px(right - 2.0 * tri), px(y - tri)),
+                    size(px(2.0 * tri), px(2.0 * tri)),
+                ),
+                c,
+            ));
+        }
+    });
+}
+
+/// The coarse marks' lines run on across a column `bounds` laid out in
+/// time `e` of the way, drawn in from its left as it turns, faintly.
+pub(super) fn paint_guides(
+    bounds: Bounds<Pixels>,
+    guides: &[(f32, f32)],
+    e: f32,
+    colors: &Colors,
+    window: &mut Window,
+) {
+    if e <= 0.0 {
+        return;
+    }
+    let s = window.scale_factor();
+    let left = f32::from(bounds.left());
+    let reach = left + f32::from(bounds.size.width) * e;
+    for &(y, k) in guides {
+        let y = ink::pos(s, f32::from(bounds.top()) + y, 1.0);
+        ink::line(
+            window,
+            (left, y),
+            (reach, y),
+            1.0,
+            colors.ruler.opacity(0.12 * k),
+            None,
+        );
+    }
+}

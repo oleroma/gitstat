@@ -132,6 +132,9 @@ pub struct Spec {
     pub cells: Vec<CellSpec>,
     /// How far the table is scrolled sideways.
     pub scroll: i32,
+    /// How wide the time ruler at the table's left is, logical px: 0
+    /// unless the table is laid out in time.
+    pub ruler: f32,
     /// How tall the pull requests are, all of them; none without any.
     pub prs: Option<i32>,
     /// The bottom bar's height.
@@ -158,8 +161,9 @@ pub struct Header {
     pub subline: Rect,
     pub bar: Option<Rect>,
     pub counts: [Rect; 3],
-    /// The settings button, and the refresh button with its words' line
-    /// box.
+    /// The button that lays the table out in time, the settings button,
+    /// and the refresh button with its words' line box.
+    pub chrono: Rect,
     pub settings: Rect,
     pub refresh: Rect,
     pub refresh_words: Rect,
@@ -173,6 +177,8 @@ pub struct Layout {
     pub header: Header,
     /// The table's window on its cells.
     pub table: Rect,
+    /// The time ruler at its left, while it shows.
+    pub ruler: Option<Rect>,
     /// Each cell, top to bottom of the table, where it is now, scrolled.
     pub cells: Vec<Rect>,
     /// Each cell's column, for the cells that are one.
@@ -275,8 +281,15 @@ pub fn layout(spec: &Spec) -> Layout {
         settings_right,
         settings_top + e(BUTTON),
     );
+    let chrono_right = settings.left - e(GAP);
+    let chrono = Rect::new(
+        chrono_right - e(BUTTON),
+        settings_top,
+        chrono_right,
+        settings_top + e(BUTTON),
+    );
     let titles_left = e(PAD_X);
-    let titles_right = (settings.left - e(GAP)).max(titles_left);
+    let titles_right = (chrono.left - e(GAP)).max(titles_left);
     let line_box = |at: f32, size: f32| {
         Rect::new(
             titles_left,
@@ -312,6 +325,7 @@ pub fn layout(spec: &Spec) -> Layout {
         subline: line_box(top + PAD_Y + line_height(HEADLINE), TINY),
         bar,
         counts,
+        chrono,
         settings,
         refresh,
         refresh_words,
@@ -327,15 +341,29 @@ pub fn layout(spec: &Spec) -> Layout {
         Rect::new(0, footer.top - tall, w, footer.top)
     });
     let table_bottom = prs.map_or(footer.top, |r| r.top);
-    let table = Rect::new(0, header_bottom, w, table_bottom.max(header_bottom));
+    // The ruler, while the table is laid out in time, takes its left.
+    let ruler_w = if spec.ruler > 0.0 {
+        e(spec.ruler).clamp(0, w)
+    } else {
+        0
+    };
+    let table = Rect::new(ruler_w, header_bottom, w, table_bottom.max(header_bottom));
+    let ruler = (ruler_w > 0).then(|| Rect::new(0, table.top, ruler_w, table.bottom));
 
     let edges = cell_edges(&spec.cells, s);
     let content = edges.last().copied().unwrap_or(0);
-    let max_scroll = (content - w).max(0);
+    let max_scroll = (content - table.width()).max(0);
     let scroll = spec.scroll.clamp(0, max_scroll);
     let cells: Vec<Rect> = edges
         .windows(2)
-        .map(|pair| Rect::new(pair[0] - scroll, table.top, pair[1] - scroll, table.bottom))
+        .map(|pair| {
+            Rect::new(
+                table.left + pair[0] - scroll,
+                table.top,
+                table.left + pair[1] - scroll,
+                table.bottom,
+            )
+        })
         .collect();
     let columns = cells
         .iter()
@@ -351,6 +379,7 @@ pub fn layout(spec: &Spec) -> Layout {
         caption,
         header,
         table,
+        ruler,
         cells,
         columns,
         content,
@@ -392,6 +421,7 @@ mod tests {
                 CellSpec::Column(head(scale)),
             ],
             scroll: 0,
+            ruler: 0.0,
             prs: Some(e(400.0)),
             footer: e(33.0),
         }
@@ -476,16 +506,17 @@ mod tests {
                 assert_eq!((b.top, b.bottom), (c.rect.top, c.rect.bottom));
             }
             let h = &l.header;
-            for part in [h.headline, h.subline, h.settings, h.refresh] {
+            for part in [h.headline, h.subline, h.chrono, h.settings, h.refresh] {
                 assert!(inside(part, h.rect), "scale {scale}: {part:?}");
             }
             assert!(inside(h.refresh_words, h.refresh));
-            assert!(h.headline.right <= h.settings.left);
+            assert!(h.headline.right <= h.chrono.left);
+            assert!(h.chrono.right <= h.settings.left);
             assert!(h.settings.right <= h.refresh.left);
             let bar = h.bar.unwrap();
             assert!(inside(bar, h.rect));
             assert!(bar.right <= h.counts[0].left);
-            assert!(h.counts[2].right <= h.settings.left);
+            assert!(h.counts[2].right <= h.chrono.left);
         }
     }
 
@@ -535,6 +566,27 @@ mod tests {
             assert!(inside(c.status, l.cells[1]));
             assert_eq!(c.status.width(), px(120.0, scale));
             assert!(c.checkout.right <= c.status.left);
+        }
+    }
+
+    #[test]
+    fn the_ruler_takes_the_tables_left_and_the_cells_move_over() {
+        for scale in SCALES {
+            let mut s = spec(scale);
+            let plain = layout(&s);
+            assert!(plain.ruler.is_none());
+            s.ruler = 112.0;
+            let l = layout(&s);
+            let r = l.ruler.unwrap();
+            assert_eq!((r.left, r.right), (0, l.table.left));
+            assert_eq!((r.top, r.bottom), (l.table.top, l.table.bottom));
+            assert_eq!(l.table.left, px(112.0, scale));
+            assert_eq!(l.table.right, l.size.0);
+            for (a, b) in plain.cells.iter().zip(&l.cells) {
+                assert_eq!(a.left + l.table.left, b.left);
+            }
+            assert_eq!(l.max_scroll, l.content - l.table.width());
+            assert_eq!(plain.header, l.header);
         }
     }
 
