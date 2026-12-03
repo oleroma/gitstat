@@ -56,6 +56,16 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
+import androidx.compose.runtime.Stable
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.layout.layout
+import kotlin.math.roundToInt
 import gitstat.core.Repo
 import gitstat.core.Snapshot
 import gitstat.core.Tree
@@ -84,7 +94,6 @@ fun Board(
     /** A repo's tab was tapped: back to the list of rows, that repo lit. */
     onTab: (Repo) -> Unit,
     onRepo: (Repo) -> Unit,
-    onCommit: (Picked) -> Unit,
 ) {
     val repos = remember(snap) { snap.sorted() }
     val trees = remember(snap) { repos.associate { it.slug to it.tree() } }
@@ -114,7 +123,7 @@ fun Board(
         }
         HorizontalPager(state = pager, modifier = Modifier.fillMaxSize(), key = { repos[it].slug }) { page ->
             val repo = repos[page]
-            RepoPage(repo, trees.getValue(repo.slug), snap.login, "${page + 1} / ${repos.size}", onRepo, onCommit)
+            RepoPage(repo, trees.getValue(repo.slug), snap.login, "${page + 1} / ${repos.size}", onRepo)
         }
     }
 }
@@ -176,7 +185,6 @@ private fun RepoPage(
     login: String,
     position: String,
     onRepo: (Repo) -> Unit,
-    onCommit: (Picked) -> Unit,
 ) {
     val c = LocalColors.current
     // The repo's info sits above its header: the page rests with it scrolled out of sight
@@ -242,7 +250,7 @@ private fun RepoPage(
         if (repo.commits.isEmpty()) {
             Text("No commits read yet. Pull down to refresh.", color = c.muted, fontSize = 13.sp, modifier = Modifier.padding(14.dp))
         } else {
-            TreeCanvas(repo, tree, onCommit)
+            TreeCanvas(repo, tree)
         }
         Spacer(Modifier.height(24.dp))
         }
@@ -250,40 +258,99 @@ private fun RepoPage(
     }
 }
 
+/** How tall an open row's card is at most, as on the PC; past it, it scrolls inside. */
+private val CAP = 216.dp
+/** How long a row takes to open or close. */
+private const val OPEN_MS = 260
+
+/**
+ * A row of the vertical tree opened to show its commit's card under its subject: its card's
+ * height glides between 0 and what the card needs (up to [CAP] unless shown [whole]), and the
+ * card fades in with it.
+ */
+@Stable
+private class OpenRow {
+    val height = Animatable(0f)
+    var open by mutableStateOf(true)
+    var whole by mutableStateOf(false)
+    /** Px the card takes laid out whole, once it has been. */
+    var natural by mutableIntStateOf(0)
+}
+
+/**
+ * The repo's tree, a row per commit with its subject beside its dot. A tap on a row opens it
+ * to its commit's whole card, as big mode's rows do on the PC (long cards are capped and scroll
+ * inside; ⤢ shows one whole); a tap on an open row closes it. Holding sweeps through commits,
+ * and letting go opens the one under the finger. The tree's lines stretch with the rows.
+ */
 @Composable
-private fun TreeCanvas(repo: Repo, tree: Tree, onCommit: (Picked) -> Unit) {
+private fun TreeCanvas(repo: Repo, tree: Tree) {
     val c = LocalColors.current
     val dark = isSystemInDarkTheme()
     val inks = remember(dark) { TreeInks(dark) }
     val density = LocalDensity.current
     // Rows grow with the phone's font size, so subjects are never cut.
     val row = ROW * maxOf(1f, density.fontScale)
-    val rowPx = with(density) { row.toPx() }
+    val rowPx = with(density) { row.roundToPx() }
+    val capPx = with(density) { (CAP * maxOf(1f, density.fontScale)).roundToPx() }
     val lanes = tree.width.coerceAtMost(MAX_LANES)
     val treeW: Dp = LANE * lanes + 14.dp
-    // The picked commit's row is tinted and its dot ringed.
+    val opened = remember(repo.slug) { mutableStateMapOf<String, OpenRow>() }
     val sel = LocalTouch.current.selected?.takeIf { it.first == repo.slug }?.second
     val selRow = repo.commits.indexOfFirst { it.id == sel }
-    val selColor = if (selRow >= 0) Color(inks.node(tree, selRow)) else Color.Transparent
+    val ids = repo.commits.map { it.id }
+
+    /** Each row's top and, last, the bottom of the last: read where they are drawn and laid out alike. */
+    fun tops(): IntArray {
+        val out = IntArray(ids.size + 1)
+        for (i in ids.indices) out[i + 1] = out[i] + rowPx + (opened[ids[i]]?.height?.value?.roundToInt() ?: 0)
+        return out
+    }
+    fun toggle(id: String, open: Boolean? = null) {
+        val o = opened[id]
+        if (o == null) {
+            if (open != false) opened[id] = OpenRow()
+        } else {
+            o.open = open ?: !o.open
+        }
+    }
+
     Box(
-        Modifier.fillMaxWidth().height(row * tree.rows + 6.dp)
-            .drawBehind {
-                if (selRow >= 0) {
-                    drawRect(selColor.copy(alpha = 0.16f), Offset(0f, selRow * rowPx), Size(size.width, rowPx))
-                }
+        Modifier.fillMaxWidth()
+            .layout { m, cons ->
+                val h = tops().last() + 6.dp.roundToPx()
+                val p = m.measure(cons.copy(minHeight = h, maxHeight = h))
+                layout(p.width, h) { p.place(0, 0) }
             }
             .commitTouches(
                 repo,
-                rowAt = { at, _ -> (at.y / rowPx).toInt().takeIf { it in 0 until tree.rows } },
+                rowAt = { at, _ ->
+                    val t = tops()
+                    (0 until tree.rows).firstOrNull { at.y >= t[it] && at.y < t[it + 1] }
+                },
                 pick = { pick(repo, tree, it, inks) },
-                onCommit = onCommit,
+                onCommit = { toggle(it.commit.id) },
+                onSweepEnd = { toggle(it.commit.id, open = true) },
             ),
     ) {
-        Canvas(Modifier.width(treeW).height(row * tree.rows + 6.dp)) {
+        Canvas(Modifier.matchParentSize()) {
+            val t = tops()
             val lanePx = LANE.toPx()
             val x0 = 7.dp.toPx() + lanePx / 2
             fun x(l: Float) = x0 + l.coerceAtMost((lanes - 1).toFloat()) * lanePx
-            fun y(r: Float) = r * rowPx + rowPx / 2
+            // A dot sits on its row's first line, however tall the row has grown.
+            fun y(r: Float): Float {
+                val i = r.toInt().coerceIn(0, tree.rows)
+                return t[i] + rowPx / 2f
+            }
+            // Open rows tinted in their dot's colour, all the way across.
+            for (r in 0 until tree.rows) {
+                val o = opened[ids[r]] ?: continue
+                val k = if (o.natural > 0) (o.height.value / minOf(o.natural, capPx)).coerceIn(0f, 1f) else 0f
+                if (k > 0f) drawRect(Color(inks.node(tree, r)).copy(alpha = 0.08f * k), Offset(0f, t[r].toFloat()), Size(size.width, (t[r + 1] - t[r]).toFloat()))
+            }
+            val selColor = if (selRow >= 0) Color(inks.node(tree, selRow)) else Color.Transparent
+            if (selRow >= 0) drawRect(selColor.copy(alpha = 0.16f), Offset(0f, t[selRow].toFloat()), Size(size.width, rowPx.toFloat()))
             val stroke = Stroke(width = 1.6.dp.toPx(), cap = StrokeCap.Round)
             for (e in tree.edges) {
                 val color = Color(inks.edge(tree, e))
@@ -291,10 +358,13 @@ private fun TreeCanvas(repo: Repo, tree: Tree, onCommit: (Picked) -> Unit) {
                     val a = Offset(x(s.lane1), y(s.row1))
                     val b = Offset(x(s.lane2), y(s.row2))
                     if (s.curve && a.x != b.x) {
-                        val ym = (a.y + b.y) / 2
+                        // The bend keeps its shape at the top of a grown row, then runs straight down.
+                        val bend = minOf(b.y - a.y, rowPx.toFloat())
+                        val ym = a.y + bend / 2
                         val p = Path().apply {
                             moveTo(a.x, a.y)
-                            cubicTo(a.x, ym, b.x, ym, b.x, b.y)
+                            cubicTo(a.x, ym, b.x, ym, b.x, a.y + bend)
+                            if (a.y + bend < b.y) lineTo(b.x, b.y)
                         }
                         drawPath(p, color, style = stroke)
                     } else {
@@ -306,24 +376,96 @@ private fun TreeCanvas(repo: Repo, tree: Tree, onCommit: (Picked) -> Unit) {
             for (row in 0 until tree.rows) {
                 val n = tree.nodes[row]
                 val at = Offset(x(n.lane.toFloat()), y(row.toFloat()))
-                drawCircle(Color(inks.node(tree, row)), r, at)
+                val ink = Color(inks.node(tree, row))
+                drawCircle(ink, r, at)
                 if (n.merge) drawCircle(c.surface, r * 0.45f, at)
-                if (row == selRow) drawCircle(selColor, r * 1.9f, at, style = Stroke(1.6.dp.toPx()))
+                val o = opened[ids[row]]
+                if (row == selRow || o?.open == true) drawCircle(ink, r * 1.9f, at, style = Stroke(1.6.dp.toPx()))
             }
         }
-        // Each commit's subject beside its dot, one per row.
+        // Each commit's subject beside its dot, and an open row's card under it.
         Column(Modifier.padding(start = treeW)) {
-            for (commit in repo.commits) {
-                Box(Modifier.height(row).padding(end = 8.dp), contentAlignment = androidx.compose.ui.Alignment.CenterStart) {
-                    Text(
-                        commit.subject,
-                        color = c.text,
-                        fontSize = 13.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+            for ((i, commit) in repo.commits.withIndex()) {
+                val o = opened[commit.id]
+                Column(Modifier.fillMaxWidth()) {
+                    Row(Modifier.height(row).padding(end = 8.dp), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                        Text(
+                            commit.subject,
+                            color = c.text,
+                            fontSize = 13.sp,
+                            fontWeight = if (o?.open == true) FontWeight.SemiBold else FontWeight.Normal,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        // Shown whole past the cap, or capped again.
+                        if (o != null && o.open && (o.whole || o.natural > capPx)) {
+                            Text(
+                                if (o.whole) "⤡" else "⤢",
+                                color = c.muted,
+                                fontSize = 16.sp,
+                                modifier = Modifier.clickable { o.whole = !o.whole }.padding(horizontal = 8.dp),
+                            )
+                        }
+                    }
+                    if (o != null) OpenCard(repo, tree, i, inks, o, capPx) { opened.remove(commit.id) }
                 }
             }
+        }
+    }
+}
+
+/** The card of an open row, its height gliding to fit it; [onClosed] once it has shut. */
+@Composable
+private fun OpenCard(repo: Repo, tree: Tree, row: Int, inks: TreeInks, o: OpenRow, capPx: Int, onClosed: () -> Unit) {
+    val c = LocalColors.current
+    val scroll = rememberScrollState()
+    val target = when {
+        !o.open -> 0
+        o.whole -> o.natural
+        else -> minOf(o.natural, capPx)
+    }
+    LaunchedEffect(target, o.open) {
+        o.height.animateTo(target.toFloat(), tween(OPEN_MS, easing = FastOutSlowInEasing))
+        if (!o.open) onClosed()
+    }
+    // Scrolled no further than its new height lets it.
+    LaunchedEffect(o.whole) { if (o.whole) scroll.animateScrollTo(0) }
+    val bg = c.surface
+    Box(
+        Modifier.fillMaxWidth()
+            .layout { m, cons ->
+                val h = o.height.value.roundToInt()
+                val p = m.measure(cons.copy(minHeight = h, maxHeight = h))
+                layout(p.width, h) { p.place(0, 0) }
+            }
+            .clipToBounds()
+            .graphicsLayer {
+                // The card fades with its height.
+                val full = minOf(o.natural, capPx).coerceAtLeast(1)
+                alpha = (o.height.value / full).coerceIn(0f, 1f)
+            }
+            .drawWithContent {
+                drawContent()
+                // Fades where the card runs on past its cap.
+                val more = scroll.maxValue - scroll.value
+                if (more > 0) {
+                    val fade = 24.dp.toPx() * (more / 24.dp.toPx()).coerceAtMost(1f)
+                    drawRect(
+                        Brush.verticalGradient(listOf(bg.copy(alpha = 0f), bg), startY = size.height - fade, endY = size.height),
+                        Offset(0f, size.height - fade),
+                        Size(size.width, fade),
+                    )
+                }
+            },
+    ) {
+        Column(Modifier.verticalScroll(scroll)) {
+            CommitBody(
+                pick(repo, tree, row, inks),
+                subject = repo.commits[row].subject.length > 40,
+                modifier = Modifier.fillMaxWidth().onSizeChanged { o.natural = it.height }
+                    .padding(start = 2.dp, end = 12.dp, top = 2.dp, bottom = 10.dp),
+            )
         }
     }
 }

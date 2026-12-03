@@ -523,7 +523,20 @@ aren't on the default branch yet, and green when everything is merged.
 
 - **The app** shows one repo per screen with its tree filling the width:
   swipe sideways for the next repo (red ones first) and scroll down through
-  its history. Tapping the name opens its branches and pull requests.
+  its history. Tapping the name opens its branches and pull requests. Tap
+  a commit's row to open its card under it (its whole message, size and
+  branches; long ones scroll inside, ⤢ shows one whole); tap it again to
+  close it. Hold and sweep to look through commits.
+- **The rows view** (↔) shows a row per repo, like the PC's panel. Tap a
+  strip to open it into its **chronology**: its dots glide to when their
+  commits were made, on a time ruler at the top that every open row shares,
+  and each commit's card hangs under the tree (cards too close together
+  stack; a card's tap shows the stack's next commit, its count zooms in, ⤢
+  opens the whole stack). Drag sideways to pan, pinch to zoom about the
+  point between your fingers. Zoomed in past a second a card wide, each
+  commit gets a slot of its own; the ruler's buttons lay the strip out in
+  time or a card for each commit, day, week, month or year. A double tap
+  closes the row.
 - **The widget** lists a row per repo, red ones first, each with its dot,
   name and tree as a strip, newest commit on the right, as in the tray.
 - **In the background** it refreshes every 15 minutes while online and

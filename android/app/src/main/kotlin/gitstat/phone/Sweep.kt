@@ -55,7 +55,7 @@ fun isPicked(slug: String, id: String): Boolean = LocalTouch.current.selected ==
 /**
  * A tree's touches. A tap picks the commit at the finger ([onCommit]). A hold starts a sweep:
  * as the finger moves, the commit nearest it is shown on a card ([LocalTouch]), with a tick
- * at each new one, and letting go opens that commit's full card. [rowAt] finds the commit's
+ * at each new one, and letting go opens that commit ([onSweepEnd]). [rowAt] finds the commit's
  * row from a point in the tree, or null away from any.
  */
 @Composable
@@ -64,12 +64,16 @@ fun Modifier.commitTouches(
     rowAt: Density.(Offset, IntSize) -> Int?,
     pick: (Int) -> Picked,
     onCommit: (Picked) -> Unit,
+    onSweepEnd: (Picked) -> Unit = onCommit,
+    /** Off, a hold doesn't sweep (the strip's own gestures have it). */
+    sweeps: Boolean = true,
 ): Modifier {
     val touch = LocalTouch.current
     val haptics = LocalHapticFeedback.current
     val screenH = with(LocalDensity.current) { LocalConfiguration.current.screenHeightDp.dp.toPx() }
     val sweep by rememberUpdatedState(touch.sweep)
     val commit by rememberUpdatedState(onCommit)
+    val swept by rememberUpdatedState(onSweepEnd)
     val picker by rememberUpdatedState(pick)
     val find by rememberUpdatedState(rowAt)
     var coords by remember { mutableStateOf<LayoutCoordinates?>(null) }
@@ -78,7 +82,8 @@ fun Modifier.commitTouches(
         .pointerInput(key) {
             detectTapGestures { at -> find(at, size)?.let { commit(picker(it)) } }
         }
-        .pointerInput(key) {
+        .pointerInput(key, sweeps) {
+            if (!sweeps) return@pointerInput
             var row = -1
             var last: Picked? = null
             fun show(at: Offset) {
@@ -97,7 +102,7 @@ fun Modifier.commitTouches(
                 onDrag = { change, _ -> change.consume(); show(change.position) },
                 onDragEnd = {
                     sweep(null)
-                    last?.let { commit(it) }
+                    last?.let { swept(it) }
                 },
                 onDragCancel = { sweep(null) },
             )
