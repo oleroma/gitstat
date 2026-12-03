@@ -555,6 +555,11 @@ aren't on the default branch yet, and green when everything is merged.
   commit gets a slot of its own, or each hour, day, week, month or year
   one card (chosen beside the button; a pinch there goes finer or
   coarser). A tap on its tree closes the row.
+- **Pull requests**: under the rows, every open pull request, as at the
+  bottom of the PC's panel: those asking your review first, then those with
+  failing checks, conflicts or changes asked for, drafts last. Each shows its
+  repo, number, title, branch and author, and what stands in its way; a tap
+  opens it on GitHub.
 - **The widget** lists a row per repo, red ones first, each with its dot,
   name and tree as a strip, newest commit on the right, as in the tray,
   with no title over them.

@@ -125,6 +125,7 @@ fun RowsView(
     val scope = rememberCoroutineScope()
     val repos = remember(snap) { snap.sorted() }
     val trees = remember(snap) { repos.associate { it.slug to it.tree() } }
+    val prs = remember(snap) { snap.prsInOrder() }
     chrono.repos = repos.associateBy { it.slug }
     ChronoTicker(chrono)
     val list = rememberLazyListState()
@@ -233,6 +234,11 @@ fun RowsView(
                 }
             }
             Box(Modifier.fillMaxWidth().padding(end = 12.dp).height(1.dp).background(c.border))
+        }
+        // The open pull requests under the repos, most pressing first, as on the PC's panel.
+        if (prs.isNotEmpty()) {
+            item(key = "prs") { PrsHeading(prs.size) }
+            items(prs, key = { (r, p) -> "pr:${r.slug}#${p.number}" }) { (r, p) -> PrRow(r, p, snap.login) }
         }
     }
     // An open stack, over the whole list.
