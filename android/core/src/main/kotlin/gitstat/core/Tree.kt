@@ -2,15 +2,7 @@ package gitstat.core
 
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonArray
-import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.int
-import kotlinx.serialization.json.jsonArray
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
-import kotlinx.serialization.json.put
 
 /** A commit as the tree needs it. [time] is in seconds since 1970. */
 @Serializable
@@ -57,6 +49,10 @@ data class Edge(
     val parentLane: Int?,
     val first: Boolean,
 )
+
+/** What the core's layout answers (`core/src/phone.rs` `layout_json`). */
+@Serializable
+private class Laid(val width: Int, val branches: List<String>, val nodes: IntArray, val edges: IntArray)
 
 /** A piece of a noodle, in rows and lanes. [curve]: an S-bend between lanes. */
 data class Seg(val row1: Float, val lane1: Float, val row2: Float, val lane2: Float, val curve: Boolean)
@@ -132,16 +128,34 @@ class Tree private constructor(
             defaultTip: String?,
             prs: Map<String, Pr> = emptyMap(),
         ): Tree {
-            val input = buildJsonObject {
-                put("default_branch", defaultBranch)
-                put("default_tip", defaultTip?.let { JsonPrimitive(it) } ?: JsonNull)
-                put("tips", JsonArray(tips.map { (id, names) -> JsonArray(listOf(JsonPrimitive(id), JsonArray(names.map { JsonPrimitive(it) }))) }))
-                put("commits", JsonArray(commits.map { c -> JsonArray(listOf(JsonPrimitive(c.id), JsonArray(c.parents.map { JsonPrimitive(it) }))) }))
+            // Written straight out: thousands of commits, so no JSON tree on the way in either.
+            val input = StringBuilder(commits.size * 100)
+            fun str(v: String) = input.append(JsonPrimitive(v).toString())
+            fun strs(list: List<String>) {
+                input.append('[')
+                list.forEachIndexed { i, v -> if (i > 0) input.append(','); str(v) }
+                input.append(']')
             }
-            val out = Json.parseToJsonElement(Native.layout(input.toString())).jsonObject
-            val branches = out["branches"]!!.jsonArray.map { it.jsonPrimitive.content }
-            val n = out["nodes"]!!.jsonArray.map { it.jsonPrimitive.int }
-            val e = out["edges"]!!.jsonArray.map { it.jsonPrimitive.int }
+            input.append("{\"default_branch\":"); str(defaultBranch)
+            input.append(",\"default_tip\":"); if (defaultTip == null) input.append("null") else str(defaultTip)
+            input.append(",\"tips\":[")
+            var first = true
+            for ((id, names) in tips) {
+                if (!first) input.append(',')
+                first = false
+                input.append('['); str(id); input.append(','); strs(names); input.append(']')
+            }
+            input.append("],\"commits\":[")
+            commits.forEachIndexed { i, c ->
+                if (i > 0) input.append(',')
+                input.append('['); str(c.id); input.append(','); strs(c.parents); input.append(']')
+            }
+            input.append("]}")
+            // Decoded straight into int arrays: no JSON tree, no boxed numbers.
+            val out = Json.decodeFromString<Laid>(Native.layout(input.toString()))
+            val branches = out.branches
+            val n = out.nodes
+            val e = out.edges
             val nodes = List(n.size / 4) { i ->
                 val branch = n[4 * i + 2].takeIf { it >= 0 }
                 // A PR colours only commits still just on its branch, as on the PC (PrColors::of_node).
@@ -157,12 +171,12 @@ class Tree private constructor(
                 val k = 6 * i
                 Edge(e[k], e[k + 1], e[k + 2], e[k + 3].takeIf { it >= 0 }, e[k + 4].takeIf { it >= 0 }, e[k + 5] == 1)
             }
-            return Tree(nodes, edges, branches, out["width"]!!.jsonPrimitive.int)
+            return Tree(nodes, edges, branches, out.width)
         }
 
         /**
          * Newest first, but every commit after all its loaded children (GitHub's dates can run
-         * backwards across a rebase). A port of src/github.rs `date_order`.
+         * backwards across a rebase). As `core/src/github.rs` `date_order`, which the phone's own GitHub reads use.
          */
         fun order(commits: List<Commit>): List<Commit> {
             val index = commits.withIndex().associate { (i, c) -> c.id to i }

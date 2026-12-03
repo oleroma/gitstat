@@ -37,8 +37,8 @@ const MAX_REPO_PAGES: usize = 10;
 /// A new repo list waits this long for more changes before a poll.
 const SETTLE: Duration = Duration::from_secs(3);
 
-pub use gitstat_core::github::{Checks, Mergeable, Pr, PrState, Review, unix_time};
 use gitstat_core::github::{COMMIT_FIELDS, PR_FRAGMENT, commits_of, date_order, nodes, pr};
+pub use gitstat_core::github::{Checks, Mergeable, Pr, PrState, Review, unix_time};
 
 /// A repo of the signed-in account (or one of its organisations) on GitHub.
 #[derive(Clone, Debug, PartialEq, Eq)]
