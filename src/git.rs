@@ -1212,6 +1212,47 @@ fn file_name(path: &Path) -> String {
 mod tests {
     use super::*;
 
+    /// The shared spec's status cases (`spec/status/labels.json`), whose text and sync the
+    /// phone's `LocalStatus` must give word for word. `GITSTAT_BLESS=1` writes each `expect`.
+    #[test]
+    fn labels_the_shared_spec_cases() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("spec/status/labels.json");
+        let mut cases: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let bless = std::env::var_os("GITSTAT_BLESS").is_some();
+        for case in cases.as_array_mut().unwrap() {
+            let s = &case["status"];
+            let n = |k: &str| s[k].as_u64().unwrap() as u32;
+            let text = |k: &str| s[k].as_str().map(str::to_string);
+            let status = RepoStatus {
+                ahead: n("ahead"),
+                behind: n("behind"),
+                dirty: s["dirty"].as_bool().unwrap(),
+                has_upstream: s["has_upstream"].as_bool().unwrap(),
+                error: text("error"),
+                fetch_failed: s["fetch_failed"].as_bool().unwrap(),
+                operation: text("operation"),
+                detached: text("detached"),
+                unpushed_branches: s["unpushed"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|u| (u[0].as_str().unwrap().to_string(), u[1].as_u64().unwrap() as u32))
+                    .collect(),
+                stashes: n("stashes"),
+                ..RepoStatus::default()
+            };
+            let got = serde_json::json!({ "label": status.label(), "synced": status.is_synced() });
+            if bless {
+                case["expect"] = got;
+            } else {
+                assert_eq!(case["expect"], got, "{}", case["about"]);
+            }
+        }
+        if bless {
+            std::fs::write(&path, serde_json::to_string_pretty(&cases).unwrap() + "\n").unwrap();
+        }
+    }
+
     #[test]
     fn off_trunk_is_another_branch_or_none() {
         let on = |branch: Option<&str>, trunk: Option<&str>, detached: bool| RepoStatus {

@@ -1,0 +1,123 @@
+{
+  "about": "A branch off the trunk, not merged.",
+  "branches": {
+    "feat": "f2",
+    "main": "c"
+  },
+  "commits": [
+    {
+      "id": "f2",
+      "parents": [
+        "f1"
+      ]
+    },
+    {
+      "id": "f1",
+      "parents": [
+        "b"
+      ]
+    },
+    {
+      "id": "c",
+      "parents": [
+        "b"
+      ]
+    },
+    {
+      "id": "b",
+      "parents": [
+        "a"
+      ]
+    },
+    {
+      "id": "a",
+      "parents": []
+    }
+  ],
+  "default_branch": "main",
+  "expect": {
+    "edges": [
+      {
+        "child": [
+          0,
+          1
+        ],
+        "first": true,
+        "parent": [
+          1,
+          1
+        ],
+        "via": 1
+      },
+      {
+        "child": [
+          1,
+          1
+        ],
+        "first": true,
+        "parent": [
+          3,
+          0
+        ],
+        "via": 1
+      },
+      {
+        "child": [
+          2,
+          0
+        ],
+        "first": true,
+        "parent": [
+          3,
+          0
+        ],
+        "via": 0
+      },
+      {
+        "child": [
+          3,
+          0
+        ],
+        "first": true,
+        "parent": [
+          4,
+          0
+        ],
+        "via": 0
+      }
+    ],
+    "nodes": [
+      {
+        "branch": "feat",
+        "class": "branch",
+        "lane": 1,
+        "merge": false
+      },
+      {
+        "branch": "feat",
+        "class": "branch",
+        "lane": 1,
+        "merge": false
+      },
+      {
+        "branch": "main",
+        "class": "trunk",
+        "lane": 0,
+        "merge": false
+      },
+      {
+        "branch": "main",
+        "class": "trunk",
+        "lane": 0,
+        "merge": false
+      },
+      {
+        "branch": "main",
+        "class": "trunk",
+        "lane": 0,
+        "merge": false
+      }
+    ],
+    "width": 2
+  }
+}

@@ -1,0 +1,124 @@
+{
+  "about": "Two branches forking from the same trunk commit; they meet on its dot.",
+  "branches": {
+    "main": "c",
+    "x": "x1",
+    "y": "y1"
+  },
+  "commits": [
+    {
+      "id": "x1",
+      "parents": [
+        "b"
+      ]
+    },
+    {
+      "id": "y1",
+      "parents": [
+        "b"
+      ]
+    },
+    {
+      "id": "c",
+      "parents": [
+        "b"
+      ]
+    },
+    {
+      "id": "b",
+      "parents": [
+        "a"
+      ]
+    },
+    {
+      "id": "a",
+      "parents": []
+    }
+  ],
+  "default_branch": "main",
+  "expect": {
+    "edges": [
+      {
+        "child": [
+          0,
+          1
+        ],
+        "first": true,
+        "parent": [
+          3,
+          0
+        ],
+        "via": 1
+      },
+      {
+        "child": [
+          1,
+          2
+        ],
+        "first": true,
+        "parent": [
+          3,
+          0
+        ],
+        "via": 2
+      },
+      {
+        "child": [
+          2,
+          0
+        ],
+        "first": true,
+        "parent": [
+          3,
+          0
+        ],
+        "via": 0
+      },
+      {
+        "child": [
+          3,
+          0
+        ],
+        "first": true,
+        "parent": [
+          4,
+          0
+        ],
+        "via": 0
+      }
+    ],
+    "nodes": [
+      {
+        "branch": "x",
+        "class": "branch",
+        "lane": 1,
+        "merge": false
+      },
+      {
+        "branch": "y",
+        "class": "branch",
+        "lane": 2,
+        "merge": false
+      },
+      {
+        "branch": "main",
+        "class": "trunk",
+        "lane": 0,
+        "merge": false
+      },
+      {
+        "branch": "main",
+        "class": "trunk",
+        "lane": 0,
+        "merge": false
+      },
+      {
+        "branch": "main",
+        "class": "trunk",
+        "lane": 0,
+        "merge": false
+      }
+    ],
+    "width": 3
+  }
+}

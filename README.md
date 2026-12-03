@@ -637,6 +637,8 @@ folder-icon tests. They also run on Linux, where only `--once` is available.
 - `src/repo_menu.rs` is a repo's right-click menu, run on a thread of its
   own; `src/notify.rs` works out and shows the notifications;
   `src/settings.rs` is the settings window.
+- `spec/` holds the cases the PC and the phone must agree on (tree layout,
+  status text), tested on both sides; see `spec/README.md`.
 - `android/core` is the phone app's GitHub reader, model and trees (`Tree.kt`
   ports `src/graph.rs`); `android/app` is its screens, widget and background
   refresh.

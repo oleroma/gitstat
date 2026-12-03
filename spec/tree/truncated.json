@@ -1,0 +1,83 @@
+{
+  "about": "History cut short: parents not read yet leave noodles running past the last row.",
+  "branches": {
+    "feat": "f1",
+    "main": "c"
+  },
+  "commits": [
+    {
+      "id": "f1",
+      "parents": [
+        "f0"
+      ]
+    },
+    {
+      "id": "c",
+      "parents": [
+        "b"
+      ]
+    },
+    {
+      "id": "b",
+      "parents": [
+        "a"
+      ]
+    }
+  ],
+  "default_branch": "main",
+  "expect": {
+    "edges": [
+      {
+        "child": [
+          0,
+          1
+        ],
+        "first": true,
+        "parent": null,
+        "via": 1
+      },
+      {
+        "child": [
+          1,
+          0
+        ],
+        "first": true,
+        "parent": [
+          2,
+          0
+        ],
+        "via": 0
+      },
+      {
+        "child": [
+          2,
+          0
+        ],
+        "first": true,
+        "parent": null,
+        "via": 0
+      }
+    ],
+    "nodes": [
+      {
+        "branch": "feat",
+        "class": "branch",
+        "lane": 1,
+        "merge": false
+      },
+      {
+        "branch": "main",
+        "class": "trunk",
+        "lane": 0,
+        "merge": false
+      },
+      {
+        "branch": "main",
+        "class": "trunk",
+        "lane": 0,
+        "merge": false
+      }
+    ],
+    "width": 2
+  }
+}

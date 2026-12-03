@@ -68,7 +68,8 @@ data class LocalStatus(
     /** Short text such as `⬆2 ⬇1 diverged dirty` or `✓ current`, word for word the PC's. */
     val label: String
         get() {
-            if (error != null && !fetchFailed) return "error: ${error.lineSequence().first()}"
+            // Any error, a failed fetch's too, is what the PC shows (spec/status).
+            if (error != null) return "error: ${error.lineSequence().first()}"
             val parts = mutableListOf<String>()
             when {
                 operation != null -> parts += operation
@@ -84,7 +85,6 @@ data class LocalStatus(
                 1 -> parts += "${unpushed[0]} unpushed"
                 else -> parts += "${unpushed.size} branches unpushed"
             }
-            if (fetchFailed) parts += "fetch failed"
             val stashed = if (stashes > 0) "$stashes stashed" else null
             return if (parts.isEmpty()) {
                 if (stashed != null) "✓ current, $stashed" else "✓ current"
