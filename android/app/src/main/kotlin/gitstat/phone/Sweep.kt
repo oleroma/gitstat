@@ -67,6 +67,8 @@ fun Modifier.commitTouches(
     onSweepEnd: (Picked) -> Unit = onCommit,
     /** Off, a hold doesn't sweep (the strip's own gestures have it). */
     sweeps: Boolean = true,
+    /** A hold on a commit, when it doesn't sweep. */
+    onHold: ((Picked) -> Unit)? = null,
 ): Modifier {
     val touch = LocalTouch.current
     val haptics = LocalHapticFeedback.current
@@ -75,12 +77,21 @@ fun Modifier.commitTouches(
     val commit by rememberUpdatedState(onCommit)
     val swept by rememberUpdatedState(onSweepEnd)
     val picker by rememberUpdatedState(pick)
+    val hold by rememberUpdatedState(onHold)
     val find by rememberUpdatedState(rowAt)
     var coords by remember { mutableStateOf<LayoutCoordinates?>(null) }
     return this
         .onGloballyPositioned { coords = it }
         .pointerInput(key) {
-            detectTapGestures { at -> find(at, size)?.let { commit(picker(it)) } }
+            detectTapGestures(
+                onLongPress = { at ->
+                    val h = hold ?: return@detectTapGestures
+                    find(at, size)?.let {
+                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                        h(picker(it))
+                    }
+                },
+            ) { at -> find(at, size)?.let { commit(picker(it)) } }
         }
         .pointerInput(key, sweeps) {
             if (!sweeps) return@pointerInput

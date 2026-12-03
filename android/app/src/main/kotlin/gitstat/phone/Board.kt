@@ -125,7 +125,7 @@ fun Board(
         }
         HorizontalPager(state = pager, modifier = Modifier.fillMaxSize(), key = { repos[it].slug }) { page ->
             val repo = repos[page]
-            RepoPage(repo, trees.getValue(repo.slug), snap.login, "${page + 1} / ${repos.size}", openRows)
+            RepoPage(repo, trees.getValue(repo.slug), snap.login, "${page + 1} / ${repos.size}", openRows, current = page == pager.currentPage)
         }
     }
 }
@@ -187,6 +187,7 @@ private fun RepoPage(
     login: String,
     position: String,
     rows: SnapshotStateMap<Int, Boolean>,
+    current: Boolean,
 ) {
     val c = LocalColors.current
     // The header opens the repo's health in place of its tree, as on the PC; again, or back, shuts it.
@@ -238,7 +239,7 @@ private fun RepoPage(
             } else if (repo.commits.isEmpty()) {
                 Text("No commits read yet. Pull down to refresh.", color = c.muted, fontSize = 13.sp, modifier = Modifier.padding(14.dp))
             } else {
-                TreeCanvas(repo, tree, rows)
+                TreeCanvas(repo, tree, rows, current)
             }
             Spacer(Modifier.height(24.dp))
         }
@@ -271,7 +272,7 @@ private class OpenRow {
  * and letting go opens the one under the finger. The tree's lines stretch with the rows.
  */
 @Composable
-private fun TreeCanvas(repo: Repo, tree: Tree, rows: SnapshotStateMap<Int, Boolean>) {
+private fun TreeCanvas(repo: Repo, tree: Tree, rows: SnapshotStateMap<Int, Boolean>, current: Boolean) {
     val c = LocalColors.current
     val dark = isSystemInDarkTheme()
     val inks = remember(dark) { TreeInks(dark) }
@@ -283,6 +284,16 @@ private fun TreeCanvas(repo: Repo, tree: Tree, rows: SnapshotStateMap<Int, Boole
     val lanes = tree.width.coerceAtMost(MAX_LANES)
     val treeW: Dp = LANE * lanes + 14.dp
     val opened = remember(repo.slug) { mutableStateMapOf<String, OpenRow>() }
+    // Where each row's first line ends: an open card goes on from there.
+    val cut = remember(repo.slug) { mutableStateMapOf<String, Int>() }
+    // The commit a hold opened whole, past the cap; the page left, it goes back to the cap.
+    var whole by remember(repo.slug) { mutableStateOf<String?>(null) }
+    LaunchedEffect(current) {
+        if (!current) {
+            whole = null
+            opened.values.forEach { it.whole = false }
+        }
+    }
     // Each row's height, its whole message's: at least a line's.
     val heights = remember(repo.slug) { mutableStateMapOf<String, Int>() }
     // Room above and below a message, so a one-line row is exactly [row] tall.
@@ -301,15 +312,21 @@ private fun TreeCanvas(repo: Repo, tree: Tree, rows: SnapshotStateMap<Int, Boole
     fun toggle(id: String, open: Boolean? = null) {
         val i = ids.indexOf(id)
         if (i < 0) return
-        if (open ?: (rows[i] != true)) rows[i] = true else rows.remove(i)
+        if (open ?: (rows[i] != true)) {
+            rows[i] = true
+        } else {
+            rows.remove(i)
+            if (whole == id) whole = null
+        }
     }
     // Each repo's cells follow the shared rows: opening where one is open, shutting where none is.
     SideEffect {
         for (i in ids.indices) {
             val want = rows[i] == true
             val o = opened[ids[i]]
-            if (want && o == null) opened[ids[i]] = OpenRow()
+            if (want && o == null) opened[ids[i]] = OpenRow().also { it.whole = ids[i] == whole }
             else if (o != null && o.open != want) o.open = want
+            if (o != null && want && ids[i] == whole && !o.whole) o.whole = true
         }
     }
 
@@ -328,7 +345,12 @@ private fun TreeCanvas(repo: Repo, tree: Tree, rows: SnapshotStateMap<Int, Boole
                 },
                 pick = { pick(repo, tree, it, inks) },
                 onCommit = { toggle(it.commit.id) },
-                onSweepEnd = { toggle(it.commit.id, open = true) },
+                // A hold opens the row with this commit's card whole, past the cap, until the page is left.
+                sweeps = false,
+                onHold = { p ->
+                    toggle(p.commit.id, open = true)
+                    whole = p.commit.id
+                },
             ),
     ) {
         Canvas(Modifier.matchParentSize()) {
@@ -404,7 +426,7 @@ private fun TreeCanvas(repo: Repo, tree: Tree, rows: SnapshotStateMap<Int, Boole
                             .onSizeChanged { if (heights[commit.id] != it.height) heights[commit.id] = it.height },
                         verticalAlignment = androidx.compose.ui.Alignment.Top,
                     ) {
-                        // Shut, the message's first line; open, all of it.
+                        // The message's first line; open, the rest of it runs on in the card under it.
                         val all = if (commit.body.isEmpty()) commit.subject else commit.subject + "\n" + commit.body
                         val isOpen = o?.open == true
                         Text(
@@ -412,8 +434,9 @@ private fun TreeCanvas(repo: Repo, tree: Tree, rows: SnapshotStateMap<Int, Boole
                             color = c.text,
                             fontSize = 13.sp,
                             lineHeight = 18.sp,
-                            maxLines = if (isOpen) Int.MAX_VALUE else 1,
-                            overflow = TextOverflow.Ellipsis,
+                            maxLines = 1,
+                            overflow = if (isOpen) TextOverflow.Clip else TextOverflow.Ellipsis,
+                            onTextLayout = { t -> t.getLineEnd(0, visibleEnd = true).let { if (cut[commit.id] != it) cut[commit.id] = it } },
                             modifier = Modifier.weight(1f).padding(vertical = lineGap),
                         )
                         // Shown whole past the cap, or capped again.
@@ -426,7 +449,11 @@ private fun TreeCanvas(repo: Repo, tree: Tree, rows: SnapshotStateMap<Int, Boole
                             )
                         }
                     }
-                    if (o != null) OpenCard(repo, tree, i, inks, o, capPx) { opened.remove(commit.id) }
+                    if (o != null) {
+                        val all = if (commit.body.isEmpty()) commit.subject else commit.subject + "\n" + commit.body
+                        val rest = all.substring((cut[commit.id] ?: all.length).coerceIn(0, all.length)).trim()
+                        OpenCard(repo, tree, i, inks, o, capPx, rest) { opened.remove(commit.id) }
+                    }
                 }
             }
         }
@@ -435,7 +462,7 @@ private fun TreeCanvas(repo: Repo, tree: Tree, rows: SnapshotStateMap<Int, Boole
 
 /** The card of an open row, its height gliding to fit it; [onClosed] once it has shut. */
 @Composable
-private fun OpenCard(repo: Repo, tree: Tree, row: Int, inks: TreeInks, o: OpenRow, capPx: Int, onClosed: () -> Unit) {
+private fun OpenCard(repo: Repo, tree: Tree, row: Int, inks: TreeInks, o: OpenRow, capPx: Int, rest: String, onClosed: () -> Unit) {
     val c = LocalColors.current
     val scroll = rememberScrollState()
     val target = when {
@@ -478,13 +505,15 @@ private fun OpenCard(repo: Repo, tree: Tree, row: Int, inks: TreeInks, o: OpenRo
             },
     ) {
         Column(Modifier.verticalScroll(scroll)) {
-            CommitBody(
-                pick(repo, tree, row, inks),
-                subject = false,
-                message = false,
-                modifier = Modifier.fillMaxWidth().onSizeChanged { o.natural = it.height }
-                    .padding(start = 2.dp, end = 12.dp, top = 2.dp, bottom = 10.dp),
-            )
+            // The rest of the message, on from the row's line, then who, when and the rest.
+            Column(
+                Modifier.fillMaxWidth().onSizeChanged { o.natural = it.height }
+                    .padding(start = 2.dp, end = 12.dp, top = 0.dp, bottom = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                if (rest.isNotEmpty()) Text(rest, color = c.text, fontSize = 13.sp, lineHeight = 18.sp)
+                CommitBody(pick(repo, tree, row, inks), subject = false, message = false)
+            }
         }
     }
 }
