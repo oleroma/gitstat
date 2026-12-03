@@ -42,6 +42,7 @@ import androidx.glance.text.TextStyle
 import androidx.glance.appwidget.lazy.LazyColumn
 import androidx.glance.appwidget.lazy.items
 import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.glance.layout.fillMaxHeight
@@ -85,8 +86,9 @@ class GitstatWidget : GlanceAppWidget() {
 }
 
 private val bg = ColorProvider(day = Color(0xFFFFFFFF), night = Color(0xFF2B2D31))
-private val text = ColorProvider(day = Color(0xFF1F2328), night = Color(0xFFE8E8EA))
-private val muted = ColorProvider(day = Color(0xFF656D76), night = Color(0xFF9A9CA3))
+internal val text = ColorProvider(day = Color(0xFF1F2328), night = Color(0xFFE8E8EA))
+internal val muted = ColorProvider(day = Color(0xFF656D76), night = Color(0xFF9A9CA3))
+internal val chip = ColorProvider(day = Color(0xFFEEF0F3), night = Color(0xFF3A3C42))
 
 private fun dot(h: Health) = when (h) {
     Health.RED -> ColorProvider(day = Palette.redLight, night = Palette.redDark)
@@ -176,8 +178,8 @@ private fun RowsList(snap: Snapshot, dark: Boolean) {
 /**
  * One repo's tree, vertical as in the app, newest at the top: a row per commit with its slice of
  * the tree, its subject and how long ago. A commit's tap opens its card under it, always its
- * whole height, as the app's vertical view opens rows; a tap on the title row, the repo's icon
- * and name, goes back to the rows.
+ * whole height, as the app's vertical view opens rows. On the title row, ‹ goes back to the
+ * rows and the repo's icon and name open its info (HealthWidget), as the app's header does.
  */
 @Composable
 private fun RepoView(repo: Repo, dark: Boolean, prefs: Preferences) {
@@ -187,24 +189,17 @@ private fun RepoView(repo: Repo, dark: Boolean, prefs: Preferences) {
     val bgArgb = if (dark) 0xFF2B2D31.toInt() else 0xFFFFFFFF.toInt()
     val scale = minOf(density, 2f)
     val tree = repo.tree()
-    val back = actionRunCallback<ShowRepo>()
-    Row(
-        GlanceModifier.fillMaxWidth().height(24.dp).clickable(back),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        RepoMark(repo, dark)
-        Spacer(GlanceModifier.width(6.dp))
-        Text(
-            repo.name,
-            style = TextStyle(color = text, fontWeight = FontWeight.Bold, fontSize = 14.sp),
-            maxLines = 1,
-            modifier = GlanceModifier.defaultWeight(),
-        )
-        val unmerged = repo.branches.count { it.hanging }
-        Text(
-            if (unmerged > 0) "$unmerged not merged" else "${repo.commits.size} commits",
-            style = TextStyle(color = muted, fontSize = 12.sp),
-        )
+    val info = prefs[SHOWN_INFO] == true
+    // ‹ goes back a step (from the info to the tree, from the tree to the rows); the repo's
+    // icon and name open its info, or shut it.
+    RepoHeader(
+        repo, dark,
+        back = if (info) actionRunCallback<ShowRepo>(actionParametersOf(SlugKey to repo.slug)) else actionRunCallback<ShowRepo>(),
+        title = actionRunCallback<ShowRepo>(actionParametersOf(SlugKey to repo.slug, InfoKey to !info)),
+    )
+    if (info) {
+        HealthWidget(repo, dark)
+        return
     }
     val sliceDp = sliceWidthDp(tree)
     val rows = minOf(repo.commits.size, tree.rows, MAX_COMMITS)
@@ -236,15 +231,24 @@ private fun RepoView(repo: Repo, dark: Boolean, prefs: Preferences) {
                 }
                 Spacer(GlanceModifier.width(6.dp))
                 Column(GlanceModifier.defaultWeight()) {
-                    Row(GlanceModifier.fillMaxWidth().height(COMMIT_DP.dp), verticalAlignment = Alignment.CenterVertically) {
+                    if (open) {
+                        // Open, the subject shows whole, its first line beside the dot, and the card goes on under it.
                         Text(
                             commit.subject,
-                            style = TextStyle(color = text, fontSize = 13.sp, fontWeight = if (open) FontWeight.Bold else FontWeight.Normal),
-                            maxLines = 1,
-                            modifier = GlanceModifier.defaultWeight(),
+                            style = TextStyle(color = text, fontSize = 13.sp, fontWeight = FontWeight.Bold),
+                            modifier = GlanceModifier.padding(top = 6.dp),
                         )
-                        Spacer(GlanceModifier.width(6.dp))
-                        Text(ago(commit.time * 1000), style = TextStyle(color = muted, fontSize = 11.sp), maxLines = 1)
+                    } else {
+                        Row(GlanceModifier.fillMaxWidth().height(COMMIT_DP.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                commit.subject,
+                                style = TextStyle(color = text, fontSize = 13.sp),
+                                maxLines = 1,
+                                modifier = GlanceModifier.defaultWeight(),
+                            )
+                            Spacer(GlanceModifier.width(6.dp))
+                            Text(ago(commit.time * 1000), style = TextStyle(color = muted, fontSize = 11.sp), maxLines = 1)
+                        }
                     }
                     if (open) OpenCommit(repo, r, prefs[detailKey(commit.id)])
                 }
@@ -254,8 +258,8 @@ private fun RepoView(repo: Repo, dark: Boolean, prefs: Preferences) {
 }
 
 /**
- * An open commit's card under its row, the whole of it as the app's vertical view shows it:
- * its subject and message in full, who and when, and its size, read from GitHub on opening.
+ * An open commit's card under its subject, the whole of it as the app's vertical view shows it:
+ * the rest of its message, then its id, who and when, and its size, read from GitHub on opening.
  */
 @Composable
 private fun OpenCommit(repo: Repo, row: Int, detail: String?) {
@@ -264,9 +268,6 @@ private fun OpenCommit(repo: Repo, row: Int, detail: String?) {
     val message = parts?.getOrNull(3)
     val body = message?.substringAfter('\n', "")?.trim().orEmpty()
     Column(GlanceModifier.fillMaxWidth().padding(bottom = 8.dp, end = 4.dp)) {
-        if (commit.subject.length > 30) {
-            Text(commit.subject, style = TextStyle(color = text, fontSize = 13.sp, fontWeight = FontWeight.Bold))
-        }
         if (body.isNotEmpty()) Text(body, style = TextStyle(color = text, fontSize = 12.sp))
         val meta = commit.id.take(7) + " · " + commit.author.ifEmpty { "someone" } + " · " + WHEN.format(Instant.ofEpochSecond(commit.time))
         Text(meta, style = TextStyle(color = muted, fontSize = 11.sp), modifier = GlanceModifier.padding(top = 2.dp))
@@ -281,6 +282,35 @@ private fun OpenCommit(repo: Repo, row: Int, detail: String?) {
 }
 
 private val WHEN = DateTimeFormatter.ofPattern("EEE d MMM yyyy, HH:mm").withZone(ZoneId.systemDefault())
+
+/** The repo view's title row: ‹, then the repo's icon and name and how it stands. */
+@Composable
+private fun RepoHeader(repo: Repo, dark: Boolean, back: androidx.glance.action.Action, title: androidx.glance.action.Action) {
+    Row(GlanceModifier.fillMaxWidth().height(28.dp), verticalAlignment = Alignment.CenterVertically) {
+        Box(
+            GlanceModifier.width(30.dp).height(26.dp).cornerRadius(8.dp).background(chip).clickable(back),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text("‹", style = TextStyle(color = text, fontSize = 18.sp, fontWeight = FontWeight.Bold))
+        }
+        Spacer(GlanceModifier.width(8.dp))
+        Row(GlanceModifier.defaultWeight().height(28.dp).clickable(title), verticalAlignment = Alignment.CenterVertically) {
+            RepoMark(repo, dark)
+            Spacer(GlanceModifier.width(6.dp))
+            Text(
+                repo.name,
+                style = TextStyle(color = text, fontWeight = FontWeight.Bold, fontSize = 14.sp),
+                maxLines = 1,
+                modifier = GlanceModifier.defaultWeight(),
+            )
+            val unmerged = repo.branches.count { it.hanging }
+            Text(
+                if (unmerged > 0) "$unmerged not merged" else "all merged",
+                style = TextStyle(color = muted, fontSize = 12.sp),
+            )
+        }
+    }
+}
 
 /** The repo's icon in its status colour, or its dot when it has none. */
 @Composable
@@ -304,14 +334,20 @@ private fun RepoMark(repo: Repo, dark: Boolean) {
 /** The repo the widget shows as a tree, by slug; none for the rows. */
 private val SHOWN_REPO = stringPreferencesKey("repo")
 private val SlugKey = ActionParameters.Key<String>("slug")
+private val InfoKey = ActionParameters.Key<Boolean>("info")
+
+/** Whether the repo view shows the repo's info rather than its tree. */
+private val SHOWN_INFO = booleanPreferencesKey("info")
 
 /** A row's tap shows its repo's tree; the title row's tap (no slug) goes back to the rows. */
 class ShowRepo : ActionCallback {
     override suspend fun onAction(context: Context, glanceId: GlanceId, parameters: ActionParameters) {
         val slug = parameters[SlugKey]
         updateAppWidgetState(context, glanceId) { p ->
+            // Another repo, or back to the rows, starts with its commits shut.
+            if (slug != p[SHOWN_REPO]) p.remove(OPEN_COMMITS)
             if (slug == null) p.remove(SHOWN_REPO) else p[SHOWN_REPO] = slug
-            p.remove(OPEN_COMMITS)
+            p[SHOWN_INFO] = parameters[InfoKey] ?: false
         }
         GitstatWidget().update(context, glanceId)
     }

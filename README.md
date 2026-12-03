@@ -523,10 +523,12 @@ aren't on the default branch yet, and green when everything is merged.
 
 - **The app** shows one repo per screen with its tree filling the width:
   swipe sideways for the next repo (red ones first) and scroll down through
-  its history. Tapping the name opens its branches and pull requests. Tap
-  a commit's row to open its card under it (its whole message, size and
-  branches; long ones scroll inside, ⤢ shows one whole); tap it again to
-  close it. Hold and sweep to look through commits.
+  its history. Tapping the header shows the repo's health in place of its
+  tree, as on the PC: open pull requests, branches by fate, the last 30
+  days' commits and how the default branch stands (tap again, or back, for
+  the tree). Tap a commit's row to open its card under it: its message
+  runs on from the row, then its id, author, time, size and branches
+  (long ones scroll inside, ⤢ shows one whole); tap it again to close it. Hold and sweep to look through commits.
 - **The rows view** (↔) shows a row per repo, like the PC's panel. Tap a
   strip to open it into its **chronology**: its dots glide to when their
   commits were made, on a time ruler at the top that every open row shares,
@@ -548,8 +550,8 @@ aren't on the default branch yet, and green when everything is merged.
   name and tree as a strip, newest commit on the right, as in the tray.
   A tap on a row shows that repo's tree, vertical as in the app, a
   commit per row; a commit's tap opens its whole card under it, as in
-  the app's vertical view, and a tap on the repo's icon and name at the
-  top goes back to the rows.
+  the app's vertical view. A tap on the repo's icon and name at the top
+  shows its health, as the app's header does, and ‹ goes back a step.
 - **In the background** it refreshes every 15 minutes while online and
   notifies when a repo turns red, naming the branches that aren't merged.
 

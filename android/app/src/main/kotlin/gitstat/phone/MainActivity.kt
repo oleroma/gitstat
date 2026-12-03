@@ -278,7 +278,6 @@ private fun RepoScreen(state: UiState) {
                     menu = actions,
                     onHealth = { health = true },
                     onTab = { lit = it.slug; jump = true; Hub.setRows(context, true) },
-                    onRepo = { sheet = it.slug },
                 )
             }
             }

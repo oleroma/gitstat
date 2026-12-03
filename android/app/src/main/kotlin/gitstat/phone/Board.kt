@@ -93,7 +93,6 @@ fun Board(
     onHealth: () -> Unit,
     /** A repo's tab was tapped: back to the list of rows, that repo lit. */
     onTab: (Repo) -> Unit,
-    onRepo: (Repo) -> Unit,
 ) {
     val repos = remember(snap) { snap.sorted() }
     val trees = remember(snap) { repos.associate { it.slug to it.tree() } }
@@ -123,7 +122,7 @@ fun Board(
         }
         HorizontalPager(state = pager, modifier = Modifier.fillMaxSize(), key = { repos[it].slug }) { page ->
             val repo = repos[page]
-            RepoPage(repo, trees.getValue(repo.slug), snap.login, "${page + 1} / ${repos.size}", onRepo)
+            RepoPage(repo, trees.getValue(repo.slug), snap.login, "${page + 1} / ${repos.size}")
         }
     }
 }
@@ -184,9 +183,11 @@ private fun RepoPage(
     tree: Tree,
     login: String,
     position: String,
-    onRepo: (Repo) -> Unit,
 ) {
     val c = LocalColors.current
+    // The header opens the repo's health in place of its tree, as on the PC; again, or back, shuts it.
+    var health by remember(repo.slug) { mutableStateOf(false) }
+    androidx.activity.compose.BackHandler(enabled = health) { health = false }
     // The repo's info sits above its header: the page rests with it scrolled out of sight
     // and, pulled down past the top, snaps with it in full view.
     val scroll = rememberScrollState()
@@ -217,7 +218,7 @@ private fun RepoPage(
         }
         Column(Modifier.fillMaxWidth().heightIn(min = page)) {
         Column(
-            Modifier.fillMaxWidth().clickable { onRepo(repo) }.padding(horizontal = 14.dp, vertical = 8.dp),
+            Modifier.fillMaxWidth().clickable { health = !health }.padding(horizontal = 14.dp, vertical = 8.dp),
         ) {
             Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
                 RepoMark(repo, 24.dp)
@@ -247,7 +248,9 @@ private fun RepoPage(
             )
         }
         Box(Modifier.fillMaxWidth().height(1.dp).background(c.border))
-        if (repo.commits.isEmpty()) {
+        if (health) {
+            HealthView(repo, Modifier.fillMaxWidth())
+        } else if (repo.commits.isEmpty()) {
             Text("No commits read yet. Pull down to refresh.", color = c.muted, fontSize = 13.sp, modifier = Modifier.padding(14.dp))
         } else {
             TreeCanvas(repo, tree)
@@ -296,6 +299,8 @@ private fun TreeCanvas(repo: Repo, tree: Tree) {
     val lanes = tree.width.coerceAtMost(MAX_LANES)
     val treeW: Dp = LANE * lanes + 14.dp
     val opened = remember(repo.slug) { mutableStateMapOf<String, OpenRow>() }
+    // Where each row's subject line ends: an open card goes on from there.
+    val cut = remember(repo.slug) { mutableStateMapOf<String, Int>() }
     val sel = LocalTouch.current.selected?.takeIf { it.first == repo.slug }?.second
     val selRow = repo.commits.indexOfFirst { it.id == sel }
     val ids = repo.commits.map { it.id }
@@ -389,13 +394,15 @@ private fun TreeCanvas(repo: Repo, tree: Tree) {
                 val o = opened[commit.id]
                 Column(Modifier.fillMaxWidth()) {
                     Row(Modifier.height(row).padding(end = 8.dp), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                        // Open, its subject runs on into the card under it, cut where this line ends.
                         Text(
                             commit.subject,
                             color = c.text,
                             fontSize = 13.sp,
                             fontWeight = if (o?.open == true) FontWeight.SemiBold else FontWeight.Normal,
                             maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
+                            overflow = if (o?.open == true) TextOverflow.Clip else TextOverflow.Ellipsis,
+                            onTextLayout = { t -> t.getLineEnd(0, visibleEnd = true).let { if (cut[commit.id] != it) cut[commit.id] = it } },
                             modifier = Modifier.weight(1f),
                         )
                         // Shown whole past the cap, or capped again.
@@ -408,7 +415,10 @@ private fun TreeCanvas(repo: Repo, tree: Tree) {
                             )
                         }
                     }
-                    if (o != null) OpenCard(repo, tree, i, inks, o, capPx) { opened.remove(commit.id) }
+                    if (o != null) {
+                        val rest = commit.subject.substring((cut[commit.id] ?: commit.subject.length).coerceIn(0, commit.subject.length))
+                        OpenCard(repo, tree, i, inks, o, capPx, rest) { opened.remove(commit.id) }
+                    }
                 }
             }
         }
@@ -417,7 +427,7 @@ private fun TreeCanvas(repo: Repo, tree: Tree) {
 
 /** The card of an open row, its height gliding to fit it; [onClosed] once it has shut. */
 @Composable
-private fun OpenCard(repo: Repo, tree: Tree, row: Int, inks: TreeInks, o: OpenRow, capPx: Int, onClosed: () -> Unit) {
+private fun OpenCard(repo: Repo, tree: Tree, row: Int, inks: TreeInks, o: OpenRow, capPx: Int, rest: String, onClosed: () -> Unit) {
     val c = LocalColors.current
     val scroll = rememberScrollState()
     val target = when {
@@ -462,7 +472,8 @@ private fun OpenCard(repo: Repo, tree: Tree, row: Int, inks: TreeInks, o: OpenRo
         Column(Modifier.verticalScroll(scroll)) {
             CommitBody(
                 pick(repo, tree, row, inks),
-                subject = repo.commits[row].subject.length > 40,
+                subject = false,
+                rest = rest,
                 modifier = Modifier.fillMaxWidth().onSizeChanged { o.natural = it.height }
                     .padding(start = 2.dp, end = 12.dp, top = 2.dp, bottom = 10.dp),
             )
