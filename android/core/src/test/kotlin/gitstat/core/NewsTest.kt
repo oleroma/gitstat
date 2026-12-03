@@ -18,6 +18,21 @@ class NewsTest {
     }
 
     @Test
+    fun anOpenedPullRequestIsToldWhenReviewsArentAskedFor() {
+        val before = snap(repo(prs = listOf(Pr(1, "Old", "u", false, "old"))))
+        val now = snap(repo(prs = listOf(Pr(1, "Old", "u", false, "old"), Pr(2, "New", "u", false, "feat", reviewers = listOf("olex")))))
+        val told = news(before, now, setOf(NewsKind.PR_OPENED)).map { it.kind to it.title }
+        assertEquals(listOf(NewsKind.PR_OPENED to "a: #2 opened"), told)
+    }
+
+    @Test
+    fun anOldPullRequestUpdatedIntoTheListIsntNew() {
+        val before = snap(repo(prs = listOf(Pr(5, "Five", "u", false, "five"))))
+        val now = snap(repo(prs = listOf(Pr(5, "Five", "u", false, "five"), Pr(3, "Three", "u", false, "three"))))
+        assertEquals(emptyList(), news(before, now).map { it.title })
+    }
+
+    @Test
     fun tellsEachKindOnce() {
         val before = snap(repo(
             prs = listOf(Pr(1, "Old", "u", false, "old", checks = Checks.PASSING.name)),
@@ -40,7 +55,7 @@ class NewsTest {
             listOf(
                 NewsKind.RED to "a: 1 branch not merged",
                 NewsKind.CHECKS to "a: #1 checks failing",
-                NewsKind.PR_OPENED to "a: #2 opened",
+                // One thing per pull request, as on the PC: a review asked comes before "opened".
                 NewsKind.REVIEW to "a: #2 asks for your review",
                 NewsKind.BRANCH to "a: new branch feat",
                 // My own commit isn't news.

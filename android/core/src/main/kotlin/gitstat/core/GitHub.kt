@@ -176,7 +176,7 @@ class GitHub(private val post: (query: String) -> String) {
                 append("compare(headRef:${quote(r.defaultBranch)}){aheadBy behindBy}}} ")
                 append("open:pullRequests(states:OPEN,first:$MAX_OPEN,")
                 append("orderBy:{field:UPDATED_AT,direction:DESC})")
-                append("{nodes{number title url isDraft headRefName isCrossRepository updatedAt author{login} ")
+                append("{nodes{number title url isDraft headRefName headRefOid isCrossRepository updatedAt author{login} ")
                 append("reviewDecision mergeable reviewRequests(first:20){nodes{requestedReviewer{...on User{login}}}} ")
                 append("commits(last:1){nodes{commit{statusCheckRollup{state}}}}}} ")
                 append("merged:pullRequests(states:MERGED,first:$MAX_MERGED,")
@@ -301,6 +301,7 @@ class GitHub(private val post: (query: String) -> String) {
                                 ?.obj("commit")?.obj("statusCheckRollup")?.str("state"),
                         ).name,
                         conflicts = p.str("mergeable") == "CONFLICTING",
+                        head = p.str("headRefOid") ?: "",
                     )
                 }
             val mergedTips = o.obj("merged").arr("nodes").mapNotNull { it as? JsonObject }

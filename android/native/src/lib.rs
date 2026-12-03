@@ -1,5 +1,5 @@
 //! `gitstat.core.Native` for the phone (and for the phone's tests on the PC or in the cloud):
-//! the shared core's tree layout, status words and health, JSON in and out (see `gitstat_core::phone`).
+//! the shared core's tree layout, status words, health and news, JSON in and out (see `gitstat_core::phone`).
 
 use jni::JNIEnv;
 use jni::objects::{JClass, JString};
@@ -49,4 +49,14 @@ pub extern "system" fn Java_gitstat_core_Native_health<'a>(
     input: JString<'a>,
 ) -> jstring {
     call(&mut env, input, gitstat_core::phone::health_json)
+}
+
+/// `Native.news(input)`: the pull requests with news since the last read.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_gitstat_core_Native_news<'a>(
+    mut env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    input: JString<'a>,
+) -> jstring {
+    call(&mut env, input, gitstat_core::phone::news_json)
 }

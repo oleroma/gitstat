@@ -20,4 +20,8 @@ object Native {
     /** A repo's health, of `gitstat_core::phone::health_json`: JSON in, JSON out. */
     @JvmStatic
     external fun health(input: String): String
+
+    /** The pull requests with news, of `gitstat_core::phone::news_json`: JSON in, JSON out. */
+    @JvmStatic
+    external fun news(input: String): String
 }

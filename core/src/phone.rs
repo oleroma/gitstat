@@ -149,6 +149,48 @@ pub fn health_json(input: &str) -> Result<String, String> {
     .to_string())
 }
 
+/// The pull requests with news since the last read, by the PC's rules: input `{"want":
+/// {"review", "opened", "checks"}, "old": [prs], "new": [prs]}`, each pr `{"number", "open",
+/// "review", "failing", "head"}`; output `[[number, "review", "opened" or "checks"]]`.
+pub fn news_json(input: &str) -> Result<String, String> {
+    use crate::news::{PrFacts, PrNews, Wanted, pr_news};
+    let v: Value = serde_json::from_str(input).map_err(|e| e.to_string())?;
+    let facts = |key: &str| -> Result<Vec<PrFacts<'_>>, String> {
+        v[key]
+            .as_array()
+            .ok_or_else(|| format!("no {key}"))?
+            .iter()
+            .map(|p| {
+                Ok(PrFacts {
+                    number: p["number"].as_u64().ok_or("bad pr")?,
+                    open: p["open"].as_bool().unwrap_or(true),
+                    review_requested: p["review"].as_bool().unwrap_or(false),
+                    checks_failing: p["failing"].as_bool().unwrap_or(false),
+                    head: p["head"].as_str().unwrap_or(""),
+                })
+            })
+            .collect()
+    };
+    let w = &v["want"];
+    let want = Wanted {
+        review: w["review"].as_bool().unwrap_or(false),
+        opened: w["opened"].as_bool().unwrap_or(false),
+        checks: w["checks"].as_bool().unwrap_or(false),
+    };
+    let out: Vec<Value> = pr_news(want, &facts("old")?, &facts("new")?)
+        .into_iter()
+        .map(|(n, what)| {
+            let what = match what {
+                PrNews::ReviewAsked => "review",
+                PrNews::Opened => "opened",
+                PrNews::ChecksFailed => "checks",
+            };
+            json!([n, what])
+        })
+        .collect();
+    Ok(Value::Array(out).to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

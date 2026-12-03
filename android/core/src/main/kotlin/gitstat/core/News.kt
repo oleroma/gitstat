@@ -1,5 +1,13 @@
 package gitstat.core
 
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.int
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
+
 /**
  * What a refresh can tell about, as the PC's notifications do (Settings > Icon and badge >
  * Notifications): each kind is turned on or off on its own. The PC's "behind" needs a local
@@ -23,9 +31,10 @@ data class News(val kind: NewsKind, val slug: String, val title: String, val tex
 /**
  * What is new in [now] since [before], of every kind. The very first read (no [before]) tells
  * nothing, as starting gitstat on the PC says nothing about what was already so; neither does a
- * repo [before] didn't have. The account's own commits aren't news.
+ * repo [before] didn't have. The account's own commits aren't news. Only the kinds [on] are
+ * told: a pull request asking your review is told as opened when reviews aren't asked for.
  */
-fun news(before: Snapshot?, now: Snapshot): List<News> {
+fun news(before: Snapshot?, now: Snapshot, on: Set<NewsKind> = NewsKind.entries.toSet()): List<News> {
     if (before == null) return emptyList()
     val was = before.repos.associateBy { it.slug }
     val out = mutableListOf<News>()
@@ -37,17 +46,15 @@ fun news(before: Snapshot?, now: Snapshot): List<News> {
             out += News(NewsKind.RED, r.slug, "${r.name}: ${hanging.size} ${if (hanging.size == 1) "branch" else "branches"} not merged",
                 hanging.joinToString(", ") { "${it.name} (+${it.notInMain})" })
         }
-        val oldPrs = old.openPrs.associateBy { it.number }
-        for (p in r.openPrs) {
-            val o = oldPrs[p.number]
-            if (o == null) {
-                out += News(NewsKind.PR_OPENED, r.slug, "${r.name}: #${p.number} opened", listOfNotNull(p.title, p.author.takeIf { it.isNotEmpty() }?.let { "by $it" }).joinToString(" "))
-            }
-            if (p.asks(now.login) && (o == null || !o.asks(now.login))) {
-                out += News(NewsKind.REVIEW, r.slug, "${r.name}: #${p.number} asks for your review", p.title)
-            }
-            if (p.checksState == Checks.FAILING && o?.checksState != Checks.FAILING) {
-                out += News(NewsKind.CHECKS, r.slug, "${r.name}: #${p.number} checks failing", p.title)
+        // Which pull requests have news is the PC's rule (core/src/news.rs): an old one updated
+        // into the list read isn't "opened", and failing again on the same commit isn't told twice.
+        val byNumber = r.openPrs.associateBy { it.number }
+        for ((number, what) in prNews(old.openPrs, r.openPrs, now.login, on)) {
+            val p = byNumber[number] ?: continue
+            out += when (what) {
+                "review" -> News(NewsKind.REVIEW, r.slug, "${r.name}: #${p.number} asks for your review", p.title)
+                "opened" -> News(NewsKind.PR_OPENED, r.slug, "${r.name}: #${p.number} opened", listOfNotNull(p.title, p.author.takeIf { it.isNotEmpty() }?.let { "by $it" }).joinToString(" "))
+                else -> News(NewsKind.CHECKS, r.slug, "${r.name}: #${p.number} checks failing", p.title)
             }
         }
         val oldBranches = old.branches.map { it.name }.toSet() + old.defaultBranch
@@ -64,4 +71,33 @@ fun news(before: Snapshot?, now: Snapshot): List<News> {
         }
     }
     return out
+}
+
+/**
+ * The pull requests in [now] with news since [before], each with what to tell: `review`,
+ * `opened` or `checks`, at most one each, of the kinds [on].
+ */
+private fun prNews(before: List<Pr>, now: List<Pr>, login: String, on: Set<NewsKind>): List<Pair<Int, String>> {
+    fun facts(list: List<Pr>) = JsonArray(list.map { p ->
+        buildJsonObject {
+            put("number", p.number)
+            put("open", true)
+            put("review", p.asks(login))
+            put("failing", p.checksState == Checks.FAILING)
+            put("head", p.head)
+        }
+    })
+    val input = buildJsonObject {
+        put("want", buildJsonObject {
+            put("review", NewsKind.REVIEW in on)
+            put("opened", NewsKind.PR_OPENED in on)
+            put("checks", NewsKind.CHECKS in on)
+        })
+        put("old", facts(before))
+        put("new", facts(now))
+    }
+    return Json.parseToJsonElement(Native.news(input.toString())).jsonArray.map {
+        val a = it.jsonArray
+        a[0].jsonPrimitive.int to a[1].jsonPrimitive.content
+    }
 }
