@@ -676,9 +676,10 @@ aren't on the default branch yet, and green when everything is merged.
 You need [Rust](https://rustup.rs/) and the Visual Studio C++ build tools with
 a Windows SDK. GPUI compiles its shaders with the SDK's `fxc.exe`.
 
-Agents build it with the shared pipeline (`.agents/agent-build pc`, see
-`AGENTS.md`): it runs the tests, builds the committed branch in the `build/src`
-worktree and puts the newest `gitstat.exe` in `build\` (ignored by git). The
+Builds run on the PC in Git Bash, with `bash .agents/agent-build pc <branch>`
+from `D:\dev\gitstat` ([How builds run on Windows](.agents/docs/building.md) explains the
+steps every repo shares): it runs the tests, checks out and builds the branch
+in the repo itself and puts the newest `gitstat.exe` in `build\` (ignored by git). The
 last 4 builds stay in `build\builds\<version>-<commit>\`. The repo's own steps
 are in `.agents/hooks/` (`quick-test`, `build`, `full-check`). To run a build,
 put a `config.json` next to `build\gitstat.exe` whose `path` points at your
