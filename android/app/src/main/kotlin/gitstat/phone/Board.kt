@@ -96,6 +96,45 @@ internal fun rememberTrees(repos: List<Repo>): Map<String, Tree> {
 }
 
 /**
+ * Each row's top in a vertical tree: [rowPx] a row, plus [extra] for the few rows [at] (sorted)
+ * that are taller, so it's worked out from those few rather than from every row.
+ */
+internal class Tops(private val n: Int, private val rowPx: Int, private val at: IntArray, extra: IntArray) {
+    /** Extra px of the taller rows up to and including each. */
+    private val sum = IntArray(at.size).also { s -> var acc = 0; for (k in at.indices) { acc += extra[k]; s[k] = acc } }
+
+    /** How many of the taller rows come before row [i]. */
+    private fun before(i: Int): Int {
+        var lo = 0
+        var hi = at.size
+        while (lo < hi) {
+            val mid = (lo + hi) / 2
+            if (at[mid] < i) lo = mid + 1 else hi = mid
+        }
+        return lo
+    }
+
+    /** Row [i]'s top; [n] gives the bottom of the last. */
+    fun top(i: Int): Int {
+        val k = before(i)
+        return i * rowPx + (if (k > 0) sum[k - 1] else 0)
+    }
+
+    fun height(i: Int): Int = top(i + 1) - top(i)
+
+    /** The row at [y] px from the top, or [n] past the last. */
+    fun rowAt(y: Int): Int {
+        var lo = 0
+        var hi = n
+        while (lo < hi) {
+            val mid = (lo + hi) / 2
+            if (top(mid + 1) <= y) lo = mid + 1 else hi = mid
+        }
+        return lo
+    }
+}
+
+/**
  * Where a vertical tree is scrolled to, in px from its top. The tree lays out only what's on
  * screen, so it scrolls itself rather than through a scroll container measuring all of it.
  */
@@ -412,6 +451,13 @@ private const val OPEN_MS = 260
 @Stable
 internal class Cells {
     var ids: List<String> = emptyList()
+        set(v) {
+            field = v
+            index = v.withIndex().associate { (i, id) -> id to i }
+        }
+    /** Each commit's row, by id. */
+    var index: Map<String, Int> = emptyMap()
+        private set
     /** Laid out now (on screen or beside it): only these columns set a row's height. */
     var live by mutableStateOf(false)
     internal val opened = mutableStateMapOf<String, OpenRow>()
@@ -501,14 +547,20 @@ private fun TreeCanvas(
      */
     val topsState = remember(mine, rowPx, ids) {
         derivedStateOf {
+            // Most rows are one line tall: only the few that aren't (open, or measured taller) are summed.
             val live = table.values.filter { it.live }
-            val out = IntArray(ids.size + 1)
-            for (i in ids.indices) out[i + 1] = out[i] + maxOf(rowPx, live.maxOfOrNull { it.extent(i, rowPx) } ?: rowPx)
-            out
+            val special = java.util.TreeSet<Int>()
+            for (cell in live) {
+                for (id in cell.opened.keys) cell.index[id]?.let { special += it }
+                for ((id, h) in cell.heights) if (h > rowPx) cell.index[id]?.let { special += it }
+            }
+            val at = special.filter { it < ids.size }.toIntArray()
+            val extra = IntArray(at.size) { k -> maxOf(rowPx, live.maxOfOrNull { it.extent(at[k], rowPx) } ?: rowPx) - rowPx }
+            Tops(ids.size, rowPx, at, extra)
         }
     }
-    fun tops(): IntArray = topsState.value
-    fun rowH(i: Int): Int = tops().let { it[i + 1] - it[i] }
+    fun tops(): Tops = topsState.value
+    fun rowH(i: Int): Int = tops().height(i)
     // Rows open across every repo, as on the PC's table: a tap opens or shuts the row, by its place.
     fun toggle(id: String, open: Boolean? = null) {
         val i = ids.indexOf(id)
@@ -543,15 +595,7 @@ private fun TreeCanvas(
             val t = tops()
             val from = scroll.value - viewH
             val to = scroll.value + 2 * viewH
-            fun rowAt(y: Int): Int {
-                var lo = 0
-                var hi = ids.size
-                while (lo < hi) {
-                    val mid = (lo + hi) / 2
-                    if (t[mid + 1] <= y) lo = mid + 1 else hi = mid
-                }
-                return lo
-            }
+            fun rowAt(y: Int): Int = t.rowAt(y)
             rowAt(from).coerceIn(0, ids.size) to (rowAt(to) + 1).coerceIn(0, ids.size)
         }
     }
@@ -563,7 +607,7 @@ private fun TreeCanvas(
             .layout { m, cons ->
                 val h = cons.maxHeight
                 if (viewH != h) viewH = h
-                scroll.setMax(tops().last() + bottomPad - h)
+                scroll.setMax(tops().top(ids.size) + bottomPad - h)
                 val p = m.measure(cons.copy(minHeight = h, maxHeight = h))
                 layout(p.width, h) { p.place(0, 0) }
             }
@@ -573,7 +617,7 @@ private fun TreeCanvas(
                 rowAt = { at, _ ->
                     val t = tops()
                     val y = at.y + scroll.value
-                    (0 until tree.rows).firstOrNull { y >= t[it] && y < t[it + 1] }
+                    t.rowAt(y.toInt()).takeIf { it < tree.rows && y >= 0 }
                 },
                 pick = { pick(repo, tree, it, inks) },
                 onCommit = { toggle(it.commit.id) },
@@ -603,12 +647,12 @@ private fun TreeCanvas(
             // A dot sits on its row's first line, however tall the row has grown.
             fun y(r: Float): Float {
                 val i = r.toInt().coerceIn(0, tree.rows)
-                return t[i] + rowPx / 2f
+                return t.top(i) + rowPx / 2f
             }
             // The cells' borders, as on the PC: a crisp line between rows, all the way across.
             val line = 1.dp.toPx().coerceAtLeast(1f)
             for (i in maxOf(1, first) until minOf(tree.rows, last + 1)) {
-                val y = kotlin.math.floor(t[i].toFloat()) + line / 2
+                val y = kotlin.math.floor(t.top(i).toFloat()) + line / 2
                 drawLine(c.border, Offset(0f, y), Offset(size.width, y), line)
             }
             // Open rows tinted in their dot's colour, all the way across.
@@ -617,14 +661,14 @@ private fun TreeCanvas(
                 val k = if (o.natural > 0) (o.height.value / minOf(o.natural, capPx)).coerceIn(0f, 1f) else 0f
                 if (k > 0f) {
                     // A darker ground, tinted in its dot's colour.
-                    val at = Offset(0f, t[r].toFloat())
-                    val sz = Size(size.width, (t[r + 1] - t[r]).toFloat())
+                    val at = Offset(0f, t.top(r).toFloat())
+                    val sz = Size(size.width, (t.top(r + 1) - t.top(r)).toFloat())
                     drawRect(Color.Black.copy(alpha = (if (dark) 0.40f else 0.12f) * k), at, sz)
                     drawRect(Color(inks.node(tree, r)).copy(alpha = 0.08f * k), at, sz)
                 }
             }
             val selColor = if (selRow >= 0) Color(inks.node(tree, selRow)) else Color.Transparent
-            if (selRow >= 0) drawRect(selColor.copy(alpha = 0.16f), Offset(0f, t[selRow].toFloat()), Size(size.width, maxOf(rowPx, heights[ids[selRow]] ?: rowPx).toFloat()))
+            if (selRow >= 0) drawRect(selColor.copy(alpha = 0.16f), Offset(0f, t.top(selRow).toFloat()), Size(size.width, maxOf(rowPx, heights[ids[selRow]] ?: rowPx).toFloat()))
             val stroke = Stroke(width = 1.6.dp.toPx(), cap = StrokeCap.Round)
             for (e in tree.edges) {
                 val color = Color(inks.edge(tree, e))
@@ -704,7 +748,7 @@ private fun TreeCanvas(
             layout(cons.maxWidth, cons.maxHeight) {
                 // Read while placing: a scroll moves the rows without measuring them again.
                 val top = scroll.value
-                ps.forEachIndexed { k, p -> p.place(0, t[first + k] - top) }
+                ps.forEachIndexed { k, p -> p.place(0, t.top(first + k) - top) }
             }
         }
     }
