@@ -34,6 +34,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.snapshots.SnapshotStateMap
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
@@ -100,6 +102,8 @@ fun Board(
     val pager = rememberPagerState(initialPage = start) { repos.size }
     LaunchedEffect(focus) { if (focus != null) pager.scrollToPage(start) }
     val pills = rememberLazyListState()
+    // The rows open across every repo, by their place from the newest, as the PC's table opens a row.
+    val openRows = remember { mutableStateMapOf<Int, Boolean>() }
     // The pill of the repo on screen stays in view as you swipe.
     LaunchedEffect(pager.currentPage) {
         if (repos.isNotEmpty()) pills.animateScrollToItem((pager.currentPage - 1).coerceAtLeast(0))
@@ -122,7 +126,7 @@ fun Board(
         }
         HorizontalPager(state = pager, modifier = Modifier.fillMaxSize(), key = { repos[it].slug }) { page ->
             val repo = repos[page]
-            RepoPage(repo, trees.getValue(repo.slug), snap.login, "${page + 1} / ${repos.size}")
+            RepoPage(repo, trees.getValue(repo.slug), snap.login, "${page + 1} / ${repos.size}", openRows)
         }
     }
 }
@@ -183,6 +187,7 @@ private fun RepoPage(
     tree: Tree,
     login: String,
     position: String,
+    rows: SnapshotStateMap<Int, Boolean>,
 ) {
     val c = LocalColors.current
     // The header opens the repo's health in place of its tree, as on the PC; again, or back, shuts it.
@@ -253,7 +258,7 @@ private fun RepoPage(
         } else if (repo.commits.isEmpty()) {
             Text("No commits read yet. Pull down to refresh.", color = c.muted, fontSize = 13.sp, modifier = Modifier.padding(14.dp))
         } else {
-            TreeCanvas(repo, tree)
+            TreeCanvas(repo, tree, rows)
         }
         Spacer(Modifier.height(24.dp))
         }
@@ -287,7 +292,7 @@ private class OpenRow {
  * and letting go opens the one under the finger. The tree's lines stretch with the rows.
  */
 @Composable
-private fun TreeCanvas(repo: Repo, tree: Tree) {
+private fun TreeCanvas(repo: Repo, tree: Tree, rows: SnapshotStateMap<Int, Boolean>) {
     val c = LocalColors.current
     val dark = isSystemInDarkTheme()
     val inks = remember(dark) { TreeInks(dark) }
@@ -313,12 +318,19 @@ private fun TreeCanvas(repo: Repo, tree: Tree) {
         for (i in ids.indices) out[i + 1] = out[i] + maxOf(rowPx, heights[ids[i]] ?: rowPx) + (opened[ids[i]]?.height?.value?.roundToInt() ?: 0)
         return out
     }
+    // Rows open across every repo, as on the PC's table: a tap opens or shuts the row, by its place.
     fun toggle(id: String, open: Boolean? = null) {
-        val o = opened[id]
-        if (o == null) {
-            if (open != false) opened[id] = OpenRow()
-        } else {
-            o.open = open ?: !o.open
+        val i = ids.indexOf(id)
+        if (i < 0) return
+        if (open ?: (rows[i] != true)) rows[i] = true else rows.remove(i)
+    }
+    // Each repo's cells follow the shared rows: opening where one is open, shutting where none is.
+    SideEffect {
+        for (i in ids.indices) {
+            val want = rows[i] == true
+            val o = opened[ids[i]]
+            if (want && o == null) opened[ids[i]] = OpenRow()
+            else if (o != null && o.open != want) o.open = want
         }
     }
 
@@ -349,6 +361,12 @@ private fun TreeCanvas(repo: Repo, tree: Tree) {
             fun y(r: Float): Float {
                 val i = r.toInt().coerceIn(0, tree.rows)
                 return t[i] + rowPx / 2f
+            }
+            // The cells' borders, as on the PC: a crisp line between rows, all the way across.
+            val line = 1.dp.toPx().coerceAtLeast(1f)
+            for (i in 1 until tree.rows) {
+                val y = kotlin.math.floor(t[i].toFloat()) + line / 2
+                drawLine(c.border, Offset(0f, y), Offset(size.width, y), line)
             }
             // Open rows tinted in their dot's colour, all the way across.
             for (r in 0 until tree.rows) {

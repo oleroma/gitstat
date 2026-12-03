@@ -528,7 +528,9 @@ aren't on the default branch yet, and green when everything is merged.
   days' commits and how the default branch stands (tap again, or back, for
   the tree). Each commit's row shows the first line of its message;
   tap a row to open it to the whole message, with its id, author, time,
-  size and branches under it; tap it again to close it. Hold and sweep to look through commits.
+  size and branches under it; tap it again to close it. As on the PC's
+  table, thin lines part the rows and a row opens across every repo:
+  swipe to the next and the same row is open there. Hold and sweep to look through commits.
 - **The rows view** (↔) shows a row per repo, like the PC's panel. Tap a
   strip to open it into its **chronology**: its dots glide to when their
   commits were made, on a time ruler at the top that every open row shares,
