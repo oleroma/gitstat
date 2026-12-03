@@ -121,7 +121,7 @@ pub const SNAP_NEAR: f32 = 1.15;
 /// whose ruler shows `room` px: on a day, a week or a year across it when
 /// it passes one or lands near one, unless it starts there (the next
 /// step goes on past it).
-fn snap(from: f32, to: f32, room: f32) -> f32 {
+pub fn snap(from: f32, to: f32, room: f32) -> f32 {
     let (lo, hi) = (from.min(to), from.max(to));
     SNAPS
         .iter()

@@ -225,7 +225,7 @@ impl Timelines {
                 });
                 window.insert_hitbox(bounds, HitboxBehavior::Normal)
             },
-            move |bounds, hitbox, window, cx| {
+            move |bounds, hitbox, window, _cx| {
                 if moving {
                     window.request_animation_frame();
                 }
