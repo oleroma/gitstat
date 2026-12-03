@@ -7,11 +7,13 @@
 use crate::commits::Commit;
 
 /// How the strip lays its commits out side by side: each commit in its
-/// own slot, a card wide, or each hour, day, week, month or year in one,
+/// own slot, a card wide, or each minute, hour, day, week, month or year
+/// in one,
 /// its commits stacked there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Level {
     Each,
+    Minute,
     Hour,
     Day,
     Week,
@@ -20,8 +22,9 @@ pub enum Level {
 }
 
 impl Level {
-    pub const ALL: [Level; 6] = [
+    pub const ALL: [Level; 7] = [
         Level::Each,
+        Level::Minute,
         Level::Hour,
         Level::Day,
         Level::Week,
@@ -32,6 +35,7 @@ impl Level {
     pub fn name(self) -> &'static str {
         match self {
             Level::Each => "each",
+            Level::Minute => "minute",
             Level::Hour => "hour",
             Level::Day => "day",
             Level::Week => "week",
@@ -59,6 +63,7 @@ impl Level {
         let days = local.div_euclid(86_400);
         let day = match self {
             Level::Each => return time,
+            Level::Minute => return (local.div_euclid(60) * 60 - offset) as f64,
             Level::Hour => return (local.div_euclid(3_600) * 3_600 - offset) as f64,
             Level::Day => days,
             Level::Week => days - ((weekday(days) + 6) % 7) as i64,
@@ -92,6 +97,11 @@ pub fn slot_words(level: Level, start: f64, offset: i64) -> (String, i64, String
                 secs % 3_600 / 60,
                 secs % 60
             ),
+            days,
+            format!("{} {mon} {d}, {y}", DAYS[weekday(days)]),
+        ),
+        Level::Minute => (
+            format!("{:02}:{:02}", secs / 3_600, secs % 3_600 / 60),
             days,
             format!("{} {mon} {d}, {y}", DAYS[weekday(days)]),
         ),
@@ -457,9 +467,10 @@ mod tests {
     #[test]
     fn levels_step_finer_and_coarser_and_hours_start_on_the_hour() {
         assert_eq!(Level::Day.finer(), Some(Level::Hour));
-        assert_eq!(Level::Hour.finer(), Some(Level::Each));
+        assert_eq!(Level::Hour.finer(), Some(Level::Minute));
+        assert_eq!(Level::Minute.finer(), Some(Level::Each));
         assert_eq!(Level::Each.finer(), None);
-        assert_eq!(Level::Each.coarser(), Some(Level::Hour));
+        assert_eq!(Level::Each.coarser(), Some(Level::Minute));
         assert_eq!(Level::Year.coarser(), None);
         let t = (days_from_civil(2025, 12, 3) * 86_400 + 14 * 3_600 + 1_234) as f64;
         assert_eq!(Level::Hour.start(t, 0), t - 1_234.0);

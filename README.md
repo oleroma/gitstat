@@ -143,7 +143,7 @@ the rows it opened into, whose dots, darker, lie on the next lane in.
 Single commits have no dot: they open only whole, with a right click. A click on a
 row's words on the ruler, or on a stack, opens it into the stacks
 under it: a year into months, a month into days, a day into hours, an
-hour into its commits. Levels change on a double click, as a row opens into its
+hour into minutes, a minute into its commits. Levels change on a double click, as a row opens into its
 tree: a double click on a stack (or a ruler's words) opens it, a press on
 an open row's pill on the ruler (a button, lit under the mouse) folds it
 back into its dot. A stack opens
@@ -173,8 +173,9 @@ pill on its lane holding its name, right over its stack: a press opens it,
 and opened it stretches over the slots it opened into, whose pills lie on
 the lane under it; a press on it folds it back. Pills light under the
 mouse, and the finer the level, the darker its pills, a year's lightest.
-Beside the ruler are two button pairs: **timeline** and **side by side**
-switch the layout, and **⇤ oldest** and **newest ⇥** glide the ruler to
+Beside the ruler, by each lane, a button (**Ye**, **Mo**, **Da**, **Ho**,
+**Mi**) opens every slot on that lane at once, and again folds them all;
+beside them, **⇤ oldest** and **newest ⇥** glide the ruler to
 either end of the timeline, the oldest end loading history as it goes;
 under them, how many commits are in view. Side by side, a slot's dots on the tree spread evenly over its
 card's width, newest at the right, and the dot whose card shows is ringed.

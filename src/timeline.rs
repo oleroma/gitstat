@@ -1820,26 +1820,40 @@ impl Timelines {
             lit: t.ruler_lit,
             t: open,
             height,
+            cell_in: if t.layout(Axis::Panel).is_some() {
+                chrono::LANE_BUTTON + 6.0
+            } else {
+                0.0
+            },
         };
-        // Beside the trees, under what is in view: two controls, shaped
-        // as buttons and lit under the mouse: in time or side by side,
-        // and to either end of the timeline.
-        let layout = t.layout(Axis::Panel);
+        // Beside the trees, under what is in view: side by side, a button
+        // by each lane that opens every slot on it, or folds them all;
+        // beside those, to either end of the timeline. Each lit under the
+        // mouse.
         let chips_left = t.chrono_width + 10.0;
-        let modes = segmented(
-            "chrono-mode",
-            [
-                ("timeline", layout.is_none()),
-                ("side by side", layout.is_some()),
-            ],
-            p,
-        )
-        .map(|(b, _)| {
-            let toggle = this.clone();
-            b.on_click(move |_, _, cx| {
-                toggle.update(cx, |t, cx| t.toggle_side(Axis::Panel, cx));
-            })
+        let lanes = t.lane_buttons(now);
+        let lane_buttons = lanes.iter().map(|&(d, level, all_open)| {
+            let [(b, _)] = segmented(
+                &format!("chrono-lane-{}", level.name()),
+                [(chrono::lane_name(level), all_open)],
+                p,
+            );
+            let fold = this.clone();
+            b.absolute()
+                .left_0()
+                .w(px(chrono::LANE_BUTTON))
+                .top(px((chrono::LANE_TOP + d as f32 * chrono::LANE
+                    - chrono::BUTTON / 2.0)
+                    * open))
+                .on_click(move |_, _, cx| {
+                    fold.update(cx, |t, cx| t.toggle_lane(Axis::Panel, level, cx));
+                })
         });
+        let ends_left = if lanes.is_empty() {
+            0.0
+        } else {
+            chrono::LANE_BUTTON + 6.0
+        };
         let ends =
             segmented("chrono-end", [("⇤ oldest", false), ("newest ⇥", false)], p).map(|(b, i)| {
                 let seek = this.clone();
@@ -1850,14 +1864,20 @@ impl Timelines {
         let chips = div()
             .absolute()
             .left(px(chips_left))
-            .top(px(chrono::CELL_TOP * open))
-            .flex()
-            .flex_col()
-            .gap(px(chrono::CELL_GAP))
+            .top_0()
+            .right_0()
+            .bottom_0()
             .text_size(px(10.0))
             .opacity(open)
-            .child(div().flex().children(modes))
-            .child(div().flex().children(ends));
+            .children(lane_buttons)
+            .child(
+                div()
+                    .absolute()
+                    .left(px(ends_left))
+                    .top(px(chrono::CELL_TOP * open))
+                    .flex()
+                    .children(ends),
+            );
         let colors = Colors::new(dark, p);
         let (hover, wheel, placed, click) =
             (this.clone(), this.clone(), this.clone(), this.clone());
@@ -2804,6 +2824,8 @@ struct RulerMarks {
     lit: bool,
     t: f32,
     height: f32,
+    /// How far in the words beside it start, past its lane buttons.
+    cell_in: f32,
 }
 
 /// Paints the time ruler: weekends shaded while days show, a tier of
@@ -3033,13 +3055,13 @@ fn chrono_ruler(
             line,
             Look::new(10.5, colors.ruler.opacity(0.85 * t)),
         )];
-        let max = dev(full - right - 16.0);
+        let max = dev(full - right - 16.0 - m.cell_in);
         for (y, text, look) in lines {
             paint(
                 window,
                 &text.into(),
                 &look,
-                (dev(right + 10.0), dev(top + y * k)),
+                (dev(right + 10.0 + m.cell_in), dev(top + y * k)),
                 14.0,
                 Some(max),
                 Align::Left,

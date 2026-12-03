@@ -29,7 +29,7 @@ pub(super) fn moment(g: &RepoGraph, row: usize) -> f64 {
 /// Logical px the time ruler under the panel's top bar takes: a tier of
 /// coarse labels (the month or year), a tier of fine ones, and a band
 /// showing where the open rows' commits fall.
-pub const RULER: f32 = 58.0;
+pub const RULER: f32 = 46.0;
 /// How long after a zoom from a tree the next one keeps its commit.
 const PIVOT_HOLD: Duration = Duration::from_millis(900);
 /// How long the mark of the time a zoom keeps put stays on the ruler.
@@ -363,13 +363,28 @@ const SPREAD_IN: f32 = 14.0;
 
 /// The cell beside the panel's ruler: its buttons' height, the first's
 /// top, the gap between them, and the top of the words under them.
-pub const BUTTON: f32 = 15.0;
+pub const BUTTON: f32 = 14.0;
 pub const CELL_TOP: f32 = 4.0;
 pub const CELL_GAP: f32 = 3.0;
-pub const CELL_WORDS: f32 = CELL_TOP + 2.0 * (BUTTON + CELL_GAP);
+pub const CELL_WORDS: f32 = CELL_TOP + BUTTON + CELL_GAP;
+/// A lane button's width, beside the panel's ruler.
+pub const LANE_BUTTON: f32 = 26.0;
+
+/// A level's short name on its lane's button.
+pub fn lane_name(level: Level) -> &'static str {
+    match level {
+        Level::Year => "Ye",
+        Level::Month => "Mo",
+        Level::Week => "We",
+        Level::Day => "Da",
+        Level::Hour => "Ho",
+        Level::Minute => "Mi",
+        Level::Each => "",
+    }
+}
 
 /// Side by side, the ruler keeps room for the layout buttons beside it.
-const RULER_SIDE_MIN: f32 = RULER;
+const RULER_SIDE_MIN: f32 = 40.0;
 
 /// How dark a level's dots and pills are on a ruler: the finer, the
 /// darker.
@@ -380,6 +395,7 @@ pub fn ink(level: Level) -> f32 {
         Level::Week => 0.55,
         Level::Day => 0.65,
         Level::Hour => 0.8,
+        Level::Minute => 0.85,
         Level::Each => 0.9,
     }
 }
@@ -392,19 +408,22 @@ pub fn pill_fill(level: Level) -> f32 {
         Level::Month => 0.22,
         Level::Week => 0.28,
         Level::Day => 0.34,
-        Level::Hour => 0.48,
-        Level::Each => 0.62,
+        Level::Hour => 0.46,
+        Level::Minute => 0.56,
+        Level::Each => 0.66,
     }
 }
 
 /// The level a table's stack opens into: year into months, a month into
-/// days, a day into hours, an hour into its commits. Weeks don't nest.
+/// days, a day into hours, an hour into minutes, a minute into its
+/// commits. Weeks don't nest.
 pub fn inner(level: Level) -> Option<Level> {
     match level {
         Level::Year => Some(Level::Month),
         Level::Month | Level::Week => Some(Level::Day),
         Level::Day => Some(Level::Hour),
-        Level::Hour => Some(Level::Each),
+        Level::Hour => Some(Level::Minute),
+        Level::Minute => Some(Level::Each),
         Level::Each => None,
     }
 }
@@ -1207,6 +1226,93 @@ impl Timelines {
         r.pan = pan.clamp(lo, hi);
         // Not held by a zoom's pivot any more.
         r.pivot = None;
+        self.chrono_more(a, cx);
+        self.unhover();
+        cx.notify();
+    }
+
+    /// The panel ruler's lanes that have a button, side by side: each
+    /// lane's depth, its level, and whether every slot on it is open.
+    pub(super) fn lane_buttons(&self, now: Instant) -> Vec<(u8, Level, bool)> {
+        let (s, _) = self.scale_on(Axis::Panel, now);
+        let Some(slots) = s.slots.as_deref() else {
+            return Vec::new();
+        };
+        let mut out: Vec<(u8, Level, bool)> = Vec::new();
+        for r in slots.rows.iter().filter(|r| r.opens()) {
+            match out.iter_mut().find(|o| o.0 == r.depth) {
+                Some(o) => o.2 &= r.open,
+                None => out.push((r.depth, r.level, r.open)),
+            }
+        }
+        out.sort_by_key(|o| o.0);
+        out
+    }
+
+    /// A lane's button: every slot at `level` that opens opens, or, when
+    /// all are open, every one folds back. What is in the middle of the
+    /// strip stays there.
+    pub(super) fn toggle_lane(&mut self, a: Axis, level: Level, cx: &mut Context<Self>) {
+        let Some(base) = self.ruler_of(a).level else {
+            return;
+        };
+        let now = Instant::now();
+        let (shown, _) = self.scale_on(a, now);
+        let Some(old) = shown.slots.clone() else {
+            return;
+        };
+        let rows: Vec<SlotRow> = old
+            .rows
+            .iter()
+            .filter(|r| r.level == level && r.opens())
+            .copied()
+            .collect();
+        if rows.is_empty() {
+            return;
+        }
+        let open = rows.iter().any(|r| !r.open);
+        let right = self.length(a);
+        let mid = shown.time(right, right / 2.0);
+        let (stacks, changes) = match a {
+            Axis::Panel => (&mut self.panel_stacks, &mut self.panel_stacks_gen),
+            Axis::Table => (&mut self.table_stacks, &mut self.table_stacks_gen),
+        };
+        for r in rows.iter().filter(|r| r.open != open) {
+            let key = (r.level, r.start as i64);
+            if !stacks.remove(&key) {
+                stacks.insert(key);
+            }
+            if !open {
+                stacks.retain(|&(l, t)| !((l as u8) < (level as u8) && holds(r, t as f64)));
+            }
+        }
+        *changes += 1;
+        if !open {
+            self.stack_trail
+                .retain(|t| !(t.0 == a && (t.1.0 as u8) <= (level as u8)));
+        }
+        let new = self.slots_for(a, base);
+        let r = self.ruler_mut(a);
+        r.settle(now);
+        let pan = r.pan;
+        // The slot in the middle keeps its place, or the one it went into.
+        if let (Some(from), Some(to)) = (old.row_of(mid).copied(), new.row_of(mid).copied()) {
+            let (i, j) = (old.place_of(&from), new.place_of(&to));
+            r.pan += (j as f64 - i as f64) * r.slot as f64;
+        }
+        r.shift = Some(Shift {
+            from: Some(old),
+            pan,
+            morph: Chrono {
+                open: true,
+                from: 0.0,
+                start: now,
+                over: MORPH,
+            },
+        });
+        let (lo, hi) = self.pan_bounds(a);
+        let r = self.ruler_mut(a);
+        r.pan = r.pan.clamp(lo, hi);
         self.chrono_more(a, cx);
         self.unhover();
         cx.notify();
