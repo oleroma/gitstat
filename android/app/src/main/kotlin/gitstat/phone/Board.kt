@@ -407,7 +407,7 @@ private fun TreeCanvas(repo: Repo, tree: Tree) {
                             .onSizeChanged { if (heights[commit.id] != it.height) heights[commit.id] = it.height },
                         verticalAlignment = androidx.compose.ui.Alignment.Top,
                     ) {
-                        // Shut, the message's first two lines; open, all of it.
+                        // Shut, the message's first line; open, all of it.
                         val all = if (commit.body.isEmpty()) commit.subject else commit.subject + "\n" + commit.body
                         val isOpen = o?.open == true
                         Text(
@@ -415,7 +415,7 @@ private fun TreeCanvas(repo: Repo, tree: Tree) {
                             color = c.text,
                             fontSize = 13.sp,
                             lineHeight = 18.sp,
-                            maxLines = if (isOpen) Int.MAX_VALUE else 2,
+                            maxLines = if (isOpen) Int.MAX_VALUE else 1,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f).padding(vertical = lineGap),
                         )

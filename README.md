@@ -526,7 +526,7 @@ aren't on the default branch yet, and green when everything is merged.
   its history. Tapping the header shows the repo's health in place of its
   tree, as on the PC: open pull requests, branches by fate, the last 30
   days' commits and how the default branch stands (tap again, or back, for
-  the tree). Each commit's row shows the first two lines of its message;
+  the tree). Each commit's row shows the first line of its message;
   tap a row to open it to the whole message, with its id, author, time,
   size and branches under it; tap it again to close it. Hold and sweep to look through commits.
 - **The rows view** (↔) shows a row per repo, like the PC's panel. Tap a
@@ -549,7 +549,7 @@ aren't on the default branch yet, and green when everything is merged.
 - **The widget** lists a row per repo, red ones first, each with its dot,
   name and tree as a strip, newest commit on the right, as in the tray.
   A tap on a row shows that repo's tree, vertical as in the app, a
-  commit per row with the first two lines of its message; a commit's tap
+  commit per row with the first line of its message; a commit's tap
   opens the whole message with its id, author, time and size, as in the
   app's vertical view. A tap on the repo's icon and name at the top
   shows its health, as the app's header does, and ‹ goes back a step.

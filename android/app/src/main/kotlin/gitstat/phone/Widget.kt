@@ -238,12 +238,12 @@ private fun RepoView(repo: Repo, dark: Boolean, prefs: Preferences) {
                 Spacer(GlanceModifier.width(6.dp))
                 // The message, its first line beside the dot; open, all of it, then its id, who, when and size.
                 Column(GlanceModifier.defaultWeight().padding(top = 6.dp, bottom = 6.dp)) {
-                    // Shut, the message's first two lines; open, all of it.
+                    // Shut, the message's first line; open, all of it.
                     val all = if (commit.body.isEmpty()) commit.subject else commit.subject + "\n" + commit.body
                     Text(
-                        if (open) all else twoLines(all, perLine),
+                        if (open) all else oneLine(all, perLine),
                         style = TextStyle(color = text, fontSize = 15.sp),
-                        maxLines = if (open) Int.MAX_VALUE else 2,
+                        maxLines = if (open) Int.MAX_VALUE else 1,
                     )
                     if (open) OpenCommit(repo, r, prefs[detailKey(commit.id)])
                 }
@@ -275,24 +275,14 @@ private fun OpenCommit(repo: Repo, row: Int, detail: String?) {
 
 private val WHEN = DateTimeFormatter.ofPattern("EEE d MMM yyyy, HH:mm").withZone(ZoneId.systemDefault())
 
-/** [message] cut to about two lines of [perLine] characters, ending in "…" when there's more. */
-private fun twoLines(message: String, perLine: Int): String {
-    val out = StringBuilder()
-    var lines = 0
-    for ((i, line) in message.lines().withIndex()) {
-        val need = maxOf(1, (line.length + perLine - 1) / perLine)
-        if (lines + need > 2) {
-            val room = (2 - lines) * perLine
-            if (i > 0) out.append('\n')
-            out.append(line.take((room - 1).coerceAtLeast(0)).trimEnd()).append('…')
-            return out.toString()
-        }
-        if (i > 0) out.append('\n')
-        out.append(line)
-        lines += need
-        if (lines == 2 && i < message.lines().size - 1) return out.append('…').toString()
+/** [message]'s first line, cut to about [perLine] characters, ending in "…" when there's more. */
+private fun oneLine(message: String, perLine: Int): String {
+    val first = message.substringBefore('\n')
+    return when {
+        first.length > perLine -> first.take(perLine - 1).trimEnd() + "…"
+        first.length < message.length -> "$first…"
+        else -> first
     }
-    return out.toString()
 }
 
 /** A list item's id from its key: the same key, the same id, across updates. */
