@@ -2222,7 +2222,12 @@ impl Timelines {
         let near = s.rows_near(slots, strip, x - s.slot, x + s.slot);
         if let Some(r) = slots.rows[near].iter().find(|r| {
             let mid = s.row_x(strip, r);
-            !r.open && r.opens() && r.depth == lane && (x - mid).abs() <= half - PILL_IN
+            // One that opens, or one with nothing under it in an open
+            // row, whose press folds that row back.
+            !r.open
+                && (r.opens() || r.depth > 0)
+                && r.depth == lane
+                && (x - mid).abs() <= half - PILL_IN
         }) {
             return Some((*r, false));
         }
@@ -2236,7 +2241,38 @@ impl Timelines {
         if let Some(r) = self.table_band_at(x, y) {
             return Some((r, true));
         }
-        self.stack_at(y).filter(SlotRow::opens).map(|r| (r, false))
+        self.stack_at(y)
+            .filter(|r| r.opens() || r.depth > 0)
+            .map(|r| (r, false))
+    }
+
+    /// A press on a ruler's row with nothing under it (one commit, or a
+    /// slot that doesn't open): the open row holding it folds back onto
+    /// its commit, as a double click on a single commit's card does.
+    pub(super) fn fold_parent(&mut self, a: Axis, row: SlotRow, cx: &mut Context<Self>) {
+        let (s, _) = self.scale_on(a, Instant::now());
+        let Some(slots) = s.slots else {
+            return;
+        };
+        let Some(parent) = slots
+            .opened
+            .iter()
+            .map(|&o| slots.rows[o])
+            .filter(|p| p.depth < row.depth && holds(p, row.start))
+            .max_by_key(|p| p.depth)
+        else {
+            return;
+        };
+        // Its commit, newest first across the trees on the ruler.
+        let focus = self
+            .ruled(a)
+            .into_iter()
+            .filter_map(|(path, g)| {
+                let r = (0..g.commits.len()).find(|&r| holds(&row, moment(g, r)))?;
+                Some((path.clone(), g.commits[r].id.clone(), moment(g, r)))
+            })
+            .max_by(|a, b| a.2.total_cmp(&b.2));
+        self.toggle_stack_at(a, parent.level, parent.start, focus, cx);
     }
 
     /// The open row of stacks whose band on the table's ruler is at `x` px

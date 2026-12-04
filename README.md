@@ -173,7 +173,10 @@ pill on its lane holding its name, right over its stack, down to each
 commit under a minute, whose pill gives the second it was made: a press on
 one that opens opens it,
 and opened it stretches over the slots it opened into, whose pills lie on
-the lane under it; a press on it folds it back. Pills light under the
+the lane under it; a press on it folds it back. A press on a pill with
+nothing under it (a single commit, or a slot that doesn't open) folds the
+slot holding it back onto that commit, as a double click on a single
+commit's card does. Pills light under the
 mouse, and the finer the level, the darker its pills, a year's lightest.
 A tree scrolls back only until its first commit reaches the strip's left
 end. Scrolling every strip at once (Shift+wheel), or panning the ruler,
