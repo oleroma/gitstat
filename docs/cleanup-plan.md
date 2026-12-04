@@ -23,7 +23,7 @@ pass before and after. Show Olex each step's plan before starting it, and tick s
 - Not run: the Windows build, clippy on Windows, the phone app's Gradle lint and tests. Run them on the PC first.
 
 ## Plan
-1. **Stray files.** `git rm --cached tools/__pycache__/flip-check.cpython-313.pyc`, add
+1. ✅ **Stray files.** `git rm --cached tools/__pycache__/flip-check.cpython-313.pyc`, add
    `__pycache__/` to `.gitignore`. Check `git ls-files` for any other build output or scratch files.
 2. **Baseline.** Run quick-test and full-check on the PC on main (exe and apk parts) and note the
    result, so later steps can show nothing broke.
