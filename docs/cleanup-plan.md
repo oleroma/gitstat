@@ -1,0 +1,44 @@
+# Code cleanup plan
+
+Bring gitstat up to the shared code rules: AGENTS.md step 2 (read `.agents/docs/style.md` before
+writing code, every bug fix adds a test, scratch files go in `build/`) and complexity limits in the
+full checks. One feature branch per step. Refactors only: behaviour doesn't change, and the tests
+pass before and after. Show Olex each step's plan before starting it, and tick steps off here as they merge.
+
+## Where it stands (audit of main, 2026-12-04)
+- Stray files: `tools/__pycache__/flip-check.cpython-313.pyc` is committed (Python's compiled
+  cache of `tools/flip-check.py`). `.gitignore` doesn't cover `__pycache__/`.
+- Complexity (Rust): 1,797 functions; 52 over 100 lines, 19 with CCN over 25, 50 with more than 6
+  parameters. Worst: `strip` (`timeline.rs`, 584 lines, CCN 79), `run` (`selftest.rs`, 483 lines,
+  CCN 78), `column` (`column.rs`, 463 lines, CCN 57), `float` (`selftest.rs`, CCN 55), `sync`
+  (`overlay.rs`, CCN 45), `on_action` (`app.rs`, 170 lines, CCN 44).
+- Complexity (Kotlin, phone app): 419 functions, 2 with CCN over 25, 3 over 100 lines.
+- Huge files: `timeline.rs` 3,585 lines, `chrono.rs` 3,202, `overlay.rs` 2,727, `folder_icons.rs`
+  2,178, `column.rs` 2,156, `git.rs` 2,125.
+- Style: about 525 lines with bare numbers, 65 ifs nested 6+ levels, 14 `== true/false`.
+- Tests: 2,165 lines of tests for 60k lines of code. Only 2 of 16 fix commits since October added a test.
+- Cloud run (Linux, 2026-12-04): `cargo test --locked` passes, 298 tests. On Linux most of the app
+  (the Windows-only parts) isn't compiled, so `cargo clippy -D warnings` fails there on dead code
+  that Windows uses. That's expected; the real clippy run is the PC's full-check.
+- Not run: the Windows build, clippy on Windows, the phone app's Gradle lint and tests. Run them on the PC first.
+
+## Plan
+1. **Stray files.** `git rm --cached tools/__pycache__/flip-check.cpython-313.pyc`, add
+   `__pycache__/` to `.gitignore`. Check `git ls-files` for any other build output or scratch files.
+2. **Baseline.** Run quick-test and full-check on the PC on main (exe and apk parts) and note the
+   result, so later steps can show nothing broke.
+3. **Complexity limits in full-check** (a hook change: Olex tests it himself). full-check already
+   runs `cargo clippy --all-targets -D warnings`: turn on `cognitive_complexity` and
+   `too_many_lines` as warnings in Cargo.toml `[lints.clippy]`, with loose limits in `clippy.toml`
+   so today's code passes, and list the functions closest to them. Allow today's worst offenders by
+   name (`#[allow]` with a one-line reason) rather than raising the limits for everyone.
+   Kotlin: none for now (detekt would be a new tool; ask Olex first).
+4. **Split the worst functions,** one area per branch, worst first: `timeline.rs strip`, then
+   `selftest.rs` (`run`, `float`), `column.rs column`, `overlay.rs sync`, `app.rs on_action`.
+   Add tests first where a function has none. After each, remove its `#[allow]` and lower the limits.
+5. **Split the huge files** by responsibility while doing step 4 (no file over ~1,500 lines).
+6. **Style pass** per area, alongside step 4: named constants for bare numbers, `match` for nested
+   ifs, early returns. Don't churn code you aren't otherwise touching.
+
+Keep this apart from the git.exe spawning fix (the PC memory leak): that's a bug fix with its own
+test, not a refactor.
