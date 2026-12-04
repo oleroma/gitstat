@@ -87,7 +87,7 @@ Olex asked for the rest in one branch rather than one per step.
   or a new phone, as `allowBackup="false"` already said for older Androids); left as they are: GradleDependency
   (library upgrades, not cleanup), OldTargetApi (a target SDK upgrade), TrustAllX509TrustManager
   (inside the JGit jar), ScopedStorage (cloning needs all-files access) and ChromeOsAbiSupport (the
-  Rust core is built for arm64 only). ObsoleteSdkInt stays too: without its `-v26`, the launcher icon
+  Rust core is built for arm64 only). One ObsoleteSdkInt stays too: without its `-v26`, the launcher icon
   folder (`mipmap-anydpi-v26`) broke the PC's resource linking.
 
 Keep this apart from the git.exe spawning fix (the PC memory leak): that's a bug fix with its own

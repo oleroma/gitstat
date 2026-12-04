@@ -1,7 +1,6 @@
 package gitstat.phone
 
 import android.content.Intent
-import android.os.Build
 import android.provider.Settings
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -92,7 +91,8 @@ fun LocalReposDialog(state: UiState, onClose: () -> Unit) {
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
                     modifier = Modifier.fillMaxWidth(),
                 )
-                if (!allowed && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                if (!allowed) {
+                    // Only Android 11 and later ask: before it, canReadFiles is always true.
                     Spacer(Modifier.height(8.dp))
                     Text("gitstat needs All files access to read repos in shared storage.", color = c.amber, fontSize = 13.sp)
                     TextButton(onClick = {
