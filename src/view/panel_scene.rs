@@ -801,6 +801,7 @@ fn footer(state: &AppState, p: &Palette) -> AnyElement {
 impl StatusView {
     /// The panel: one element that draws it, under the root that takes
     /// its keys.
+    #[allow(clippy::too_many_lines, reason = "over the limit today; split in cleanup step 4")]
     pub(super) fn render_panel(
         &mut self,
         window: &mut Window,

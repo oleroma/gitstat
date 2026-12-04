@@ -3,6 +3,11 @@ members = [".", "core", "android/native"]
 # Plain `cargo test` and `cargo clippy` cover the shared core too.
 default-members = [".", "core"]
 
+# Complexity limits, set in clippy.toml; the full checks deny every warning.
+[workspace.lints.clippy]
+too_many_lines = "warn"
+cognitive_complexity = "warn"
+
 [package]
 name = "gitstat"
 version = "0.3.0"
@@ -10,6 +15,9 @@ edition = "2024"
 description = "Tray icon showing whether the git repos in one folder are in sync with their remotes"
 license = "MIT"
 publish = false
+
+[lints]
+workspace = true
 
 [dependencies]
 gitstat-core = { path = "core" }

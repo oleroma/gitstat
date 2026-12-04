@@ -1,0 +1,4 @@
+# Complexity limits for the full checks (docs/cleanup-plan.md step 3). Loose enough for today's
+# code; the functions over them carry a named #[allow]. Lower them as step 4 splits functions.
+too-many-lines-threshold = 200
+cognitive-complexity-threshold = 30

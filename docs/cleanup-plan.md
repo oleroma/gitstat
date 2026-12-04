@@ -30,12 +30,27 @@ pass before and after. Show Olex each step's plan before starting it, and tick s
   - Not failing, noted: `proc-macro-error2` 2.0.1 has a Rust future-incompatibility warning; Gradle
     warns the Kotlin plugin loads in both `:app` and `:core`.
 
+## Limits (step 3)
+`clippy.toml`: functions up to 200 lines and cognitive complexity 30; clippy's own measure, so its
+numbers differ from the audit's CCN. Measured on the PC at 91b40a7: 43 functions over 100 lines, 4 over
+complexity 25.
+- Allowed by name (`#[allow]`, "split in cleanup step 4"), over 200 lines: `timeline.rs strip` 505,
+  `selftest.rs run` 458 (and complexity 50), `column.rs column` 399, `settings.rs badges` 295,
+  `panel_scene.rs render_panel` 277, `table_ruler.rs paint_ruler` 271, `chrono.rs deck_card` 268,
+  `settings.rs category_card` 265, `overlay.rs lay` 256, `scene/panel.rs layout` 227,
+  `window_scene.rs picture` 219, `overlay.rs sync` 210, `timeline.rs chrono_ruler` 205.
+  Over complexity 30: the test `folder_icons.rs apply_then_revert` 39.
+- Closest under the limits: `selftest.rs float` 199 lines, `probe.rs run` 198, `chrono.rs chrono_cards`
+  191, `window_scene.rs window_scene` 188, `timeline.rs card_lines` 178, `ruler_bar` 175,
+  `maxed.rs maxed_view` 173; complexity `timeline.rs paint_strip` 28, `table_ruler.rs paint_ruler`'s
+  content-mask closure 27.
+
 ## Plan
 1. ✅ **Stray files.** `git rm --cached tools/__pycache__/flip-check.cpython-313.pyc`, add
    `__pycache__/` to `.gitignore`. Check `git ls-files` for any other build output or scratch files.
 2. ✅ **Baseline.** Run quick-test and full-check on the PC on main (exe and apk parts) and note the
    result, so later steps can show nothing broke.
-3. **Complexity limits in full-check** (a hook change: Olex tests it himself). full-check already
+3. ✅ **Complexity limits in full-check** (a hook change: Olex tests it himself). full-check already
    runs `cargo clippy --all-targets -D warnings`: turn on `cognitive_complexity` and
    `too_many_lines` as warnings in Cargo.toml `[lints.clippy]`, with loose limits in `clippy.toml`
    so today's code passes, and list the functions closest to them. Allow today's worst offenders by

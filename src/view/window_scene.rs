@@ -258,6 +258,7 @@ impl WindowScene {
     /// the window that draws it, in the order it is painted. In a flip,
     /// with the sheet, rim and shadow Windows gives its own window.
     /// `hovered` is the title bar button under the mouse.
+    #[allow(clippy::too_many_lines, reason = "over the limit today; split in cleanup step 4")]
     pub(super) fn picture(&self, laid: &Laid, s: f32, hovered: Option<usize>) -> Picture {
         let p = self.p;
         let l = &laid.layout;
