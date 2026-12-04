@@ -486,7 +486,6 @@ struct Ruled<'a> {
 /// coarse mark a line with its words above it (held at the foot while
 /// its span reaches past it), the fine ticks with their words, where the
 /// commits fall, now, and the time the last zoom kept put.
-#[allow(clippy::too_many_lines, reason = "split in cleanup step 4")]
 fn paint_ruler(
     bounds: Bounds<Pixels>,
     small: &Look,
@@ -495,9 +494,7 @@ fn paint_ruler(
     window: &mut Window,
 ) {
     let s = window.scale_factor();
-    let dev = |v: f32| (v * s).round() as i32;
     let top = f32::from(bounds.top());
-    let bottom = f32::from(bounds.bottom());
     let right = f32::from(bounds.right());
     let left = right - TABLE_RULER;
     let height = f32::from(bounds.size.height);
@@ -519,7 +516,55 @@ fn paint_ruler(
         colors.ruler.opacity(0.2 * t),
         None,
     );
+    let pen = Pen {
+        s,
+        top,
+        bottom: f32::from(bounds.bottom()),
+        left,
+        right,
+        height,
+        t,
+        words_right: right - 16.0,
+        r: &r,
+        colors,
+    };
     window.with_content_mask(Some(ContentMask { bounds: axis }), |window| {
+        pen.weekends(&m, window);
+        pen.density(window);
+        pen.coarse_and_fine(&m, small, window);
+        pen.bands(&m, window);
+        pen.rows(&m, small, window);
+        pen.now_and_pivot(window);
+    });
+}
+
+/// Where the ruler is painted, and how lit.
+#[derive(Clone, Copy)]
+struct Pen<'a> {
+    s: f32,
+    top: f32,
+    bottom: f32,
+    left: f32,
+    right: f32,
+    height: f32,
+    t: f32,
+    /// Where the fine ticks' words end.
+    words_right: f32,
+    r: &'a Ruled<'a>,
+    colors: &'a Colors,
+}
+
+impl Pen<'_> {
+    /// Weekends, shaded.
+    fn weekends(&self, m: &Marks, window: &mut Window) {
+        let Pen {
+            top,
+            bottom,
+            left,
+            t,
+            ..
+        } = *self;
+        let colors = self.colors;
         for &(a, b, k) in &m.weekends {
             let (a, b) = ((top + a).max(top + TABLE_HEAD), (top + b).min(bottom));
             if b > a {
@@ -529,6 +574,17 @@ fn paint_ruler(
                 ));
             }
         }
+    }
+
+    fn density(&self, window: &mut Window) {
+        let Pen {
+            top,
+            right,
+            height,
+            t,
+            ..
+        } = *self;
+        let (r, colors) = (self.r, self.colors);
         // Where the commits fall: how many in each few px, as bars in
         // from its right edge.
         let bin = 3.0;
@@ -556,7 +612,21 @@ fn paint_ruler(
                 bars,
             ));
         }
-        let words_right = right - 16.0;
+    }
+
+    fn coarse_and_fine(&self, m: &Marks, small: &Look, window: &mut Window) {
+        let Pen {
+            s,
+            top,
+            bottom,
+            left,
+            right,
+            t,
+            words_right,
+            ..
+        } = *self;
+        let dev = |v: f32| (v * s).round() as i32;
+        let colors = self.colors;
         // The coarse marks: a line across, its words above it, held at the
         // foot while its span runs on below the view.
         let big = Look::new(11.0, colors.ruler.opacity(t)).bold();
@@ -626,12 +696,23 @@ fn paint_ruler(
                 Align::Left,
             );
         }
-        // Side by side, each row of stacks' words, set in by how deep it is
-        // in the stacks over it, on a plate of the ruler's ground so that a
-        // row going back into its stack slides under the one holding it.
-        let span_look = Look::new(9.5, colors.ruler).bold();
-        let lane = |d: f32| left + chrono::BAND_INDENT / 2.0 + d * chrono::BAND_INDENT;
-        // First each open row's pill down its level's lane, beside the
+    }
+
+    /// Side by side, each row of stacks' words, set in by how deep it is
+    /// in the stacks over it, on a plate of the ruler's ground so that a
+    /// row going back into its stack slides under the one holding it.
+    fn bands(&self, m: &Marks, window: &mut Window) {
+        let Pen {
+            s,
+            top,
+            bottom,
+            t,
+            words_right,
+            ..
+        } = *self;
+        let dev = |v: f32| (v * s).round() as i32;
+        let (r, colors) = (self.r, self.colors);
+        // Each open row's pill down its level's lane, beside the
         // rows it opened into, its name at their head, held in view while
         // any of them is. A double click on either closes it.
         let band_look = Look::new(10.5, colors.ruler).bold();
@@ -643,7 +724,7 @@ fn paint_ruler(
             if z <= a {
                 continue;
             }
-            let x = ink::pos(s, lane(b.depth as f32), 1.0);
+            let x = ink::pos(s, self.lane(b.depth as f32), 1.0);
             // A button: lit under the mouse, a press folds it back.
             let tone = if r.hot == Some(b.key) {
                 colors.trunk.opacity(0.75 * t)
@@ -691,14 +772,28 @@ fn paint_ruler(
                 Align::Left,
             );
         }
-        // Then each row: a dot on its level's lane when it opens, lit under
+    }
+
+    fn rows(&self, m: &Marks, small: &Look, window: &mut Window) {
+        let Pen {
+            s,
+            top,
+            bottom,
+            t,
+            words_right,
+            ..
+        } = *self;
+        let dev = |v: f32| (v * s).round() as i32;
+        let (r, colors) = (self.r, self.colors);
+        // Each row: a dot on its level's lane when it opens, lit under
         // the mouse, and its words beside it.
+        let span_look = Look::new(9.5, colors.ruler).bold();
         for row in &m.rows {
             let mid = ink::pos(s, top + row.y, 1.0);
             if mid < top + TABLE_HEAD - 16.0 || mid > bottom + 16.0 {
                 continue;
             }
-            let x = ink::pos(s, lane(row.depth), 1.0);
+            let x = ink::pos(s, self.lane(row.depth), 1.0);
             let on = r.hot == Some(row.key);
             // A span's words over its newest row, the row's own under them.
             let y = if row.span.is_some() { mid + 3.0 } else { mid };
@@ -755,6 +850,19 @@ fn paint_ruler(
                 Align::Left,
             );
         }
+    }
+
+    fn now_and_pivot(&self, window: &mut Window) {
+        let Pen {
+            s,
+            top,
+            bottom,
+            left,
+            right,
+            t,
+            ..
+        } = *self;
+        let (r, colors) = (self.r, self.colors);
         // Now, when it is in view.
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -784,7 +892,12 @@ fn paint_ruler(
                 c,
             ));
         }
-    });
+    }
+
+    /// Where a row of stacks at `depth` has its lane.
+    fn lane(&self, depth: f32) -> f32 {
+        self.left + chrono::BAND_INDENT / 2.0 + depth * chrono::BAND_INDENT
+    }
 }
 
 /// The coarse marks' lines run on across a column `bounds` laid out in

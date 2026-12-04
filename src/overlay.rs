@@ -294,6 +294,16 @@ struct Laid {
     strip: i32,
 }
 
+/// What the view's rows lay out besides their parts.
+#[derive(Default)]
+struct Rows {
+    slots: Vec<AnyElement>,
+    list: Option<Rect>,
+    /// Where the mouse shows that the view can be made wider.
+    edge: Option<gpui::Hitbox>,
+    max_scroll: i32,
+}
+
 fn contains(r: Rect, (x, y): (i32, i32)) -> bool {
     x >= r.left && x < r.right && y >= r.top && y < r.bottom
 }
@@ -312,7 +322,6 @@ fn glyph(r: Rect, glyph: &'static str, color: Hsla, font: &'static str, s: f32) 
 }
 
 impl Scene {
-    #[allow(clippy::too_many_lines, reason = "split in cleanup step 4")]
     fn lay(&mut self, window: &mut Window, cx: &mut App) -> Laid {
         let s = window.scale_factor();
         let p = self.p;
@@ -335,196 +344,246 @@ impl Scene {
             l: self.fill.l * 0.75,
             ..self.fill
         };
-        let mut parts = Vec::new();
-        if self.pose.face > 0.0 {
-            // A whole number of device px: DirectWrite hints whole sizes
-            // crisply, and a fractional one blurs every stem.
-            let side = b.width().min(b.height()) as f32;
-            let text_size = (side * text_share(&self.text)).round() / s;
-            let lh = place::px(line_height(text_size), s);
-            let top = b.top + (b.height() - lh) / 2;
-            let mut count = Part::words(
-                Key::Own,
-                Rect::new(b.left, top, b.right, top + lh),
-                self.text.clone(),
-                Look {
-                    weight: 700.0,
-                    ..Look::new(text_size, gpui::white())
-                },
-            )
-            .centred();
-            count.alpha = self.pose.face;
-            parts.push(count);
-        }
+        let mut parts: Vec<Part> = self.count_part(b, s).into_iter().collect();
 
-        let mut slots = Vec::new();
-        let mut list = None;
         let mut spots = Spots {
             sheet,
             ..Default::default()
         };
-        let mut edge = None;
-        let mut max_scroll = 0;
-        if self.pose.rows > 0.0 {
-            let alpha = self.pose.rows;
-            let at = (f.left, f.top);
-            let l = place::layout(&place::Spec {
-                scale: s,
-                badge: b.width(),
-                width: f.width(),
-                max_height: f.height(),
+        let rows = if self.pose.rows > 0.0 {
+            self.lay_rows(&mut parts, &mut spots, window, cx)
+        } else {
+            Rows::default()
+        };
+        let plate = self.plate_parts(s, &mut parts, &mut spots);
+        let picture = Picture {
+            sheet: Some(Sheet {
+                frame: sheet,
                 radius: self.radius,
-                rows: self.rows.len(),
-                health: self.health.is_some(),
-                buttons: 0,
-                tail: usize::from(!self.prs.is_empty()),
-                scroll: self.scroll,
-            });
-            // Scrolled past its end (rows went): back to it.
-            if l.scroll != self.scroll {
-                cx.default_global::<OverlaySlot>().scroll = l.scroll;
-            }
-            max_scroll = l.max_scroll;
-            let sh =
-                |r: Rect| Rect::new(r.left + at.0, r.top + at.1, r.right + at.0, r.bottom + at.1);
-            let down = |r: Rect, d: i32| Rect::new(r.left, r.top + d, r.right, r.bottom + d);
-            let faded = |mut part: Part| {
-                part.alpha = alpha;
-                part
-            };
-            let hover = p.hover;
-            // What the mouse is on shows it.
-            let lit = |r: Rect| faded(Part::fill(Key::Own, r, hover).radii([4.0; 4]));
-            if let (Some(bar), Some((counts, checking))) = (l.bar, self.health) {
-                parts.push(faded(Part::new(
-                    Key::Health,
-                    sh(bar),
-                    What::Health {
-                        counts,
-                        colors: [p.green, p.amber, p.red],
-                        track: p.hover,
-                        checking,
-                    },
-                )));
-            }
-            if let Some(empty) = l.empty {
-                let lh = place::px(line_height(TINY), s);
-                let top = empty.top + (empty.height() - lh) / 2;
-                parts.push(faded(
-                    Part::words(
-                        Key::Own,
-                        sh(Rect::new(empty.left, top, empty.right, top + lh)),
-                        "Pin repos from the panel's menu",
-                        Look::new(TINY, p.muted),
-                    )
-                    .centred(),
-                ));
-            }
-            let in_sight = |r: Rect| r.bottom > l.list.top && r.top < l.list.bottom;
-            // The row taken hold of is drawn last, over the others.
-            let mut order: Vec<usize> = (0..self.rows.len().min(l.rows.len())).collect();
-            if let Some(d) = self.dragged.filter(|d| *d < order.len()) {
-                order.remove(d);
-                order.push(d);
-            }
-            for &i in &order {
-                let (part, row) = (&self.rows[i], &l.rows[i]);
-                let d = part.offset;
-                if !in_sight(down(row.rect, d)) {
-                    continue;
-                }
-                if self.dragged == Some(i) {
-                    parts.push(lit(sh(down(row.rect, d))).clipped());
-                }
-                parts.push(faded(
-                    Part::new(
-                        Key::Icon(part.repo.path.clone()),
-                        sh(down(row.icon, d)),
-                        What::Icon {
-                            status: part.repo.clone(),
-                            side: place::MARK,
-                            dot: part.color,
-                            ends: None,
-                        },
-                    )
-                    .clipped(),
-                ));
-            }
-            if let Some(tail) = l.tail.first() {
-                let (side, step) = (place::px(place::PR_MARK, s), place::px(place::PR_STEP, s));
-                let top = tail.top + (tail.height() - side) / 2;
-                for (i, color) in self.prs.iter().enumerate() {
-                    let left = tail.left + i as i32 * step;
-                    if left + side > tail.right {
-                        break;
-                    }
-                    parts.push(faded(
-                        Part::fill(
-                            Key::Own,
-                            sh(Rect::new(left, top, left + side, top + side)),
-                            *color,
-                        )
-                        .radii([place::PR_MARK / 2.0; 4]),
-                    ));
-                }
-                spots.tail = Some(sh(*tail));
-            }
-            let list_bounds = paint::bounds(l.list, at, s);
-            window.with_content_mask(
-                Some(ContentMask {
-                    bounds: list_bounds,
-                }),
-                |window| {
-                    for &i in &order {
-                        let (part, row) = (&mut self.rows[i], &l.rows[i]);
-                        let d = part.offset;
-                        if !in_sight(down(row.rect, d)) {
-                            continue;
-                        }
-                        if let Some(slot) = part.graph.take() {
-                            let r = down(row.strip, d);
-                            slots.push(view::put(slot, r, at, s, alpha, window, cx));
-                        }
-                        if let Some(slot) = part.label.take() {
-                            let r = down(row.label, d);
-                            slots.push(view::put(slot, r, at, s, alpha, window, cx));
-                        }
-                    }
-                },
-            );
-            let shown = sh(l.list);
-            let cut = |r: Rect| {
-                let top = r.top.max(shown.top);
-                Rect::new(r.left, top, r.right, r.bottom.min(shown.bottom).max(top))
-            };
-            spots.rows = l
-                .rows
-                .iter()
-                .map(|row| (cut(sh(row.rect)), cut(sh(row.label))))
-                .collect();
-            spots.first_strip = l.rows.first().map(|row| cut(sh(row.strip)));
-            spots.list = Some(shown);
-            spots.live = self.pose.rows >= 1.0;
-            list = Some(shown);
-            if spots.live {
-                // The free side edge, and the clear px beside it: what
-                // the view is made wider by.
-                let m = place::px(place::inset(self.radius), s);
-                let out = place::px(3.0, s);
-                let zone = if self.free_left {
-                    Rect::new(f.left - out, f.top + m, f.left + m, f.bottom - m)
-                } else {
-                    Rect::new(f.right - m, f.top + m, f.right + out, f.bottom - m)
-                };
-                spots.edge = Some(zone);
-                edge =
-                    Some(window.insert_hitbox(
-                        paint::bounds(zone, (0, 0), s),
-                        gpui::HitboxBehavior::Normal,
-                    ));
-            }
+                rim: (s.round() as i32).max(1),
+                rim_color: lerp_color(ring, p.border, k),
+                bg: lerp_color(self.fill, p.bg.opacity(self.opacity), k),
+                shadow: 0.0,
+            }),
+            body: rows.list.unwrap_or(sheet),
+            parts,
+        };
+        picture.want(window, cx);
+        Laid {
+            sheet,
+            picture,
+            slots: rows.slots,
+            list: rows.list,
+            spots,
+            edge: rows.edge,
+            plate,
+            max_scroll: rows.max_scroll,
+            strip: place::px(place::STRIP, s),
         }
-        // The undo plate: a small sheet of its own beside the view.
+    }
+
+    /// The badge's count, while its face shows.
+    fn count_part(&self, b: Rect, s: f32) -> Option<Part> {
+        if self.pose.face <= 0.0 {
+            return None;
+        }
+        // A whole number of device px: DirectWrite hints whole sizes
+        // crisply, and a fractional one blurs every stem.
+        let side = b.width().min(b.height()) as f32;
+        let text_size = (side * text_share(&self.text)).round() / s;
+        let lh = place::px(line_height(text_size), s);
+        let top = b.top + (b.height() - lh) / 2;
+        let mut count = Part::words(
+            Key::Own,
+            Rect::new(b.left, top, b.right, top + lh),
+            self.text.clone(),
+            Look {
+                weight: 700.0,
+                ..Look::new(text_size, gpui::white())
+            },
+        )
+        .centred();
+        count.alpha = self.pose.face;
+        Some(count)
+    }
+
+    /// The view's rows, pull requests and health, while they show: their
+    /// parts into `parts`, their places into `spots`.
+    fn lay_rows(
+        &mut self,
+        parts: &mut Vec<Part>,
+        spots: &mut Spots,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Rows {
+        let s = window.scale_factor();
+        let p = self.p;
+        let (b, f) = (self.badge, self.frame);
+        let mut slots = Vec::new();
+        let mut edge = None;
+        let alpha = self.pose.rows;
+        let at = (f.left, f.top);
+        let l = place::layout(&place::Spec {
+            scale: s,
+            badge: b.width(),
+            width: f.width(),
+            max_height: f.height(),
+            radius: self.radius,
+            rows: self.rows.len(),
+            health: self.health.is_some(),
+            buttons: 0,
+            tail: usize::from(!self.prs.is_empty()),
+            scroll: self.scroll,
+        });
+        // Scrolled past its end (rows went): back to it.
+        if l.scroll != self.scroll {
+            cx.default_global::<OverlaySlot>().scroll = l.scroll;
+        }
+        let sh = |r: Rect| Rect::new(r.left + at.0, r.top + at.1, r.right + at.0, r.bottom + at.1);
+        let down = |r: Rect, d: i32| Rect::new(r.left, r.top + d, r.right, r.bottom + d);
+        let faded = |mut part: Part| {
+            part.alpha = alpha;
+            part
+        };
+        let hover = p.hover;
+        // What the mouse is on shows it.
+        let lit = |r: Rect| faded(Part::fill(Key::Own, r, hover).radii([4.0; 4]));
+        if let (Some(bar), Some((counts, checking))) = (l.bar, self.health) {
+            parts.push(faded(Part::new(
+                Key::Health,
+                sh(bar),
+                What::Health {
+                    counts,
+                    colors: [p.green, p.amber, p.red],
+                    track: p.hover,
+                    checking,
+                },
+            )));
+        }
+        if let Some(empty) = l.empty {
+            let lh = place::px(line_height(TINY), s);
+            let top = empty.top + (empty.height() - lh) / 2;
+            parts.push(faded(
+                Part::words(
+                    Key::Own,
+                    sh(Rect::new(empty.left, top, empty.right, top + lh)),
+                    "Pin repos from the panel's menu",
+                    Look::new(TINY, p.muted),
+                )
+                .centred(),
+            ));
+        }
+        let in_sight = |r: Rect| r.bottom > l.list.top && r.top < l.list.bottom;
+        // The row taken hold of is drawn last, over the others.
+        let mut order: Vec<usize> = (0..self.rows.len().min(l.rows.len())).collect();
+        if let Some(d) = self.dragged.filter(|d| *d < order.len()) {
+            order.remove(d);
+            order.push(d);
+        }
+        for &i in &order {
+            let (part, row) = (&self.rows[i], &l.rows[i]);
+            let d = part.offset;
+            if !in_sight(down(row.rect, d)) {
+                continue;
+            }
+            if self.dragged == Some(i) {
+                parts.push(lit(sh(down(row.rect, d))).clipped());
+            }
+            parts.push(faded(
+                Part::new(
+                    Key::Icon(part.repo.path.clone()),
+                    sh(down(row.icon, d)),
+                    What::Icon {
+                        status: part.repo.clone(),
+                        side: place::MARK,
+                        dot: part.color,
+                        ends: None,
+                    },
+                )
+                .clipped(),
+            ));
+        }
+        if let Some(tail) = l.tail.first() {
+            let (side, step) = (place::px(place::PR_MARK, s), place::px(place::PR_STEP, s));
+            let top = tail.top + (tail.height() - side) / 2;
+            for (i, color) in self.prs.iter().enumerate() {
+                let left = tail.left + i as i32 * step;
+                if left + side > tail.right {
+                    break;
+                }
+                parts.push(faded(
+                    Part::fill(
+                        Key::Own,
+                        sh(Rect::new(left, top, left + side, top + side)),
+                        *color,
+                    )
+                    .radii([place::PR_MARK / 2.0; 4]),
+                ));
+            }
+            spots.tail = Some(sh(*tail));
+        }
+        let list_bounds = paint::bounds(l.list, at, s);
+        window.with_content_mask(
+            Some(ContentMask {
+                bounds: list_bounds,
+            }),
+            |window| {
+                for &i in &order {
+                    let (part, row) = (&mut self.rows[i], &l.rows[i]);
+                    let d = part.offset;
+                    if !in_sight(down(row.rect, d)) {
+                        continue;
+                    }
+                    if let Some(slot) = part.graph.take() {
+                        let r = down(row.strip, d);
+                        slots.push(view::put(slot, r, at, s, alpha, window, cx));
+                    }
+                    if let Some(slot) = part.label.take() {
+                        let r = down(row.label, d);
+                        slots.push(view::put(slot, r, at, s, alpha, window, cx));
+                    }
+                }
+            },
+        );
+        let shown = sh(l.list);
+        let cut = |r: Rect| {
+            let top = r.top.max(shown.top);
+            Rect::new(r.left, top, r.right, r.bottom.min(shown.bottom).max(top))
+        };
+        spots.rows = l
+            .rows
+            .iter()
+            .map(|row| (cut(sh(row.rect)), cut(sh(row.label))))
+            .collect();
+        spots.first_strip = l.rows.first().map(|row| cut(sh(row.strip)));
+        spots.list = Some(shown);
+        spots.live = self.pose.rows >= 1.0;
+        if spots.live {
+            // The free side edge, and the clear px beside it: what
+            // the view is made wider by.
+            let m = place::px(place::inset(self.radius), s);
+            let out = place::px(3.0, s);
+            let zone = if self.free_left {
+                Rect::new(f.left - out, f.top + m, f.left + m, f.bottom - m)
+            } else {
+                Rect::new(f.right - m, f.top + m, f.right + out, f.bottom - m)
+            };
+            spots.edge = Some(zone);
+            edge = Some(
+                window.insert_hitbox(paint::bounds(zone, (0, 0), s), gpui::HitboxBehavior::Normal),
+            );
+        }
+        Rows {
+            slots,
+            list: Some(shown),
+            edge,
+            max_scroll: l.max_scroll,
+        }
+    }
+
+    /// The undo plate: a small sheet of its own beside the view.
+    fn plate_parts(&self, s: f32, parts: &mut Vec<Part>, spots: &mut Spots) -> Option<(Rect, f32)> {
+        let p = self.p;
         let plate = self.plate.filter(|(_, a)| *a > 0.0);
         if let Some((r, a)) = plate {
             let rim = (s.round() as i32).max(1);
@@ -555,30 +614,7 @@ impl Scene {
                 spots.undo = Some(r);
             }
         }
-        let picture = Picture {
-            sheet: Some(Sheet {
-                frame: sheet,
-                radius: self.radius,
-                rim: (s.round() as i32).max(1),
-                rim_color: lerp_color(ring, p.border, k),
-                bg: lerp_color(self.fill, p.bg.opacity(self.opacity), k),
-                shadow: 0.0,
-            }),
-            body: list.unwrap_or(sheet),
-            parts,
-        };
-        picture.want(window, cx);
-        Laid {
-            sheet,
-            picture,
-            slots,
-            list,
-            spots,
-            edge,
-            plate,
-            max_scroll,
-            strip: place::px(place::STRIP, s),
-        }
+        plate
     }
 }
 
@@ -2141,7 +2177,6 @@ fn grown_frame(badge: Rect, corner: Corner, work: Rect, scale: f32, view: Held) 
 /// Idempotent: opens, closes, places, shows or hides the badge to match
 /// the config and the state, grown or not. A window that is no longer
 /// where or as big as it has to be is replaced by one that is.
-#[allow(clippy::too_many_lines, reason = "split in cleanup step 4")]
 pub fn sync(cx: &mut App) {
     let Some(state) = cx.try_global::<Ui>().map(|ui| ui.state.clone()) else {
         return;
@@ -2279,7 +2314,57 @@ pub fn sync(cx: &mut App) {
     });
     slot.placed = Some(badge);
     slot.pad = pad;
-    let Some(cur) = slot.cur.as_mut() else { return };
+    let to = Placing {
+        area,
+        frame,
+        plate,
+        shape,
+    };
+    let Some(refresh) = place_window(state, to, hide, panel, cx) else {
+        return;
+    };
+    if refresh {
+        redraw(cx);
+    }
+    let text = tip_for(cx.default_global::<OverlaySlot>());
+    sync_tooltip(text, cx);
+    crate::float_tip::sync(cx);
+    // The view's trees hear the wheel though it never has the focus.
+    let slot = cx.default_global::<OverlaySlot>();
+    let view = slot.cur.as_ref().map(|cur| cur.hwnd);
+    win::wheel_to(view.filter(|_| slot.grown == Some(true)));
+}
+
+/// Where the view's window has to be, physical px: its inside, the
+/// view's sheet and the undo plate in it, and the shape it is cut to.
+struct Placing {
+    area: Rect,
+    frame: Rect,
+    plate: Option<Rect>,
+    shape: Option<Vec<(Rect, i32)>>,
+}
+
+/// Puts the view's window where it has to be, or hides it: shows it
+/// there, has a new window take over there, or changes the one it is in.
+/// Gives whether it has to be drawn again, or nothing when it is hidden
+/// or has no window.
+fn place_window(
+    state: Entity<AppState>,
+    to: Placing,
+    hide: bool,
+    panel: Option<isize>,
+    cx: &mut App,
+) -> Option<bool> {
+    let Placing {
+        area,
+        frame,
+        plate,
+        shape,
+    } = to;
+    let slot = cx.default_global::<OverlaySlot>();
+    let Some(cur) = slot.cur.as_mut() else {
+        return None;
+    };
     let h = cur.hwnd;
     if hide {
         if slot.visible {
@@ -2287,7 +2372,7 @@ pub fn sync(cx: &mut App) {
             slot.drag = None;
             cx.spawn(async move |_| unsafe { win::hide(h) }).detach();
         }
-        return;
+        return None;
     }
     let mut refresh = false;
     if !slot.visible || cur.area.is_none() {
@@ -2365,16 +2450,7 @@ pub fn sync(cx: &mut App) {
                 .detach();
         }
     }
-    if refresh {
-        redraw(cx);
-    }
-    let text = tip_for(cx.default_global::<OverlaySlot>());
-    sync_tooltip(text, cx);
-    crate::float_tip::sync(cx);
-    // The view's trees hear the wheel though it never has the focus.
-    let slot = cx.default_global::<OverlaySlot>();
-    let view = slot.cur.as_ref().map(|cur| cur.hwnd);
-    win::wheel_to(view.filter(|_| slot.grown == Some(true)));
+    Some(refresh)
 }
 
 /// What the view says on hover, off its rows: the tray's summary, then a

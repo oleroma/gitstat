@@ -1188,10 +1188,39 @@ mod shell {
             String::from_utf8_lossy(&out.stdout).into_owned()
         }
 
+        /// The repo icons in gitstat's icons folder, by name.
+        fn repo_icons(data: &Path) -> Vec<String> {
+            let mut names: Vec<String> = std::fs::read_dir(icons_dir(data))
+                .unwrap()
+                .flatten()
+                .filter_map(|e| e.file_name().into_string().ok())
+                .filter(|n| repo_icon::is_repo_icon_file(n))
+                .collect();
+            names.sort();
+            names
+        }
+
+        /// The icon a desktop.ini names.
+        fn ini_icon_of(ini: &Path) -> String {
+            ini_icon(&decode_ini(&std::fs::read(ini).unwrap())).unwrap()
+        }
+
+        /// A one-colour square picture.
+        fn svg(fill: &str) -> String {
+            format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 8"><rect width="8" height="8" fill="{fill}"/></svg>"#
+            )
+        }
+
+        /// Syncs one repo and expects no skips.
+        fn sync_clean(engine: &mut Engine, status: &RepoStatus, mode: FolderIconMode) {
+            let (skips, _) = engine.sync(std::slice::from_ref(status), true, mode);
+            assert!(skips.is_empty(), "{skips:?}");
+        }
+
         /// The Windows CI round trip: apply leaves the repo clean and the
         /// folder customised, revert restores both.
         #[test]
-        #[allow(clippy::cognitive_complexity, reason = "split in cleanup step 4")]
         fn apply_then_revert() {
             let root = std::env::temp_dir().join(format!("gitstat-icons-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&root);
@@ -1207,31 +1236,12 @@ mod shell {
             };
             let _com = Com::init();
             let mut engine = Engine::new(data.clone());
-            let status_mode = FolderIconMode::Status;
-            let (skips, _) = engine.sync(std::slice::from_ref(&status), true, status_mode);
-            assert!(skips.is_empty(), "{skips:?}");
-
-            let ini = repo.join(INI);
-            let ini_attrs = attributes(&ini).unwrap();
-            assert_ne!(ini_attrs & FILE_ATTRIBUTE_HIDDEN, 0);
-            assert_ne!(ini_attrs & FILE_ATTRIBUTE_SYSTEM, 0);
-            let folder = attributes(&repo).unwrap();
-            assert_ne!(
-                folder & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_SYSTEM),
-                0
-            );
-            assert_eq!(git(&repo, &["status", "--porcelain"]), "");
-            let text = decode_ini(&std::fs::read(&ini).unwrap());
-            assert!(is_ours(&ini_icon(&text).unwrap(), &icons_dir(&data), &env));
-            assert_eq!(ini_value(&text, SECTION, "InfoTip").unwrap(), tip(&status));
-            assert_eq!(
-                Ledger::load(&data.join(LEDGER_FILE)).unwrap().entries.len(),
-                1
-            );
+            sync_clean(&mut engine, &status, FolderIconMode::Status);
+            check_applied(&repo, &data, &status);
 
             // Unchanged status: nothing to do.
             assert_eq!(
-                engine.sync(std::slice::from_ref(&status), true, status_mode),
+                engine.sync(std::slice::from_ref(&status), true, FolderIconMode::Status),
                 (vec![], 0)
             );
 
@@ -1239,85 +1249,106 @@ mod shell {
             // desktop.ini is adopted as ours, so revert still restores all.
             std::fs::remove_file(data.join(LEDGER_FILE)).unwrap();
             let mut engine = Engine::new(data.clone());
-            let (skips, _) = engine.sync(std::slice::from_ref(&status), true, status_mode);
-            assert!(skips.is_empty(), "{skips:?}");
+            sync_clean(&mut engine, &status, FolderIconMode::Status);
             let entry = engine.ledger.get(&repo).unwrap().clone();
             assert!(entry.created_ini && !entry.had_readonly, "{entry:?}");
 
-            // The repo's own icon: its own .ico, which a new picture
-            // replaces, and a broken one falls back with a note.
-            let svg_mode = FolderIconMode::RepoSvg;
-            let ini_icon_of = || ini_icon(&decode_ini(&std::fs::read(&ini).unwrap())).unwrap();
-            let repo_icons = || {
-                let mut names: Vec<String> = std::fs::read_dir(icons_dir(&data))
-                    .unwrap()
-                    .flatten()
-                    .filter_map(|e| e.file_name().into_string().ok())
-                    .filter(|n| repo_icon::is_repo_icon_file(n))
-                    .collect();
-                names.sort();
-                names
-            };
-            std::fs::create_dir_all(repo.join(repo_icon::DIR)).unwrap();
-            let svg = |fill: &str| {
-                format!(
-                    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 8"><rect width="8" height="8" fill="{fill}"/></svg>"#
-                )
-            };
-            std::fs::write(repo_icon::svg_path(&repo), svg("currentColor")).unwrap();
-            let (skips, _) = engine.sync(std::slice::from_ref(&status), true, svg_mode);
-            assert!(skips.is_empty(), "{skips:?}");
-            let first = engine.ledger.get(&repo).unwrap().repo_icon.clone().unwrap();
-            assert!(ini_icon_of().contains(&first), "{}", ini_icon_of());
-            assert_eq!(repo_icons(), std::slice::from_ref(&first));
+            check_repo_svg(&mut engine, &repo, &data, &status);
+            check_committed_ini(&mut engine, &repo, &data, &status);
+            drop(engine);
+            check_reverted(&repo, &data);
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        /// After the first sync: the repo is clean and its folder shows
+        /// our icon and tip, in the ledger.
+        fn check_applied(repo: &Path, data: &Path, status: &RepoStatus) {
+            let ini = repo.join(INI);
+            let ini_attrs = attributes(&ini).unwrap();
+            assert_ne!(ini_attrs & FILE_ATTRIBUTE_HIDDEN, 0);
+            assert_ne!(ini_attrs & FILE_ATTRIBUTE_SYSTEM, 0);
+            let folder = attributes(repo).unwrap();
+            assert_ne!(
+                folder & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_SYSTEM),
+                0
+            );
+            assert_eq!(git(repo, &["status", "--porcelain"]), "");
+            let text = decode_ini(&std::fs::read(&ini).unwrap());
+            assert!(is_ours(&ini_icon(&text).unwrap(), &icons_dir(data), &env));
+            assert_eq!(ini_value(&text, SECTION, "InfoTip").unwrap(), tip(status));
             assert_eq!(
-                engine.sync(std::slice::from_ref(&status), true, svg_mode),
+                Ledger::load(&data.join(LEDGER_FILE)).unwrap().entries.len(),
+                1
+            );
+        }
+
+        /// The repo's own icon: its own .ico, which a new picture
+        /// replaces, and a broken one falls back with a note.
+        fn check_repo_svg(engine: &mut Engine, repo: &Path, data: &Path, status: &RepoStatus) {
+            let svg_mode = FolderIconMode::RepoSvg;
+            let ini = repo.join(INI);
+            std::fs::create_dir_all(repo.join(repo_icon::DIR)).unwrap();
+            std::fs::write(repo_icon::svg_path(repo), svg("currentColor")).unwrap();
+            sync_clean(engine, status, svg_mode);
+            let first = engine.ledger.get(repo).unwrap().repo_icon.clone().unwrap();
+            assert!(ini_icon_of(&ini).contains(&first), "{}", ini_icon_of(&ini));
+            assert_eq!(repo_icons(data), std::slice::from_ref(&first));
+            assert_eq!(
+                engine.sync(std::slice::from_ref(status), true, svg_mode),
                 (vec![], 0),
                 "applied once"
             );
-            std::fs::write(repo_icon::svg_path(&repo), svg("#123456")).unwrap();
-            let (skips, _) = engine.sync(std::slice::from_ref(&status), true, svg_mode);
-            assert!(skips.is_empty(), "{skips:?}");
-            let second = engine.ledger.get(&repo).unwrap().repo_icon.clone().unwrap();
+            std::fs::write(repo_icon::svg_path(repo), svg("#123456")).unwrap();
+            sync_clean(engine, status, svg_mode);
+            let second = engine.ledger.get(repo).unwrap().repo_icon.clone().unwrap();
             assert_ne!(first, second);
-            assert_eq!(repo_icons(), [second], "the old picture is cleaned up");
-            std::fs::write(repo_icon::svg_path(&repo), "<svg").unwrap();
+            assert_eq!(repo_icons(data), [second], "the old picture is cleaned up");
+            std::fs::write(repo_icon::svg_path(repo), "<svg").unwrap();
             for _ in 0..2 {
-                let (skips, _) = engine.sync(std::slice::from_ref(&status), true, svg_mode);
+                let (skips, _) = engine.sync(std::slice::from_ref(status), true, svg_mode);
                 assert_eq!(skips.len(), 1, "{skips:?}");
                 assert!(skips[0].1.contains("icon.svg"), "{skips:?}");
             }
-            let entry = engine.ledger.get(&repo).unwrap().clone();
+            let entry = engine.ledger.get(repo).unwrap().clone();
             assert!(entry.svg_error.is_some() && entry.repo_icon.is_none());
-            assert!(is_ours(&ini_icon_of(), &icons_dir(&data), &env));
-            assert!(repo_icons().is_empty());
-            std::fs::write(repo_icon::svg_path(&repo), svg("currentColor")).unwrap();
-            let (skips, _) = engine.sync(std::slice::from_ref(&status), true, svg_mode);
-            assert!(skips.is_empty(), "{skips:?}");
-            assert_eq!(repo_icons().len(), 1);
+            assert!(is_ours(&ini_icon_of(&ini), &icons_dir(data), &env));
+            assert!(repo_icons(data).is_empty());
+            std::fs::write(repo_icon::svg_path(repo), svg("currentColor")).unwrap();
+            sync_clean(engine, status, svg_mode);
+            assert_eq!(repo_icons(data).len(), 1);
+        }
 
-            // desktop.ini committed: the folder is let go of as it is, and
-            // the icon it shows is kept. Untracked again, it is adopted.
-            git(&repo, &["add", "-f", INI]);
+        /// desktop.ini committed: the folder is let go of as it is, and
+        /// the icon it shows is kept. Untracked again, it is adopted.
+        fn check_committed_ini(engine: &mut Engine, repo: &Path, data: &Path, status: &RepoStatus) {
+            let svg_mode = FolderIconMode::RepoSvg;
+            let ini = repo.join(INI);
+            git(repo, &["add", "-f", INI]);
             let mut changed = status.clone();
             changed.ahead = 1;
             let (skips, _) = engine.sync(std::slice::from_ref(&changed), true, svg_mode);
-            assert_eq!(skips, [(repo.clone(), SKIP_TRACKED.to_string())]);
-            assert!(engine.ledger.get(&repo).is_none());
+            assert_eq!(skips, [(repo.to_path_buf(), SKIP_TRACKED.to_string())]);
+            assert!(engine.ledger.get(repo).is_none());
             assert_eq!(engine.ledger.kept.len(), 1, "{:?}", engine.ledger.kept);
-            let icons = repo_icons();
+            let icons = repo_icons(data);
             assert_eq!(icons.len(), 1);
-            assert!(ini_icon_of().contains(&icons[0]), "{}", ini_icon_of());
-            git(&repo, &["rm", "--cached", "-q", INI]);
-            let (skips, _) = engine.sync(std::slice::from_ref(&status), true, svg_mode);
-            assert!(skips.is_empty(), "{skips:?}");
-            assert_eq!(repo_icons(), icons);
-            drop(engine);
+            assert!(
+                ini_icon_of(&ini).contains(&icons[0]),
+                "{}",
+                ini_icon_of(&ini)
+            );
+            git(repo, &["rm", "--cached", "-q", INI]);
+            sync_clean(engine, status, svg_mode);
+            assert_eq!(repo_icons(data), icons);
+        }
 
-            assert_eq!(revert_all_blocking(&data), Ok(1));
-            assert!(!ini.exists());
-            assert!(repo_icons().is_empty(), "no folder uses them now");
-            let folder = attributes(&repo).unwrap();
+        /// After revert: no desktop.ini, no icons, the folder as it was
+        /// and an empty ledger.
+        fn check_reverted(repo: &Path, data: &Path) {
+            assert_eq!(revert_all_blocking(data), Ok(1));
+            assert!(!repo.join(INI).exists());
+            assert!(repo_icons(data).is_empty(), "no folder uses them now");
+            let folder = attributes(repo).unwrap();
             assert_eq!(
                 folder & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_SYSTEM),
                 0
@@ -1328,7 +1359,6 @@ mod shell {
                     .entries
                     .is_empty()
             );
-            let _ = std::fs::remove_dir_all(&root);
         }
     }
 }

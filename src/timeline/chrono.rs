@@ -2701,7 +2701,6 @@ impl Timelines {
     /// the slots under it, right in the timeline. Also whether its deck
     /// glides.
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_lines, reason = "split in cleanup step 4")]
     fn deck_card(
         this: &Entity<Timelines>,
         t: &Timelines,
@@ -2723,7 +2722,6 @@ impl Timelines {
         let unix_now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs() as i64);
-        let web = g.info.web.clone();
         // The stack's biggest change, which each one's size is set beside.
         let biggest = rows
             .iter()
@@ -2731,218 +2729,27 @@ impl Timelines {
             .map(|s| s.added + s.removed)
             .max()
             .unwrap_or(0);
-        let mut items: Vec<AnyElement> = Vec::new();
-        for (k, &row) in rows.iter().enumerate() {
-            let c = &g.commits[row];
-            let color = colors.node(g, row);
-            if k == pick {
-                let mut lines = t.short_card(g, row, path, colors, p, 3);
-                if let Some(web) = &web {
-                    let url = format!("{web}/commit/{}", c.id);
-                    lines.push(
-                        div()
-                            .flex()
-                            .child(
-                                div()
-                                    .id(ElementId::Name(format!("deck-web-{}", c.id).into()))
-                                    .text_color(colors.trunk)
-                                    .cursor_pointer()
-                                    .hover(|d| d.underline())
-                                    .on_click(move |_, _, cx| {
-                                        cx.stop_propagation();
-                                        cx.open_url(&url);
-                                    })
-                                    .child(if web.contains("github.com") {
-                                        "Open on GitHub ↗"
-                                    } else {
-                                        "Open in the browser ↗"
-                                    }),
-                            )
-                            .into_any_element(),
-                    );
-                }
-                // How big a change it is, at a glance: its lines added and
-                // removed as blocks, and its size beside the stack's biggest.
-                let stat = t.stats.get(&c.id).copied();
-                let changed = stat.map_or(0, |s| s.added + s.removed);
-                let share = if biggest > 0 {
-                    changed as f32 / biggest as f32
+        let items: Vec<AnyElement> = rows
+            .iter()
+            .enumerate()
+            .map(|(k, &row)| {
+                if k == pick {
+                    Self::deck_open(t, g, row, path, (n, biggest), colors, p)
                 } else {
-                    0.0
-                };
-                let graphic = div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(diff_blocks(stat, 10, 8.0, colors, p))
-                            .child(div().text_xs().text_color(p.muted).child(stat.map_or_else(
-                                String::new,
-                                |s| {
-                                    format!(
-                                        "{} file{}",
-                                        s.files,
-                                        if s.files == 1 { "" } else { "s" }
-                                    )
-                                },
-                            ))),
-                    )
-                    .when(n > 1, |d| {
-                        d.child(
-                            div().h(px(3.0)).w_full().rounded_full().bg(p.hover).child(
-                                div()
-                                    .h_full()
-                                    .rounded_full()
-                                    .bg(color)
-                                    .w(gpui::relative(share.clamp(0.02, 1.0))),
-                            ),
-                        )
-                    });
-                items.push(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .p(px(CARD_PAD))
-                        .child(graphic)
-                        .children(lines)
-                        .into_any_element(),
-                );
-            } else {
-                let picker = this.clone();
-                let lead = lead.clone();
-                // Set back behind the frame: further in and fainter the
-                // farther it is from it, its words still readable.
-                let far = (k as i64 - pick as i64).unsigned_abs() as f32;
-                let (inset, fade) = ((far * 4.0).min(16.0), (1.0 - 0.18 * far).max(0.35));
-                items.push(
-                    div()
-                        .id(ElementId::Name(format!("deck-line-{}", c.id).into()))
-                        .h(px(STACK_LINE))
-                        .mx(px(inset))
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .px(px(CARD_PAD))
-                        .rounded_md()
-                        .border_1()
-                        .border_color(p.border)
-                        .bg(p.bg)
-                        .opacity(fade)
-                        .cursor_pointer()
-                        .hover(|d| d.bg(p.hover).opacity(1.0))
-                        .child(div().size(px(7.0)).rounded_full().bg(color).flex_none())
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_ellipsis()
-                                .text_xs()
-                                .text_color(p.text)
-                                .child(c.subject.clone()),
-                        )
-                        .child(diff_blocks(t.stats.get(&c.id).copied(), 5, 5.0, colors, p))
-                        .child(
-                            div()
-                                .flex_none()
-                                .text_xs()
-                                .text_color(p.muted)
-                                .child(crate::history::ago(unix_now, c.time)),
-                        )
-                        .on_click(move |_, _, cx| {
-                            cx.stop_propagation();
-                            picker.update(cx, |t, cx| {
-                                if !t.chrono_was_drag() {
-                                    t.pick(&lead, k, cx);
-                                }
-                            });
-                        })
-                        .into_any_element(),
-                );
-            }
-        }
+                    Self::deck_line(this, t, g, row, (k, pick), &lead, unix_now, colors, p)
+                }
+            })
+            .collect();
         // Where in time each of its commits is, between its oldest and its
         // newest: the one picked lit.
         let times: Vec<(i64, Hsla)> = rows
             .iter()
             .map(|&r| (g.commits[r].time, colors.node(g, r)))
             .collect();
-        let muted = p.muted;
-        let span = canvas(
-            |_, _, _| (),
-            move |bounds, _, window, _| {
-                let (lo, hi) = times
-                    .iter()
-                    .fold((i64::MAX, i64::MIN), |(lo, hi), &(t, _)| {
-                        (lo.min(t), hi.max(t))
-                    });
-                let (l, r) = (
-                    f32::from(bounds.left()) + 5.0,
-                    f32::from(bounds.right()) - 5.0,
-                );
-                let y = f32::from(bounds.center().y);
-                let s = window.scale_factor();
-                let y = super::ink::pos(s, y, 1.0);
-                super::ink::line(window, (l, y), (r, y), 1.0, muted.opacity(0.35), None);
-                for (k, &(time, color)) in times.iter().enumerate() {
-                    let at = if hi > lo {
-                        (hi - time) as f32 / (hi - lo) as f32
-                    } else {
-                        0.0
-                    };
-                    // Newest at the right, as on the timeline.
-                    let x = r - (r - l) * at;
-                    let rad = if k == pick { 4.0 } else { 2.5 };
-                    super::ink::circle(window, (x, y), rad, Some(color), None);
-                }
-            },
-        )
-        .h(px(DECK_SPAN - 4.0))
-        .w_full();
+        let span = deck_span(times, pick, p.muted);
         let (body, moving) = Self::deck((this, t), (path, &lead), (rows, pick), items, colors, p);
-        // Named by its slot; one that opens says so.
-        let offset = local_offset();
         let opens = slot.filter(SlotRow::opens);
-        let title = match slot {
-            Some(r) => {
-                let (words, _, span) = slot_words(r.level, r.start, offset);
-                if span.is_empty() {
-                    words
-                } else {
-                    format!("{words} · {span}")
-                }
-            }
-            None => String::new(),
-        };
-        let head = div()
-            .h(px(STACK_HEAD))
-            .flex()
-            .items_center()
-            .gap_2()
-            .px(px(CARD_PAD))
-            .text_xs()
-            .text_color(p.muted)
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .child(title),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .child(format!("{n} commit{}", if n == 1 { "" } else { "s" })),
-            )
-            .when(opens.is_some(), |d| d.child(div().flex_none().child("▸")));
+        let head = deck_head(slot, n, p);
         let (opener, scroller, flip_lead) = (this.clone(), this.clone(), lead.clone());
         let (maxer, max_path) = (this.clone(), path.to_path_buf());
         let open_path = path.to_path_buf();
@@ -2992,6 +2799,158 @@ impl Timelines {
             .child(body)
             .into_any_element();
         (card, moving)
+    }
+
+    /// A deck's picked commit, open: how big a change it is beside the
+    /// stack's biggest, its card's lines and where it is on the web.
+    #[allow(clippy::too_many_arguments)]
+    fn deck_open(
+        t: &Timelines,
+        g: &RepoGraph,
+        row: usize,
+        path: &Path,
+        (n, biggest): (usize, u32),
+        colors: &Colors,
+        p: &Palette,
+    ) -> AnyElement {
+        let c = &g.commits[row];
+        let color = colors.node(g, row);
+        let mut lines = t.short_card(g, row, path, colors, p, 3);
+        if let Some(web) = &g.info.web {
+            let url = format!("{web}/commit/{}", c.id);
+            lines.push(
+                div()
+                    .flex()
+                    .child(
+                        div()
+                            .id(ElementId::Name(format!("deck-web-{}", c.id).into()))
+                            .text_color(colors.trunk)
+                            .cursor_pointer()
+                            .hover(|d| d.underline())
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                cx.open_url(&url);
+                            })
+                            .child(if web.contains("github.com") {
+                                "Open on GitHub ↗"
+                            } else {
+                                "Open in the browser ↗"
+                            }),
+                    )
+                    .into_any_element(),
+            );
+        }
+        // How big a change it is, at a glance: its lines added and
+        // removed as blocks, and its size beside the stack's biggest.
+        let stat = t.stats.get(&c.id).copied();
+        let changed = stat.map_or(0, |s| s.added + s.removed);
+        let share = if biggest > 0 {
+            changed as f32 / biggest as f32
+        } else {
+            0.0
+        };
+        let graphic = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(diff_blocks(stat, 10, 8.0, colors, p))
+                    .child(div().text_xs().text_color(p.muted).child(
+                        stat.map_or_else(String::new, |s| {
+                            format!("{} file{}", s.files, if s.files == 1 { "" } else { "s" })
+                        }),
+                    )),
+            )
+            .when(n > 1, |d| {
+                d.child(
+                    div().h(px(3.0)).w_full().rounded_full().bg(p.hover).child(
+                        div()
+                            .h_full()
+                            .rounded_full()
+                            .bg(color)
+                            .w(gpui::relative(share.clamp(0.02, 1.0))),
+                    ),
+                )
+            });
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .p(px(CARD_PAD))
+            .child(graphic)
+            .children(lines)
+            .into_any_element()
+    }
+
+    /// One of a deck's other commits, as a line: a click picks it.
+    #[allow(clippy::too_many_arguments)]
+    fn deck_line(
+        this: &Entity<Timelines>,
+        t: &Timelines,
+        g: &RepoGraph,
+        row: usize,
+        (k, pick): (usize, usize),
+        lead: &str,
+        unix_now: i64,
+        colors: &Colors,
+        p: &Palette,
+    ) -> AnyElement {
+        let c = &g.commits[row];
+        let color = colors.node(g, row);
+        let picker = this.clone();
+        let lead = lead.to_string();
+        // Set back behind the frame: further in and fainter the
+        // farther it is from it, its words still readable.
+        let far = (k as i64 - pick as i64).unsigned_abs() as f32;
+        let (inset, fade) = ((far * 4.0).min(16.0), (1.0 - 0.18 * far).max(0.35));
+        div()
+            .id(ElementId::Name(format!("deck-line-{}", c.id).into()))
+            .h(px(STACK_LINE))
+            .mx(px(inset))
+            .flex()
+            .items_center()
+            .gap_2()
+            .px(px(CARD_PAD))
+            .rounded_md()
+            .border_1()
+            .border_color(p.border)
+            .bg(p.bg)
+            .opacity(fade)
+            .cursor_pointer()
+            .hover(|d| d.bg(p.hover).opacity(1.0))
+            .child(div().size(px(7.0)).rounded_full().bg(color).flex_none())
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_xs()
+                    .text_color(p.text)
+                    .child(c.subject.clone()),
+            )
+            .child(diff_blocks(t.stats.get(&c.id).copied(), 5, 5.0, colors, p))
+            .child(
+                div()
+                    .flex_none()
+                    .text_xs()
+                    .text_color(p.muted)
+                    .child(crate::history::ago(unix_now, c.time)),
+            )
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                picker.update(cx, |t, cx| {
+                    if !t.chrono_was_drag() {
+                        t.pick(&lead, k, cx);
+                    }
+                });
+            })
+            .into_any_element()
     }
 
     /// A deck: the picked commit open in a frame of fixed height whose top
@@ -3236,4 +3195,82 @@ mod tests {
         assert!((s.time(400.0, x) - 994_000.0).abs() < 1e-3);
         assert!((s.x(400.0, 1_000_000.0) - (400.0 - PAD + 30.0)).abs() < 1e-3);
     }
+}
+
+/// A deck's heading: named by its slot, with how many commits it holds;
+/// one that opens says so.
+fn deck_head(slot: Option<SlotRow>, n: usize, p: &Palette) -> gpui::Div {
+    let offset = local_offset();
+    let opens = slot.filter(SlotRow::opens);
+    let title = match slot {
+        Some(r) => {
+            let (words, _, span) = slot_words(r.level, r.start, offset);
+            if span.is_empty() {
+                words
+            } else {
+                format!("{words} · {span}")
+            }
+        }
+        None => String::new(),
+    };
+    div()
+        .h(px(STACK_HEAD))
+        .flex()
+        .items_center()
+        .gap_2()
+        .px(px(CARD_PAD))
+        .text_xs()
+        .text_color(p.muted)
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .child(title),
+        )
+        .child(
+            div()
+                .flex_none()
+                .child(format!("{n} commit{}", if n == 1 { "" } else { "s" })),
+        )
+        .when(opens.is_some(), |d| d.child(div().flex_none().child("▸")))
+}
+
+/// A deck's line of time: where each of its commits is, between its
+/// oldest and its newest, the picked one lit.
+fn deck_span(times: Vec<(i64, Hsla)>, pick: usize, muted: Hsla) -> AnyElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let (lo, hi) = times
+                .iter()
+                .fold((i64::MAX, i64::MIN), |(lo, hi), &(t, _)| {
+                    (lo.min(t), hi.max(t))
+                });
+            let (l, r) = (
+                f32::from(bounds.left()) + 5.0,
+                f32::from(bounds.right()) - 5.0,
+            );
+            let y = f32::from(bounds.center().y);
+            let s = window.scale_factor();
+            let y = super::ink::pos(s, y, 1.0);
+            super::ink::line(window, (l, y), (r, y), 1.0, muted.opacity(0.35), None);
+            for (k, &(time, color)) in times.iter().enumerate() {
+                let at = if hi > lo {
+                    (hi - time) as f32 / (hi - lo) as f32
+                } else {
+                    0.0
+                };
+                // Newest at the right, as on the timeline.
+                let x = r - (r - l) * at;
+                let rad = if k == pick { 4.0 } else { 2.5 };
+                super::ink::circle(window, (x, y), rad, Some(color), None);
+            }
+        },
+    )
+    .h(px(DECK_SPAN - 4.0))
+    .w_full()
+    .into_any_element()
 }

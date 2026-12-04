@@ -258,7 +258,6 @@ impl WindowScene {
     /// the window that draws it, in the order it is painted. In a flip,
     /// with the sheet, rim and shadow Windows gives its own window.
     /// `hovered` is the title bar button under the mouse.
-    #[allow(clippy::too_many_lines, reason = "split in cleanup step 4")]
     pub(super) fn picture(&self, laid: &Laid, s: f32, hovered: Option<usize>) -> Picture {
         let p = self.p;
         let l = &laid.layout;
@@ -282,8 +281,54 @@ impl WindowScene {
             parts.push(Part::fill(own.clone(), whole, p.bg));
         }
 
-        // The title bar.
-        let cap = &l.caption;
+        self.caption_parts(&l.caption, at, (s, inner), hovered, &mut parts);
+        self.header_parts(laid, s, &mut parts);
+
+        // The table.
+        parts.push(Part::fill(Key::Body, sh(l.table), p.surface));
+        let line = place::px(1.0, s).max(1);
+        for ((cell, r), c) in self.cells.iter().zip(&l.cells).zip(&l.columns) {
+            match (cell, c) {
+                (CellPart::Spine(section, color, _), _) => {
+                    parts.push(
+                        Part::fill(Key::Tint(*section), sh(*r), section_tint(*color)).clipped(),
+                    );
+                    let edge = Rect::new(r.right - line, r.top, r.right, r.bottom);
+                    parts.push(Part::fill(own.clone(), sh(edge), p.border).clipped());
+                }
+                (CellPart::Column(Some(part)), Some(c)) => {
+                    self.column_parts(part, c, l, (at, s), &mut parts);
+                }
+                _ => {}
+            }
+        }
+        Picture {
+            sheet: staged.then(|| Sheet {
+                frame: sh(whole.outset(rim_px)),
+                radius,
+                rim: rim_px,
+                rim_color: rim(self.dark),
+                bg: p.bg,
+                shadow: if shaped { 1.0 } else { 0.0 },
+            }),
+            body: sh(l.table),
+            parts,
+        }
+    }
+
+    /// The title bar: its ground, the button under the mouse lit, its
+    /// icon, title and buttons' glyphs.
+    fn caption_parts(
+        &self,
+        cap: &place::Caption,
+        at: (i32, i32),
+        (s, inner): (f32, f32),
+        hovered: Option<usize>,
+        parts: &mut Vec<Part>,
+    ) {
+        let p = self.p;
+        let own = Key::Own;
+        let sh = |r: Rect| Rect::new(r.left + at.0, r.top + at.1, r.right + at.0, r.bottom + at.1);
         parts.push(
             Part::fill(Key::Caption, sh(cap.rect), title_bar(self.dark))
                 .radii([inner, inner, 0.0, 0.0]),
@@ -329,8 +374,15 @@ impl WindowScene {
             Look::new(TINY, p.text),
         ));
         parts.extend(glyph_parts);
+    }
 
-        // The top bar.
+    /// The top bar: the titles, the health bar and its counts, and the
+    /// buttons.
+    fn header_parts(&self, laid: &Laid, s: f32, parts: &mut Vec<Part>) {
+        let p = self.p;
+        let own = Key::Own;
+        let at = laid.at;
+        let sh = |r: Rect| Rect::new(r.left + at.0, r.top + at.1, r.right + at.0, r.bottom + at.1);
         let h = &l.header;
         parts.push(Part::words(
             Key::Headline,
@@ -400,95 +452,81 @@ impl WindowScene {
             Look::new(SMALL, dim(p.button_text)),
         ));
         parts.push(Part::fill(Key::HeaderLine, sh(h.line), p.border));
+    }
 
-        // The table.
-        parts.push(Part::fill(Key::Body, sh(l.table), p.surface));
+    /// A repo's column: the lines between its rows, its edges, and its
+    /// header's icon and words.
+    fn column_parts(
+        &self,
+        part: &ColumnPart,
+        c: &place::Column,
+        l: &place::Layout,
+        (at, s): ((i32, i32), f32),
+        parts: &mut Vec<Part>,
+    ) {
+        let p = self.p;
+        let own = Key::Own;
         let line = place::px(1.0, s).max(1);
-        for ((cell, r), c) in self.cells.iter().zip(&l.cells).zip(&l.columns) {
-            match (cell, c) {
-                (CellPart::Spine(section, color, _), _) => {
-                    parts.push(
-                        Part::fill(Key::Tint(*section), sh(*r), section_tint(*color)).clipped(),
-                    );
-                    let edge = Rect::new(r.right - line, r.top, r.right, r.bottom);
-                    parts.push(Part::fill(own.clone(), sh(edge), p.border).clipped());
-                }
-                (CellPart::Column(Some(part)), Some(c)) => {
-                    let path = &part.repo.path;
-                    if let Some(ys) = &part.lines {
-                        let tall = c.body.height() as f32 / s;
-                        // Laid out in time, the body is lifted behind its
-                        // header ([`Self::slots`]).
-                        let lift = (c.body.top - l.table.top) as f32 / s * part.time;
-                        let ys: Vec<f32> = ys.iter().map(|y| y - lift).collect();
-                        for y in crate::timeline::row_lines(&ys, tall, s) {
-                            let r = Rect::new(
-                                c.body.left,
-                                c.body.top + y,
-                                c.body.right,
-                                c.body.top + y + line,
-                            );
-                            parts.push(Part::fill(own.clone(), sh(r), p.border).clipped());
-                        }
-                    }
-                    parts.push(Part::fill(own.clone(), sh(c.line), p.border).clipped());
-                    parts.push(Part::fill(own.clone(), sh(c.edge), p.border).clipped());
-                    parts.push(
-                        Part::new(
-                            Key::Icon(path.clone()),
-                            sh(c.icon),
-                            What::Icon {
-                                status: part.repo.clone(),
-                                side: HEAD_ICON,
-                                dot: part.color,
-                                ends: None,
-                            },
-                        )
-                        .clipped(),
-                    );
-                    parts.push(
-                        Part::words(
-                            Key::Name(path.clone()),
-                            sh(c.name),
-                            part.repo.name.clone(),
-                            Look::new(HEAD_NAME, p.text).bold(),
-                        )
-                        .clipped(),
-                    );
-                    parts.push(
-                        Part::words(
-                            Key::Checkout(path.clone()),
-                            sh(c.checkout),
-                            part.checkout.clone(),
-                            Look::new(HEAD_LINE, p.text),
-                        )
-                        .clipped(),
-                    );
-                    parts.push(
-                        Part::words(
-                            Key::Status(path.clone()),
-                            sh(c.status),
-                            part.status.clone(),
-                            Look::new(HEAD_LINE, part.color),
-                        )
-                        .clipped(),
-                    );
-                }
-                _ => {}
+        let sh = |r: Rect| Rect::new(r.left + at.0, r.top + at.1, r.right + at.0, r.bottom + at.1);
+        let path = &part.repo.path;
+        if let Some(ys) = &part.lines {
+            let tall = c.body.height() as f32 / s;
+            // Laid out in time, the body is lifted behind its
+            // header ([`Self::slots`]).
+            let lift = (c.body.top - l.table.top) as f32 / s * part.time;
+            let ys: Vec<f32> = ys.iter().map(|y| y - lift).collect();
+            for y in crate::timeline::row_lines(&ys, tall, s) {
+                let r = Rect::new(
+                    c.body.left,
+                    c.body.top + y,
+                    c.body.right,
+                    c.body.top + y + line,
+                );
+                parts.push(Part::fill(own.clone(), sh(r), p.border).clipped());
             }
         }
-        Picture {
-            sheet: staged.then(|| Sheet {
-                frame: sh(whole.outset(rim_px)),
-                radius,
-                rim: rim_px,
-                rim_color: rim(self.dark),
-                bg: p.bg,
-                shadow: if shaped { 1.0 } else { 0.0 },
-            }),
-            body: sh(l.table),
-            parts,
-        }
+        parts.push(Part::fill(own.clone(), sh(c.line), p.border).clipped());
+        parts.push(Part::fill(own.clone(), sh(c.edge), p.border).clipped());
+        parts.push(
+            Part::new(
+                Key::Icon(path.clone()),
+                sh(c.icon),
+                What::Icon {
+                    status: part.repo.clone(),
+                    side: HEAD_ICON,
+                    dot: part.color,
+                    ends: None,
+                },
+            )
+            .clipped(),
+        );
+        parts.push(
+            Part::words(
+                Key::Name(path.clone()),
+                sh(c.name),
+                part.repo.name.clone(),
+                Look::new(HEAD_NAME, p.text).bold(),
+            )
+            .clipped(),
+        );
+        parts.push(
+            Part::words(
+                Key::Checkout(path.clone()),
+                sh(c.checkout),
+                part.checkout.clone(),
+                Look::new(HEAD_LINE, p.text),
+            )
+            .clipped(),
+        );
+        parts.push(
+            Part::words(
+                Key::Status(path.clone()),
+                sh(c.status),
+                part.status.clone(),
+                Look::new(HEAD_LINE, part.color),
+            )
+            .clipped(),
+        );
     }
 
     /// Where each shown repo's tree is drawn: its column's body, device

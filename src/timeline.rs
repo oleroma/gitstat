@@ -2316,7 +2316,6 @@ struct RulerMarks {
 /// foot, now, the pivot of a zoom from a tree, and beside it, over the
 /// labels, under the layout's buttons, the span in view, a tick's step,
 /// and how many commits it holds.
-#[allow(clippy::too_many_lines, reason = "split in cleanup step 4")]
 fn chrono_ruler(
     bounds: Bounds<Pixels>,
     m: &RulerMarks,
@@ -2324,7 +2323,6 @@ fn chrono_ruler(
     window: &mut Window,
     _cx: &mut App,
 ) {
-    use crate::scene::text::{Align, Look, paint};
     let s = window.scale_factor();
     let left = f32::from(bounds.left());
     let top = f32::from(bounds.top());
@@ -2336,13 +2334,10 @@ fn chrono_ruler(
     let right = left + strip;
     let full = f32::from(bounds.right());
     let scale = &m.scale;
-    // The scale's x is from the trees' left end.
-    let x_of = |time: f64| left + scale.x(strip, time);
     let h = m.height;
     // How far open it is, its lanes and words scaling with it.
     let k = m.t;
     let t = if m.lit { m.t } else { m.t * 0.8 };
-    let dev = |v: f32| (v * s).round() as i32;
     if m.lit {
         // Lit while the mouse is on it: the wheel zooms it.
         window.paint_quad(fill(
@@ -2350,141 +2345,30 @@ fn chrono_ruler(
             colors.ruler.opacity(0.10 * t),
         ));
     }
-    let offset = local_offset();
-    let unit = chrono::unit(scale.spp, 64.0);
-    let from = scale.time(strip, 0.0);
-    let to = scale.time(strip, strip);
+    let r = RulerSpan {
+        s,
+        left,
+        right,
+        top,
+        h,
+        k,
+        strip,
+        scale,
+        offset: local_offset(),
+        unit: chrono::unit(scale.spp, 64.0),
+        from: scale.time(strip, 0.0),
+        to: scale.time(strip, strip),
+    };
     let clip = Bounds::new(bounds.origin, size(px(strip), px(h)));
     window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
         // In time, or side by side in slots, or on the way
         // between: each fades as the other comes.
         let slotted = scale.slotted();
-        let all_t = t;
-        let t = all_t * (1.0 - slotted);
-        // Weekends, while a day is wide enough to see.
-        if scale.spp * 20.0 < 86_400.0 {
-            let shade = colors.ruler.opacity(0.07 * t);
-            let first = (from.floor() as i64 + offset).div_euclid(86_400);
-            let last = (to.ceil() as i64 + offset).div_euclid(86_400);
-            for day in first..=last.min(first + 400) {
-                if !matches!(chrono::weekday(day), 0 | 6) {
-                    continue;
-                }
-                let a = x_of((day * 86_400 - offset) as f64).max(left);
-                let b = x_of(((day + 1) * 86_400 - offset) as f64).min(right);
-                if b > a {
-                    window.paint_quad(fill(
-                        Bounds::new(point(px(a), px(top)), size(px(b - a), px(h))),
-                        shade,
-                    ));
-                }
-            }
-        }
-        let (fine, coarse) = chrono::tiers(unit, from, to, offset);
-        // The coarse tier: a line down the ruler at each, its label beside
-        // it, the one the view starts inside held at the left until the
-        // next one pushes it off.
-        let big = Look::new(11.0, colors.ruler.opacity(t)).bold();
-        let line = colors.ruler.opacity(0.22 * t);
-        let xs: Vec<f32> = coarse.iter().map(|(c, _)| x_of(*c as f64)).collect();
-        for (i, (_, label)) in coarse.iter().enumerate() {
-            let x = ink::pos(s, xs[i], 1.0);
-            if x >= left && x <= right {
-                ink::line(window, (x, top), (x, top + h), 1.0, line, None);
-            }
-            let next = xs.get(i + 1).copied().unwrap_or(f32::INFINITY);
-            let at = (x + 4.0).max(left + 4.0).min(next - 4.0 - 90.0);
-            if at > right || next < left {
-                continue;
-            }
-            paint(
-                window,
-                &label.clone().into(),
-                &big,
-                (dev(at), dev(top + 3.0 * k)),
-                14.0,
-                None,
-                Align::Left,
-            );
-        }
-        // The fine tier.
-        let small = Look::new(10.5, colors.ruler.opacity(0.85 * t));
-        let tick = colors.ruler.opacity(0.5 * t);
-        let foot = top + 30.0 * k;
-        for (time, label) in fine {
-            let x = ink::pos(s, x_of(time as f64), 1.0);
-            if x < left - 60.0 || x > right {
-                continue;
-            }
-            ink::line(window, (x, foot - 4.0), (x, foot), 1.0, tick, None);
-            paint(
-                window,
-                &label.into(),
-                &small,
-                (dev(x + 3.0), dev(top + 17.0 * k)),
-                13.0,
-                None,
-                Align::Left,
-            );
-        }
-        // Where the commits fall: how many in each few px, as bars along
-        // its foot.
-        let bin = 3.0;
-        let n = (strip / bin).ceil().max(1.0) as usize;
-        let mut counts = vec![0u32; n];
-        let lo = m.times.partition_point(|&c| (c as f64) < from);
-        let hi = m.times.partition_point(|&c| (c as f64) <= to);
-        for &c in &m.times[lo..hi] {
-            let x = scale.x(strip, c as f64);
-            if (0.0..strip).contains(&x) {
-                counts[((x / bin) as usize).min(n - 1)] += 1;
-            }
-        }
-        let most = counts.iter().copied().max().unwrap_or(0).max(1) as f32;
-        let band = 11.0 * k;
-        let base = top + h - 2.0 * k;
-        let dots = colors.ruler.opacity(0.55 * t);
-        for (i, &c) in counts.iter().enumerate() {
-            if c == 0 {
-                continue;
-            }
-            // Even one commit shows; many grow on a gentle curve.
-            let tall = (2.0 + (band - 2.0) * ((c as f32).ln_1p() / most.ln_1p())).round();
-            let x = left + i as f32 * bin;
-            window.paint_quad(fill(
-                Bounds::new(point(px(x), px(base - tall)), size(px(bin - 1.0), px(tall))),
-                dots,
-            ));
-        }
-        // Now, when it is in view.
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0.0, |d| d.as_secs_f64());
-        let x = ink::pos(s, x_of(now), 1.0);
-        if x >= left && x <= right {
-            ink::line(
-                window,
-                (x, top),
-                (x, top + h),
-                1.0,
-                colors.unpulled.opacity(0.7 * t),
-                None,
-            );
-        }
-        // The time a zoom from a tree kept put.
-        if let Some((time, left_of)) = m.pivot {
-            let x = ink::pos(s, x_of(time), 1.0);
-            let c = colors.unpushed.opacity(left_of * t);
-            ink::line(window, (x, top), (x, top + h), 1.0, c, None);
-            let tri = 4.0;
-            window.paint_quad(fill(
-                Bounds::new(
-                    point(px(x - tri), px(top + h - 2.0 * tri)),
-                    size(px(2.0 * tri), px(2.0 * tri)),
-                ),
-                c,
-            ));
-        }
+        let in_time = t * (1.0 - slotted);
+        r.weekends(in_time, colors, window);
+        r.tiers(in_time, colors, window);
+        r.density(&m.times, in_time, colors, window);
+        r.now_and_pivot(m.pivot, in_time, colors, window);
         // In slots: a tick at each, what it holds, and where the day (or
         // month, or year) changes, a line and its name, held at the left
         // while its span is in view.
@@ -2492,12 +2376,12 @@ fn chrono_ruler(
             .slots
             .clone()
             .or_else(|| scale.was.as_ref().and_then(|w| w.slots.clone()));
-        let t = all_t * slotted;
-        if let Some(slots) = slots.filter(|_| t > 0.0) {
+        let in_slots = t * slotted;
+        if let Some(slots) = slots.filter(|_| in_slots > 0.0) {
             chrono_lanes(
                 (left, right, top, k),
                 (scale, strip, &slots),
-                (m.hot, m.lit, m.t, t),
+                (m.hot, m.lit, m.t, in_slots),
                 colors,
                 window,
             );
@@ -2512,44 +2396,230 @@ fn chrono_ruler(
         colors.ruler.opacity(0.2 * t),
         None,
     );
-    // Over the labels: what is in view.
     if full - right > 40.0 {
-        let x = ink::pos(s, right, 1.0);
+        r.in_view_words(m, full, t, colors, window);
+    }
+}
+
+/// The time ruler's span, as it is painted: where its trees' part is, how
+/// far open it is, and the time it shows.
+struct RulerSpan<'a> {
+    s: f32,
+    left: f32,
+    right: f32,
+    top: f32,
+    h: f32,
+    k: f32,
+    strip: f32,
+    scale: &'a chrono::Scale,
+    offset: i64,
+    unit: gitstat_core::chrono::Unit,
+    from: f64,
+    to: f64,
+}
+
+impl RulerSpan<'_> {
+    /// The scale's x is from the trees' left end.
+    fn x_of(&self, time: f64) -> f32 {
+        self.left + self.scale.x(self.strip, time)
+    }
+
+    fn dev(&self, v: f32) -> i32 {
+        (v * self.s).round() as i32
+    }
+
+    /// Weekends, while a day is wide enough to see.
+    fn weekends(&self, t: f32, colors: &Colors, window: &mut Window) {
+        if self.scale.spp * 20.0 >= 86_400.0 {
+            return;
+        }
+        let shade = colors.ruler.opacity(0.07 * t);
+        let first = (self.from.floor() as i64 + self.offset).div_euclid(86_400);
+        let last = (self.to.ceil() as i64 + self.offset).div_euclid(86_400);
+        for day in first..=last.min(first + 400) {
+            if !matches!(chrono::weekday(day), 0 | 6) {
+                continue;
+            }
+            let a = self
+                .x_of((day * 86_400 - self.offset) as f64)
+                .max(self.left);
+            let b = self
+                .x_of(((day + 1) * 86_400 - self.offset) as f64)
+                .min(self.right);
+            if b > a {
+                window.paint_quad(fill(
+                    Bounds::new(point(px(a), px(self.top)), size(px(b - a), px(self.h))),
+                    shade,
+                ));
+            }
+        }
+    }
+
+    /// The coarse tier: a line down the ruler at each, its label beside
+    /// it, the one the view starts inside held at the left until the next
+    /// one pushes it off. Then the fine tier's ticks and labels.
+    fn tiers(&self, t: f32, colors: &Colors, window: &mut Window) {
+        use crate::scene::text::{Align, Look, paint};
+        let (s, left, right, top, k) = (self.s, self.left, self.right, self.top, self.k);
+        let (fine, coarse) = chrono::tiers(self.unit, self.from, self.to, self.offset);
+        let big = Look::new(11.0, colors.ruler.opacity(t)).bold();
+        let line = colors.ruler.opacity(0.22 * t);
+        let xs: Vec<f32> = coarse.iter().map(|(c, _)| self.x_of(*c as f64)).collect();
+        for (i, (_, label)) in coarse.iter().enumerate() {
+            let x = ink::pos(s, xs[i], 1.0);
+            if x >= left && x <= right {
+                ink::line(window, (x, top), (x, top + self.h), 1.0, line, None);
+            }
+            let next = xs.get(i + 1).copied().unwrap_or(f32::INFINITY);
+            let at = (x + 4.0).max(left + 4.0).min(next - 4.0 - 90.0);
+            if at > right || next < left {
+                continue;
+            }
+            paint(
+                window,
+                &label.clone().into(),
+                &big,
+                (self.dev(at), self.dev(top + 3.0 * k)),
+                14.0,
+                None,
+                Align::Left,
+            );
+        }
+        let small = Look::new(10.5, colors.ruler.opacity(0.85 * t));
+        let tick = colors.ruler.opacity(0.5 * t);
+        let foot = top + 30.0 * k;
+        for (time, label) in fine {
+            let x = ink::pos(s, self.x_of(time as f64), 1.0);
+            if x < left - 60.0 || x > right {
+                continue;
+            }
+            ink::line(window, (x, foot - 4.0), (x, foot), 1.0, tick, None);
+            paint(
+                window,
+                &label.into(),
+                &small,
+                (self.dev(x + 3.0), self.dev(top + 17.0 * k)),
+                13.0,
+                None,
+                Align::Left,
+            );
+        }
+    }
+
+    /// Where the commits fall: how many in each few px, as bars along its
+    /// foot.
+    fn density(&self, times: &[i64], t: f32, colors: &Colors, window: &mut Window) {
+        let (strip, k) = (self.strip, self.k);
+        let bin = 3.0;
+        let n = (strip / bin).ceil().max(1.0) as usize;
+        let mut counts = vec![0u32; n];
+        let lo = times.partition_point(|&c| (c as f64) < self.from);
+        let hi = times.partition_point(|&c| (c as f64) <= self.to);
+        for &c in &times[lo..hi] {
+            let x = self.scale.x(strip, c as f64);
+            if (0.0..strip).contains(&x) {
+                counts[((x / bin) as usize).min(n - 1)] += 1;
+            }
+        }
+        let most = counts.iter().copied().max().unwrap_or(0).max(1) as f32;
+        let band = 11.0 * k;
+        let base = self.top + self.h - 2.0 * k;
+        let dots = colors.ruler.opacity(0.55 * t);
+        for (i, &c) in counts.iter().enumerate() {
+            if c == 0 {
+                continue;
+            }
+            // Even one commit shows; many grow on a gentle curve.
+            let tall = (2.0 + (band - 2.0) * ((c as f32).ln_1p() / most.ln_1p())).round();
+            let x = self.left + i as f32 * bin;
+            window.paint_quad(fill(
+                Bounds::new(point(px(x), px(base - tall)), size(px(bin - 1.0), px(tall))),
+                dots,
+            ));
+        }
+    }
+
+    /// Now, when it is in view, and the time a zoom from a tree kept put.
+    fn now_and_pivot(
+        &self,
+        pivot: Option<(f64, f32)>,
+        t: f32,
+        colors: &Colors,
+        window: &mut Window,
+    ) {
+        let (s, top, h) = (self.s, self.top, self.h);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0.0, |d| d.as_secs_f64());
+        let x = ink::pos(s, self.x_of(now), 1.0);
+        if x >= self.left && x <= self.right {
+            ink::line(
+                window,
+                (x, top),
+                (x, top + h),
+                1.0,
+                colors.unpulled.opacity(0.7 * t),
+                None,
+            );
+        }
+        if let Some((time, left_of)) = pivot {
+            let x = ink::pos(s, self.x_of(time), 1.0);
+            let c = colors.unpushed.opacity(left_of * t);
+            ink::line(window, (x, top), (x, top + h), 1.0, c, None);
+            let tri = 4.0;
+            window.paint_quad(fill(
+                Bounds::new(
+                    point(px(x - tri), px(top + h - 2.0 * tri)),
+                    size(px(2.0 * tri), px(2.0 * tri)),
+                ),
+                c,
+            ));
+        }
+    }
+
+    /// Over the labels, under the buttons: what is in view. In time, a
+    /// tick's step and how many commits are in view; side by side, how
+    /// many.
+    fn in_view_words(
+        &self,
+        m: &RulerMarks,
+        full: f32,
+        t: f32,
+        colors: &Colors,
+        window: &mut Window,
+    ) {
+        use crate::scene::text::{Align, Look, paint};
+        let (right, top) = (self.right, self.top);
+        let x = ink::pos(self.s, right, 1.0);
         ink::line(
             window,
             (x, top),
-            (x, top + h),
+            (x, top + self.h),
             1.0,
             colors.ruler.opacity(0.2 * t),
             None,
         );
-        let count = m.times.partition_point(|&c| (c as f64) <= to)
-            - m.times.partition_point(|&c| (c as f64) < from);
-        // Under the buttons: in time, a tick's step and how many commits
-        // are in view; side by side, how many.
+        let count = m.times.partition_point(|&c| (c as f64) <= self.to)
+            - m.times.partition_point(|&c| (c as f64) < self.from);
         let commits = format!("{count} commit{}", if count == 1 { "" } else { "s" });
         let line = if m.side {
             commits
         } else {
-            format!("tick: {} · {commits}", chrono::unit_words(unit))
+            format!("tick: {} · {commits}", chrono::unit_words(self.unit))
         };
-        let lines = vec![(
-            chrono::CELL_WORDS,
-            line,
-            Look::new(10.5, colors.ruler.opacity(0.85 * t)),
-        )];
-        let max = dev(full - right - 16.0 - m.cell_in);
-        for (y, text, look) in lines {
-            paint(
-                window,
-                &text.into(),
-                &look,
-                (dev(right + 10.0 + m.cell_in), dev(top + y * k)),
-                14.0,
-                Some(max),
-                Align::Left,
-            );
-        }
+        let max = self.dev(full - right - 16.0 - m.cell_in);
+        paint(
+            window,
+            &line.into(),
+            &Look::new(10.5, colors.ruler.opacity(0.85 * t)),
+            (
+                self.dev(right + 10.0 + m.cell_in),
+                self.dev(top + chrono::CELL_WORDS * self.k),
+            ),
+            14.0,
+            Some(max),
+            Align::Left,
+        );
     }
 }
 
