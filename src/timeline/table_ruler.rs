@@ -447,8 +447,13 @@ impl Timelines {
                         Some((r, true)) if e.click_count == 1 => {
                             t.toggle_stack(Axis::Table, r.level, r.start, cx);
                         }
-                        Some((r, false)) if e.click_count >= 2 => {
+                        Some((r, false)) if e.click_count >= 2 && r.opens() => {
                             t.toggle_stack(Axis::Table, r.level, r.start, cx);
+                        }
+                        // A row with nothing under it folds its open row
+                        // back, on a press.
+                        Some((r, false)) if e.click_count == 1 && !r.opens() => {
+                            t.fold_parent(Axis::Table, r, cx);
                         }
                         _ => {}
                     }

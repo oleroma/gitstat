@@ -2014,7 +2014,11 @@ impl Timelines {
                         }
                         Some((r, false)) if e.click_count == 1 => {
                             cx.stop_propagation();
-                            t.toggle_stack(Axis::Panel, r.level, r.start, cx);
+                            if r.opens() {
+                                t.toggle_stack(Axis::Panel, r.level, r.start, cx);
+                            } else {
+                                t.fold_parent(Axis::Panel, r, cx);
+                            }
                         }
                         _ => {}
                     }
