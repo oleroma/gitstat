@@ -78,5 +78,16 @@ Olex asked for the rest in one branch rather than one per step.
 - Step 6: no churn. The code that was split was tidied where it was rewritten (early returns, fewer
   nested closures); moved code was left as it was. The style rules apply to code as it's next changed.
 
+- Phone app (Olex asked for it on the same branch): detekt 1.23.8 runs in the phone's full check
+  (`phone-gradle detekt :app:lintRelease`) with the same limits as clippy, 200 lines and cognitive
+  complexity 30 (`android/detekt.yml`, those two rules only). Every Kotlin function over them is
+  split: draw code into pen classes over `DrawScope` (`StripPen`, `TreePen`, `RulerPen`), gestures
+  into `ChronoTouch`, big composables into one per part. The app's own lint warnings are fixed
+  (UseKtx, ModifierParameter, ObsoleteSdkInt, UnusedAttribute, DataExtractionRules: nothing goes to a backup
+  or a new phone, as `allowBackup="false"` already said for older Androids); left as they are: GradleDependency
+  (library upgrades, not cleanup), OldTargetApi (a target SDK upgrade), TrustAllX509TrustManager
+  (inside the JGit jar), ScopedStorage (cloning needs all-files access) and ChromeOsAbiSupport (the
+  Rust core is built for arm64 only).
+
 Keep this apart from the git.exe spawning fix (the PC memory leak): that's a bug fix with its own
 test, not a refactor.
