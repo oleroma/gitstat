@@ -486,6 +486,7 @@ struct Ruled<'a> {
 /// coarse mark a line with its words above it (held at the foot while
 /// its span reaches past it), the fine ticks with their words, where the
 /// commits fall, now, and the time the last zoom kept put.
+#[allow(clippy::too_many_lines, reason = "over the limit today; split in cleanup step 4")]
 fn paint_ruler(
     bounds: Bounds<Pixels>,
     small: &Look,

@@ -312,6 +312,7 @@ fn glyph(r: Rect, glyph: &'static str, color: Hsla, font: &'static str, s: f32) 
 }
 
 impl Scene {
+    #[allow(clippy::too_many_lines, reason = "over the limit today; split in cleanup step 4")]
     fn lay(&mut self, window: &mut Window, cx: &mut App) -> Laid {
         let s = window.scale_factor();
         let p = self.p;
@@ -2140,6 +2141,7 @@ fn grown_frame(badge: Rect, corner: Corner, work: Rect, scale: f32, view: Held) 
 /// Idempotent: opens, closes, places, shows or hides the badge to match
 /// the config and the state, grown or not. A window that is no longer
 /// where or as big as it has to be is replaced by one that is.
+#[allow(clippy::too_many_lines, reason = "over the limit today; split in cleanup step 4")]
 pub fn sync(cx: &mut App) {
     let Some(state) = cx.try_global::<Ui>().map(|ui| ui.state.clone()) else {
         return;

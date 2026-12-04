@@ -2701,6 +2701,7 @@ impl Timelines {
     /// the slots under it, right in the timeline. Also whether its deck
     /// glides.
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_lines, reason = "over the limit today; split in cleanup step 4")]
     fn deck_card(
         this: &Entity<Timelines>,
         t: &Timelines,

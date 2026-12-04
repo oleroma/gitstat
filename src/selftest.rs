@@ -130,6 +130,7 @@ async fn shot(out: &std::path::Path, name: &str, rect: Rect, cx: &mut AsyncApp) 
     .await
 }
 
+#[allow(clippy::too_many_lines, clippy::cognitive_complexity, reason = "over the limit today; split in cleanup step 4")]
 async fn run(out: &std::path::Path, report: &mut String, cx: &mut AsyncApp) -> Result<(), String> {
     let gone = |_| "the app went away".to_string();
     // The repos, and a moment for their trees.

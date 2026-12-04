@@ -1242,6 +1242,7 @@ impl Timelines {
     /// window is no bigger than the view, so it says what the mouse rests
     /// on itself, and a click opens the big window through the panel.
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_lines, reason = "over the limit today; split in cleanup step 4")]
     pub fn strip(
         this: &Entity<Timelines>,
         index: usize,
@@ -2906,6 +2907,7 @@ struct RulerMarks {
 /// foot, now, the pivot of a zoom from a tree, and beside it, over the
 /// labels, under the layout's buttons, the span in view, a tick's step,
 /// and how many commits it holds.
+#[allow(clippy::too_many_lines, reason = "over the limit today; split in cleanup step 4")]
 fn chrono_ruler(
     bounds: Bounds<Pixels>,
     m: &RulerMarks,

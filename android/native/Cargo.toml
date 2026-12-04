@@ -6,6 +6,9 @@ description = "The phone app's native library: gitstat-core's tree layout behind
 license = "MIT"
 publish = false
 
+[lints]
+workspace = true
+
 [lib]
 crate-type = ["cdylib"]
 
