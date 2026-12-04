@@ -258,9 +258,9 @@ impl Timelines {
                     if max < 0.5 {
                         return;
                     }
-                    let above = (scroll / super::FADE).clamp(0.0, 1.0);
-                    let below = ((max - scroll) / super::FADE).clamp(0.0, 1.0);
-                    super::fade_ends(bounds, surface, (above, below), true, window);
+                    let above = (scroll / super::super::FADE).clamp(0.0, 1.0);
+                    let below = ((max - scroll) / super::super::FADE).clamp(0.0, 1.0);
+                    super::super::fade_ends(bounds, surface, (above, below), true, window);
                 },
             )
             .absolute()
@@ -835,8 +835,8 @@ pub(super) fn deck_span(times: Vec<(i64, Hsla)>, pick: usize, muted: Hsla) -> An
             );
             let y = f32::from(bounds.center().y);
             let s = window.scale_factor();
-            let y = super::ink::pos(s, y, 1.0);
-            super::ink::line(window, (l, y), (r, y), 1.0, muted.opacity(0.35), None);
+            let y = super::super::ink::pos(s, y, 1.0);
+            super::super::ink::line(window, (l, y), (r, y), 1.0, muted.opacity(0.35), None);
             for (k, &(time, color)) in times.iter().enumerate() {
                 let at = if hi > lo {
                     (hi - time) as f32 / (hi - lo) as f32
@@ -846,7 +846,7 @@ pub(super) fn deck_span(times: Vec<(i64, Hsla)>, pick: usize, muted: Hsla) -> An
                 // Newest at the right, as on the timeline.
                 let x = r - (r - l) * at;
                 let rad = if k == pick { 4.0 } else { 2.5 };
-                super::ink::circle(window, (x, y), rad, Some(color), None);
+                super::super::ink::circle(window, (x, y), rad, Some(color), None);
             }
         },
     )

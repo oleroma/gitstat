@@ -407,7 +407,7 @@ impl Timelines {
             // buttons alone.
             let by = match a {
                 Axis::Panel => notches * STEP * 3.0,
-                Axis::Table => -notches * super::column::ROW,
+                Axis::Table => -notches * super::super::column::ROW,
             };
             self.pan_by(a, by, cx);
             return;

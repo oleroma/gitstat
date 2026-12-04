@@ -275,7 +275,7 @@ impl ColumnGeo {
     /// The work-in-progress dot's centre, and the ends of the dashed
     /// noodle that joins it to HEAD (at HEAD, at the dot) when there is a
     /// HEAD commit. `r` is the dot's radius.
-    pub(crate) fn wip(&self, g: &RepoGraph, r: f32) -> super::Wip {
+    pub(crate) fn wip(&self, g: &RepoGraph, r: f32) -> super::super::Wip {
         let c = (
             ink::pos(self.s, self.o.0 + self.geo.x(self.geo.wip_lane), STROKE),
             ink::pos(self.s, self.o.1 + self.geo.y(self.geo.wip_pos), STROKE),

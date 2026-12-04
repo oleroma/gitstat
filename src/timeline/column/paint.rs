@@ -87,13 +87,13 @@ pub(super) fn column_ends(span: Option<(f32, bool)>, first_top: f32, surface: Hs
             }
             let top = f32::from(seen.top() - bounds.top());
             let h = f32::from(seen.bottom() - bounds.top());
-            let above = ((top - first_top) / super::FADE).clamp(0.0, 1.0);
+            let above = ((top - first_top) / super::super::FADE).clamp(0.0, 1.0);
             let below = if end {
-                ((bottom - h) / super::FADE).clamp(0.0, 1.0)
+                ((bottom - h) / super::super::FADE).clamp(0.0, 1.0)
             } else {
                 1.0
             };
-            super::fade_ends(seen, surface, (above, below), true, window);
+            super::super::fade_ends(seen, surface, (above, below), true, window);
         },
     )
     .absolute()

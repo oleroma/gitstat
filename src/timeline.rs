@@ -26,7 +26,7 @@ mod turn;
 use card::{BODY_LINE_CHARS, BODY_LINES, message_parts};
 pub use chrono::Axis;
 pub use column::{COLUMN_WIDTH, row_lines};
-use paint::{fade, fade_ends, paint_strip, paint_strip_tree, row_x, scroll_max, strip_hidden};
+use paint::{fade, fade_ends, paint_strip, paint_strip_tree, scroll_max, strip_hidden};
 use ruler::{chrono_stems, segmented};
 pub use turn::{Turning, paint_turning, turned};
 

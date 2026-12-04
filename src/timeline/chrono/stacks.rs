@@ -53,7 +53,7 @@ impl Timelines {
             600.0
         };
         let room = (len - 2.0 * PAD).max(STEP);
-        let fit = ((room / super::column::ROW) as usize).max(2);
+        let fit = ((room / super::super::column::ROW) as usize).max(2);
         let mut top = None::<i64>;
         let mut spps: Vec<f32> = Vec::new();
         for (_, g) in self.ruled(Axis::Table) {

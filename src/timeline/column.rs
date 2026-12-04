@@ -27,8 +27,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 mod paint;
 use paint::{
-    ColumnPaint, column_ends, column_health_body, column_wheel, paint_column, reading, row_at,
-    row_bottoms,
+    ColumnPaint, column_ends, column_health_body, column_wheel, paint_column, reading, row_bottoms,
 };
 mod geometry;
 pub(crate) use geometry::ColumnGeo;
