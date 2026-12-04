@@ -709,7 +709,7 @@ fn views(cfg: &Config, p: &Palette) -> Vec<AnyElement> {
     ]
 }
 
-#[allow(clippy::too_many_lines, reason = "over the limit today; split in cleanup step 4")]
+#[allow(clippy::too_many_lines, reason = "split in cleanup step 4")]
 fn badges(cfg: &Config, p: &Palette) -> Vec<AnyElement> {
     let mut numbers: Vec<AnyElement> = BADGE_NUMBERS
         .iter()
@@ -1706,7 +1706,7 @@ fn categories_page(
     out
 }
 
-#[allow(clippy::too_many_lines, reason = "over the limit today; split in cleanup step 4")]
+#[allow(clippy::too_many_lines, reason = "split in cleanup step 4")]
 fn category_card(
     cfg: &Config,
     i: usize,

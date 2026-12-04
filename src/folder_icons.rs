@@ -1191,7 +1191,7 @@ mod shell {
         /// The Windows CI round trip: apply leaves the repo clean and the
         /// folder customised, revert restores both.
         #[test]
-        #[allow(clippy::cognitive_complexity, reason = "over the limit today; split in cleanup step 4")]
+        #[allow(clippy::cognitive_complexity, reason = "split in cleanup step 4")]
         fn apply_then_revert() {
             let root = std::env::temp_dir().join(format!("gitstat-icons-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&root);
