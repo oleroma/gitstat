@@ -5,12 +5,13 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.RectF
-import android.net.Uri
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.graphics.createBitmap
+import androidx.core.net.toUri
 import androidx.glance.GlanceModifier
 import androidx.glance.Image
 import androidx.glance.ImageProvider
@@ -79,7 +80,7 @@ private class HealthInks(dark: Boolean) {
 private class WidgetPx(val widthDp: Float, val density: Float)
 
 /** Opens [url] in the browser. */
-private fun open(url: String) = actionStartActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+private fun open(url: String) = actionStartActivity(Intent(Intent.ACTION_VIEW, url.toUri()))
 
 /** The open pull requests: a tap opens one on GitHub. */
 private fun LazyListScope.prItems(h: RepoHealth, ink: HealthInks) {
@@ -213,7 +214,7 @@ private fun Line(words: String, indent: Boolean = false) {
 
 /** The fates side by side in one rounded bar: each (count, colour), in order. */
 private fun fateBitmap(parts: List<Pair<Int, Int>>, w: Int, h: Int, radius: Float): Bitmap {
-    val bmp = Bitmap.createBitmap(w.coerceAtLeast(1), h.coerceAtLeast(1), Bitmap.Config.ARGB_8888)
+    val bmp = createBitmap(w.coerceAtLeast(1), h.coerceAtLeast(1))
     val c = Canvas(bmp)
     val total = parts.sumOf { it.first }.coerceAtLeast(1)
     val clip = android.graphics.Path().apply { addRoundRect(RectF(0f, 0f, w.toFloat(), h.toFloat()), radius, radius, android.graphics.Path.Direction.CW) }
@@ -232,7 +233,7 @@ private fun fateBitmap(parts: List<Pair<Int, Int>>, w: Int, h: Int, radius: Floa
 
 /** A bar per day, oldest at the left, as the PC's activity chart. */
 private fun activityBitmap(days: IntArray, bar: Int, empty: Int, w: Int, h: Int, density: Float): Bitmap {
-    val bmp = Bitmap.createBitmap(w.coerceAtLeast(1), h.coerceAtLeast(1), Bitmap.Config.ARGB_8888)
+    val bmp = createBitmap(w.coerceAtLeast(1), h.coerceAtLeast(1))
     val c = Canvas(bmp)
     val most = (days.maxOrNull() ?: 0).coerceAtLeast(1)
     val gap = 2f * density

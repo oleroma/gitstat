@@ -53,6 +53,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 import gitstat.core.Ink
 import gitstat.core.Repo
@@ -146,115 +147,7 @@ fun RowsView(
         // The time ruler every open row shares, held at the top while any row is open.
         stickyHeader(key = "ruler") { RulerBar(chrono, stripW) }
         items(repos, key = { it.slug }) { repo ->
-            // As on the PC's panel: the tree on the left running back into history, the
-            // newest commit next to the repo's icon and name on the right, icons in a column.
-            val lit = repo.slug == highlight
-            val tree = trees.getValue(repo.slug)
-            // One scroller per row: the tree running back into history on the left, the
-            // newest commit next to the repo's icon and name, and past them its info. It rests
-            // with the name at the right edge; pushed past the newest commit, it snaps with the
-            // icon at the left edge and the info filling the rest of the screen.
-            BoxWithConstraints(
-                Modifier.fillMaxWidth()
-                    .background(if (lit) c.of(repo.health).copy(alpha = 0.14f) else Color.Transparent),
-            ) {
-                val w = maxWidth
-                val view = (w - NAME_W - GAP - EDGE).coerceAtLeast(0.dp)
-                // Opened into its chronology, the strip is the view's width and pans in time instead.
-                val timed = chrono.rows.containsKey(repo.slug)
-                val treeW = if (timed) view else maxOf(view, STEP * (tree.rows + 1))
-                val infoW = (w - NAME_W - EDGE).coerceAtLeast(0.dp)
-                val density = LocalDensity.current
-                // The strip scrolls from its right end, the info panel's: so older history read
-                // onto its left end lengthens it without moving what's on screen. At rest the
-                // name sits at the screen's right edge margin; with the info in view, the icon at its left.
-                val infoPx = with(density) { infoW.roundToPx() }
-                val edgePx = with(density) { EDGE.roundToPx() }
-                val rest = infoPx - edgePx
-                val info = (with(density) { NAME_W.roundToPx() } + infoPx + edgePx - constraints.maxWidth).coerceAtLeast(0)
-                val scroll = remember(rest, info) { ScrollState(rest) }
-                val fling = peekFling(scroll, rest, info, historyBelow = false)
-                val context = androidx.compose.ui.platform.LocalContext.current
-                val ahead = with(density) { MORE_AHEAD.roundToPx() }
-                LaunchedEffect(repo.slug, timed) {
-                    if (!timed) {
-                        androidx.compose.runtime.snapshotFlow { scroll.maxValue - scroll.value < ahead }
-                            .collect { near -> if (near) Hub.more(context, repo.slug) }
-                    }
-                }
-                LaunchedEffect(scroll.isScrollInProgress) { if (scroll.isScrollInProgress) onHighlight(repo.slug) }
-                // Opens its chronology: from where the strip rests, as the PC's panel glides home first.
-                val openChrono: (String?) -> Unit = { id ->
-                    onHighlight(repo.slug)
-                    scope.launch {
-                        if (scroll.value != rest) scroll.animateScrollTo(rest)
-                        if (id != null) chrono.chosen = id
-                        chrono.toggle(repo.slug, open = true)
-                    }
-                }
-                // The repo's icon, name and state, beside its newest commit.
-                val label: @Composable () -> Unit = {
-                Column(
-                    Modifier.width(NAME_W)
-                        .height(STRIP_H)
-                        .combinedClickable(onLongClick = { onMenu(repo) }) { onRepo(repo) }
-                        .padding(vertical = 6.dp),
-                    verticalArrangement = Arrangement.Center,
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        RepoMark(repo, 20.dp)
-                        Spacer(Modifier.width(6.dp))
-                        Text(
-                            repo.name,
-                            color = c.text,
-                            fontSize = 14.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f, fill = false),
-                        )
-                    }
-                    val n = repo.hanging.size
-                    // Cloned on the phone, its local state, as the PC's panel shows; else its branches.
-                    val (local, cloning) = rememberLocal(repo.slug)
-                    Text(
-                        when {
-                            cloning -> "cloning…"
-                            local != null -> local.line()
-                            repo.problem != null -> "couldn't read"
-                            n > 0 -> "$n not merged"
-                            else -> "all merged"
-                        },
-                        color = if (local != null && !cloning) toneColor(local.tone) else if (n > 0) c.red else c.muted,
-                        overflow = TextOverflow.Ellipsis,
-                        fontSize = 11.sp,
-                        maxLines = 1,
-                        // Under the name, past the icon.
-                        modifier = Modifier.padding(start = 26.dp),
-                    )
-                }
-                }
-                if (timed) {
-                    // Open, the strip runs the whole width and pans in time; the name rides just
-                    // past the newest commit, so it always marks where the timeline begins.
-                    ChronoStrip(repo, tree, chrono, treeW, w, STEP, STRIP_H, STRIP_LANES, STRIP_LANE, STRIP_DOT, GAP, label)
-                } else {
-                    Row(
-                        Modifier.horizontalScroll(scroll, flingBehavior = fling, reverseScrolling = true),
-                        verticalAlignment = Alignment.Top,
-                    ) {
-                        StripCanvas(repo, tree, treeW) { openChrono(it.commit.id) }
-                        Spacer(Modifier.width(GAP))
-                        label()
-                        RepoFacts(
-                            repo,
-                            snap.login,
-                            compact = true,
-                            // Starts past the screen's edge margin, so none of it shows while the row rests.
-                            modifier = Modifier.width(infoW).padding(start = EDGE + 8.dp, end = EDGE),
-                        )
-                    }
-                }
-            }
+            RepoRow(repo, trees.getValue(repo.slug), repo.slug == highlight, snap.login, chrono, scope, onHighlight, onRepo, onMenu)
             Box(Modifier.fillMaxWidth().padding(end = 12.dp).height(1.dp).background(c.border))
         }
         // The open pull requests under the repos, most pressing first, as on the PC's panel.
@@ -265,6 +158,138 @@ fun RowsView(
     }
     // An open stack, over the whole list.
     StackView(chrono, trees, screenW)
+    }
+}
+
+/**
+ * One repo's row of the horizontal view: its tree as a strip that scrolls through its history
+ * and, pushed past the newest commit, its info; or, opened, its chronology. [lit] tints it.
+ */
+@Composable
+private fun RepoRow(
+    repo: Repo,
+    tree: Tree,
+    lit: Boolean,
+    login: String,
+    chrono: ChronoState,
+    scope: CoroutineScope,
+    onHighlight: (String) -> Unit,
+    onRepo: (Repo) -> Unit,
+    onMenu: (Repo) -> Unit,
+) {
+    val c = LocalColors.current
+    // As on the PC's panel: the tree on the left running back into history, the
+    // newest commit next to the repo's icon and name on the right, icons in a column.
+    // One scroller per row: the tree running back into history on the left, the
+    // newest commit next to the repo's icon and name, and past them its info. It rests
+    // with the name at the right edge; pushed past the newest commit, it snaps with the
+    // icon at the left edge and the info filling the rest of the screen.
+    BoxWithConstraints(
+        Modifier.fillMaxWidth()
+            .background(if (lit) c.of(repo.health).copy(alpha = 0.14f) else Color.Transparent),
+    ) {
+        val w = maxWidth
+        val view = (w - NAME_W - GAP - EDGE).coerceAtLeast(0.dp)
+        // Opened into its chronology, the strip is the view's width and pans in time instead.
+        val timed = chrono.rows.containsKey(repo.slug)
+        val treeW = if (timed) view else maxOf(view, STEP * (tree.rows + 1))
+        val infoW = (w - NAME_W - EDGE).coerceAtLeast(0.dp)
+        val density = LocalDensity.current
+        // The strip scrolls from its right end, the info panel's: so older history read
+        // onto its left end lengthens it without moving what's on screen. At rest the
+        // name sits at the screen's right edge margin; with the info in view, the icon at its left.
+        val infoPx = with(density) { infoW.roundToPx() }
+        val edgePx = with(density) { EDGE.roundToPx() }
+        val rest = infoPx - edgePx
+        val info = (with(density) { NAME_W.roundToPx() } + infoPx + edgePx - constraints.maxWidth).coerceAtLeast(0)
+        val scroll = remember(rest, info) { ScrollState(rest) }
+        val fling = peekFling(scroll, rest, info, historyBelow = false)
+        val context = androidx.compose.ui.platform.LocalContext.current
+        val ahead = with(density) { MORE_AHEAD.roundToPx() }
+        LaunchedEffect(repo.slug, timed) {
+            if (!timed) {
+                androidx.compose.runtime.snapshotFlow { scroll.maxValue - scroll.value < ahead }
+                    .collect { near -> if (near) Hub.more(context, repo.slug) }
+            }
+        }
+        LaunchedEffect(scroll.isScrollInProgress) { if (scroll.isScrollInProgress) onHighlight(repo.slug) }
+        // Opens its chronology: from where the strip rests, as the PC's panel glides home first.
+        val openChrono: (String?) -> Unit = { id ->
+            onHighlight(repo.slug)
+            scope.launch {
+                if (scroll.value != rest) scroll.animateScrollTo(rest)
+                if (id != null) chrono.chosen = id
+                chrono.toggle(repo.slug, open = true)
+            }
+        }
+        // The repo's icon, name and state, beside its newest commit.
+        val label: @Composable () -> Unit = { RepoLabel(repo, onRepo, onMenu) }
+        if (timed) {
+            // Open, the strip runs the whole width and pans in time; the name rides just
+            // past the newest commit, so it always marks where the timeline begins.
+            ChronoStrip(repo, tree, chrono, treeW, w, STEP, STRIP_H, STRIP_LANES, STRIP_LANE, STRIP_DOT, GAP, label)
+        } else {
+            Row(
+                Modifier.horizontalScroll(scroll, flingBehavior = fling, reverseScrolling = true),
+                verticalAlignment = Alignment.Top,
+            ) {
+                StripCanvas(repo, tree, treeW) { openChrono(it.commit.id) }
+                Spacer(Modifier.width(GAP))
+                label()
+                RepoFacts(
+                    repo,
+                    login,
+                    compact = true,
+                    // Starts past the screen's edge margin, so none of it shows while the row rests.
+                    modifier = Modifier.width(infoW).padding(start = EDGE + 8.dp, end = EDGE),
+                )
+            }
+        }
+    }
+}
+
+/** A repo's icon, name and state, beside its newest commit: a tap opens its page, a long press its menu. */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun RepoLabel(repo: Repo, onRepo: (Repo) -> Unit, onMenu: (Repo) -> Unit) {
+    val c = LocalColors.current
+    Column(
+        Modifier.width(NAME_W)
+            .height(STRIP_H)
+            .combinedClickable(onLongClick = { onMenu(repo) }) { onRepo(repo) }
+            .padding(vertical = 6.dp),
+        verticalArrangement = Arrangement.Center,
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            RepoMark(repo, 20.dp)
+            Spacer(Modifier.width(6.dp))
+            Text(
+                repo.name,
+                color = c.text,
+                fontSize = 14.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false),
+            )
+        }
+        val n = repo.hanging.size
+        // Cloned on the phone, its local state, as the PC's panel shows; else its branches.
+        val (local, cloning) = rememberLocal(repo.slug)
+        Text(
+            when {
+                cloning -> "cloning…"
+                local != null -> local.line()
+                repo.problem != null -> "couldn't read"
+                n > 0 -> "$n not merged"
+                else -> "all merged"
+            },
+            color = if (local != null && !cloning) toneColor(local.tone) else if (n > 0) c.red else c.muted,
+            overflow = TextOverflow.Ellipsis,
+            fontSize = 11.sp,
+            maxLines = 1,
+            // Under the name, past the icon.
+            modifier = Modifier.padding(start = 26.dp),
+        )
     }
 }
 
