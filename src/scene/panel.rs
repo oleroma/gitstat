@@ -187,7 +187,7 @@ pub struct Layout {
 }
 
 /// Lays the panel out.
-#[allow(clippy::too_many_lines, reason = "over the limit today; split in cleanup step 4")]
+#[allow(clippy::too_many_lines, reason = "split in cleanup step 4")]
 pub fn layout(spec: &Spec) -> Layout {
     let s = if spec.scale.is_finite() && spec.scale > 0.0 {
         spec.scale

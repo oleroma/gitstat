@@ -359,7 +359,7 @@ impl Timelines {
     /// says, and its tree under it. Without `tree` the body draws its
     /// rows' lines and words alone, for the flip, which draws the tree.
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_lines, reason = "over the limit today; split in cleanup step 4")]
+    #[allow(clippy::too_many_lines, reason = "split in cleanup step 4")]
     pub fn column(
         this: &Entity<Timelines>,
         index: usize,
