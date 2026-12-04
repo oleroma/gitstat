@@ -83,11 +83,12 @@ Olex asked for the rest in one branch rather than one per step.
   complexity 30 (`android/detekt.yml`, those two rules only). Every Kotlin function over them is
   split: draw code into pen classes over `DrawScope` (`StripPen`, `TreePen`, `RulerPen`), gestures
   into `ChronoTouch`, big composables into one per part. The app's own lint warnings are fixed
-  (UseKtx, ModifierParameter, ObsoleteSdkInt, UnusedAttribute, DataExtractionRules: nothing goes to a backup
+  (UseKtx, ModifierParameter, UnusedAttribute, DataExtractionRules: nothing goes to a backup
   or a new phone, as `allowBackup="false"` already said for older Androids); left as they are: GradleDependency
   (library upgrades, not cleanup), OldTargetApi (a target SDK upgrade), TrustAllX509TrustManager
   (inside the JGit jar), ScopedStorage (cloning needs all-files access) and ChromeOsAbiSupport (the
-  Rust core is built for arm64 only).
+  Rust core is built for arm64 only). ObsoleteSdkInt stays too: without its `-v26`, the launcher icon
+  folder (`mipmap-anydpi-v26`) broke the PC's resource linking.
 
 Keep this apart from the git.exe spawning fix (the PC memory leak): that's a bug fix with its own
 test, not a refactor.
