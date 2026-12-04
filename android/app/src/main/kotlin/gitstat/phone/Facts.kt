@@ -19,6 +19,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import gitstat.core.Checks
@@ -35,74 +36,95 @@ fun RepoFacts(repo: Repo, login: String, compact: Boolean, modifier: Modifier = 
     val size = if (compact) 11.sp else 13.sp
     val hanging = repo.hanging
     Column(modifier, verticalArrangement = Arrangement.spacedBy(if (compact) 1.dp else 3.dp)) {
-        if (!compact) {
-            val tags = listOfNotNull(
-                if (repo.private) "private" else "public",
-                if (repo.fork) "fork" else null,
-            )
-            Text(
-                (if (repo.owner != login) repo.slug else repo.name) + " · " + tags.joinToString(" · "),
-                color = c.text,
-                fontWeight = FontWeight.SemiBold,
-                fontSize = 15.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
-        val state = listOfNotNull(
-            when {
-                repo.problem != null -> "couldn't read"
-                hanging.isNotEmpty() -> "${branchCount(hanging.size)} not merged"
-                else -> "all merged into ${repo.defaultBranch}"
-            },
-            when (repo.checksState) {
-                Checks.PASSING -> "checks ✓"
-                Checks.FAILING -> "checks ✗"
-                Checks.PENDING -> "checks running"
-                Checks.NONE -> null
-            },
-        )
+        if (!compact) FactsTitle(repo, login)
         Text(
-            state.joinToString(" · "),
+            stateWords(repo).joinToString(" · "),
             color = if (hanging.isNotEmpty() || repo.checksState == Checks.FAILING) c.red else c.green,
             fontSize = size,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
-        val others = (repo.branchCount - 1).coerceAtLeast(repo.branches.size)
-        val counts = listOfNotNull(
-            repo.defaultBranch,
-            if (others == 1) "1 other branch" else "$others other branches",
-            when (repo.openPrs.size) { 0 -> "no open PRs"; 1 -> "1 open PR"; else -> "${repo.openPrs.size} open PRs" },
-            ago(repo.pushedAt).takeIf { it.isNotEmpty() }?.let { "pushed $it" },
-        )
-        Text(counts.joinToString(" · "), color = c.muted, fontSize = size, maxLines = if (compact) 1 else 2, overflow = TextOverflow.Ellipsis)
+        Text(countWords(repo).joinToString(" · "), color = c.muted, fontSize = size, maxLines = if (compact) 1 else 2, overflow = TextOverflow.Ellipsis)
         if (compact) {
             if (hanging.isNotEmpty()) {
                 Text(hanging.joinToString(", ") { it.name }, color = c.red, fontSize = size, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         } else {
-            repo.problem?.let { Text(it, color = c.amber, fontSize = size) }
-            for (b in hanging.take(8)) {
-                Text(
-                    "• ${b.name}  +${b.notInMain}" + (b.pr?.let { "  #${it.number}" } ?: ""),
-                    color = c.red,
-                    fontSize = size,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            if (hanging.size > 8) Text("and ${hanging.size - 8} more", color = c.muted, fontSize = size)
-            for (pr in repo.openPrs.take(5)) {
-                Text(
-                    "#${pr.number} ${pr.title}" + if (pr.draft) " (draft)" else "",
-                    color = c.text,
-                    fontSize = size,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
+            FactsDetails(repo, size)
         }
+    }
+}
+
+/** The info panel's title: the repo's name (with its owner when not the account's) and whether it's private or a fork. */
+@Composable
+private fun FactsTitle(repo: Repo, login: String) {
+    val tags = listOfNotNull(
+        if (repo.private) "private" else "public",
+        if (repo.fork) "fork" else null,
+    )
+    Text(
+        (if (repo.owner != login) repo.slug else repo.name) + " · " + tags.joinToString(" · "),
+        color = LocalColors.current.text,
+        fontWeight = FontWeight.SemiBold,
+        fontSize = 15.sp,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+    )
+}
+
+/** How [repo] stands, in words: merged or not, and its checks. */
+private fun stateWords(repo: Repo): List<String> {
+    val hanging = repo.hanging
+    return listOfNotNull(
+        when {
+            repo.problem != null -> "couldn't read"
+            hanging.isNotEmpty() -> "${branchCount(hanging.size)} not merged"
+            else -> "all merged into ${repo.defaultBranch}"
+        },
+        when (repo.checksState) {
+            Checks.PASSING -> "checks ✓"
+            Checks.FAILING -> "checks ✗"
+            Checks.PENDING -> "checks running"
+            Checks.NONE -> null
+        },
+    )
+}
+
+/** [repo]'s counts, in words: its default branch, other branches, open PRs and last push. */
+private fun countWords(repo: Repo): List<String> {
+    val others = (repo.branchCount - 1).coerceAtLeast(repo.branches.size)
+    return listOfNotNull(
+        repo.defaultBranch,
+        if (others == 1) "1 other branch" else "$others other branches",
+        when (repo.openPrs.size) { 0 -> "no open PRs"; 1 -> "1 open PR"; else -> "${repo.openPrs.size} open PRs" },
+        ago(repo.pushedAt).takeIf { it.isNotEmpty() }?.let { "pushed $it" },
+    )
+}
+
+/** The full panel's details: why it couldn't be read, the branches not merged, and the open PRs. */
+@Composable
+private fun FactsDetails(repo: Repo, size: TextUnit) {
+    val c = LocalColors.current
+    val hanging = repo.hanging
+    repo.problem?.let { Text(it, color = c.amber, fontSize = size) }
+    for (b in hanging.take(8)) {
+        Text(
+            "• ${b.name}  +${b.notInMain}" + (b.pr?.let { "  #${it.number}" } ?: ""),
+            color = c.red,
+            fontSize = size,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+    if (hanging.size > 8) Text("and ${hanging.size - 8} more", color = c.muted, fontSize = size)
+    for (pr in repo.openPrs.take(5)) {
+        Text(
+            "#${pr.number} ${pr.title}" + if (pr.draft) " (draft)" else "",
+            color = c.text,
+            fontSize = size,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
 }
 
