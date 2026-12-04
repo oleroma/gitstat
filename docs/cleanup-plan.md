@@ -20,12 +20,20 @@ pass before and after. Show Olex each step's plan before starting it, and tick s
 - Cloud run (Linux, 2026-12-04): `cargo test --locked` passes, 298 tests. On Linux most of the app
   (the Windows-only parts) isn't compiled, so `cargo clippy -D warnings` fails there on dead code
   that Windows uses. That's expected; the real clippy run is the PC's full-check.
-- Not run: the Windows build, clippy on Windows, the phone app's Gradle lint and tests. Run them on the PC first.
+- PC baseline (Windows, main at 5992d0b, 2026-12-04): quick-test and full-check both pass.
+  - `cargo test --locked`: 276 app tests, 1 self-test (skipped without `GITSTAT_SELF_TEST`), 45
+    core tests; none fail. Phone `:core:test` passes (Gradle reused its last run).
+  - `cargo clippy --all-targets -D warnings`: clean.
+  - Phone `:app:lintRelease`: 0 errors, 26 warnings (UseKtx 8, GradleDependency 7, UnusedAttribute 2,
+    ObsoleteSdkInt 2, TrustAllX509TrustManager 2 inside the JGit jar, one each of ModifierParameter
+    `Cards.kt:63`, ScopedStorage, OldTargetApi, DataExtractionRules, ChromeOsAbiSupport).
+  - Not failing, noted: `proc-macro-error2` 2.0.1 has a Rust future-incompatibility warning; Gradle
+    warns the Kotlin plugin loads in both `:app` and `:core`.
 
 ## Plan
 1. ✅ **Stray files.** `git rm --cached tools/__pycache__/flip-check.cpython-313.pyc`, add
    `__pycache__/` to `.gitignore`. Check `git ls-files` for any other build output or scratch files.
-2. **Baseline.** Run quick-test and full-check on the PC on main (exe and apk parts) and note the
+2. ✅ **Baseline.** Run quick-test and full-check on the PC on main (exe and apk parts) and note the
    result, so later steps can show nothing broke.
 3. **Complexity limits in full-check** (a hook change: Olex tests it himself). full-check already
    runs `cargo clippy --all-targets -D warnings`: turn on `cognitive_complexity` and
