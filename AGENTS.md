@@ -48,7 +48,7 @@ When Olex says "sup", reply with one line per piece of current work, the ones th
 
 ## Agent instruction files
 - These shared rules sit at the top of every repo's `AGENTS.md`, between the "shared rules" markers, with `.agents/` and the shared workflows. Their master copy is in the Pipeline project's `rules/`, kept by the "rulesetter" thread, which applies it to every repo. Before any change to them, show Olex the exact change and wait for his OK, even when he asked for it. Once he approves, a change to `AGENTS.md` alone goes straight to `main` with git; one that also touches `.agents/` or workflows goes on a feature branch for him to test. Then the rulesetter applies it everywhere.
-- So that every session has the latest rules, project memory keeps an exact copy of this repo's `AGENTS.md` in files `rules-1` to `rules-N`, and the first line of the memory index says "Read rules-1 to rules-N before any work." At the start of every session, run `bash .agents/agent-rules <commit in rules-1>`; when it writes a new copy, replace the rules files with its files, adding only each memory file's header, and fix N. When `agent-merge` prints a `rules-changed` line, post its ❓ line with one line on what changed, and run `agent-rules` only when Olex says yes. Keep no other rules in memory or project instructions. A coordinator passes Olex's words on by attaching his message, not by rewording it.
+- Every session gets these rules from the repo's `CLAUDE.md`, which loads `AGENTS.md`; a PC session started above the repos (such as in `D:\dev`) gets them from the start-of-session hook in Olex's user settings. Keep no copy of them in memory or project instructions. When `agent-merge` says the rules changed on main, read `AGENTS.md` again before more work. A coordinator passes Olex's words on by attaching his message, not by rewording it.
 - Rules for one repo go below the end marker, written by Olex or by an agent when Olex asks. Where they disagree with a shared rule, the repo rule wins in that repo. Otherwise leave all agent instruction files alone and bring any needed change to Olex.
 <!-- shared rules: end -->
 
@@ -74,5 +74,6 @@ A Windows tray app (Rust, GPUI 0.2.2) that watches every git repo under one fold
 - `.claude/rules/phone.md`: the Android app; loads for `android/`.
 - `.claude/skills/cloud-check/SKILL.md`: lint and test in a cloud session, and what that can't cover.
 - `README.md`: what gitstat does, its settings, categories, the phone app, and "How it works" (a map of `src/` and `android/`). Update it when a feature or setting changes.
+- `spec/README.md`: the cases the PC and the phone must agree on (tree layout, status text). Read before changing either side, and change the cases in the same branch.
 - `inspiration.md`: every outside product named in gitstat; add to it when code or docs name a new one.
 - `tools/flip-check.py`: compares recorded flip frames (Settings > Diagnostics > Record frames) for one-frame blips.
