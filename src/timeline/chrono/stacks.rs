@@ -188,7 +188,7 @@ impl Timelines {
     /// on axis `a`'s ruler opens into the stacks under it, or closes: it
     /// stays where it is, and those past it glide to make room, or close
     /// up.
-    pub(crate) fn toggle_stack(
+    pub(in crate::timeline) fn toggle_stack(
         &mut self,
         a: Axis,
         level: Level,
@@ -201,7 +201,7 @@ impl Timelines {
     /// A click on `path`'s stack: opens it (or closes it) as
     /// [`Timelines::toggle_stack`] does, around the commit on its top,
     /// which stays where it was, on top of its finer stack.
-    pub(crate) fn open_stack(
+    pub(in crate::timeline) fn open_stack(
         &mut self,
         a: Axis,
         path: &Path,
@@ -219,7 +219,7 @@ impl Timelines {
     /// Esc: closes the level last opened on axis `a` that is still open,
     /// folding back onto the commit it was opened around. False when none
     /// is.
-    pub(crate) fn escape_level(&mut self, a: Axis, cx: &mut Context<Self>) -> bool {
+    pub(in crate::timeline) fn escape_level(&mut self, a: Axis, cx: &mut Context<Self>) -> bool {
         if self.layout(a).is_none() {
             return false;
         }
@@ -256,7 +256,7 @@ impl Timelines {
 
     /// How strongly commit `id`'s card glows at `now`: the commit the
     /// last stack opened around, fading over [`FOCUS_GLOW`].
-    pub(crate) fn focus_glow(&self, id: &str, now: Instant) -> f32 {
+    pub(in crate::timeline) fn focus_glow(&self, id: &str, now: Instant) -> f32 {
         match &self.chrono_focus {
             Some((f, at)) if f == id => 1.0 - progress(*at, now, FOCUS_GLOW),
             _ => 0.0,
@@ -264,7 +264,7 @@ impl Timelines {
     }
 
     /// Whether a card still glows.
-    pub(crate) fn focus_moving(&self, now: Instant) -> bool {
+    pub(in crate::timeline) fn focus_moving(&self, now: Instant) -> bool {
         self.chrono_focus
             .as_ref()
             .is_some_and(|(_, at)| now.saturating_duration_since(*at) < FOCUS_GLOW)
@@ -304,7 +304,7 @@ impl Timelines {
     /// `start`: one that opens opens around its top commit; one that
     /// doesn't (a single commit) folds the row holding it back, onto that
     /// commit, and the next double click opens it again.
-    pub(crate) fn stack_double(
+    pub(in crate::timeline) fn stack_double(
         &mut self,
         a: Axis,
         path: &Path,
@@ -345,7 +345,7 @@ impl Timelines {
     /// holding that commit opens, down to the level where it is alone, on
     /// top of its stack, glowing, where the mouse is. In time, the ruler
     /// puts it under the mouse.
-    pub(crate) fn dive_to(
+    pub(in crate::timeline) fn dive_to(
         &mut self,
         path: &Path,
         row: usize,
@@ -583,7 +583,7 @@ impl Timelines {
 
     /// The row of stacks (the panel's slot) at `back` slots from the newest
     /// end of axis `a`'s ruler, side by side.
-    pub(crate) fn stack_back(&self, a: Axis, back: f64) -> Option<SlotRow> {
+    pub(in crate::timeline) fn stack_back(&self, a: Axis, back: f64) -> Option<SlotRow> {
         let (s, _) = self.scale_on(a, Instant::now());
         let slots = s.slots.as_ref()?;
         slots.row_at(back.round() as f32).copied()
@@ -591,7 +591,12 @@ impl Timelines {
 
     /// The tops of the stacks `g` makes in a column side by side on
     /// `slots`: one for each row it has commits in.
-    pub(crate) fn stack_faces(&self, path: &Path, g: &RepoGraph, slots: &Arc<Slots>) -> Vec<Face> {
+    pub(in crate::timeline) fn stack_faces(
+        &self,
+        path: &Path,
+        g: &RepoGraph,
+        slots: &Arc<Slots>,
+    ) -> Vec<Face> {
         if slots.starts.is_empty() {
             return Vec::new();
         }
@@ -653,7 +658,13 @@ impl Timelines {
 
     /// Ctrl+wheel on a column side by side: flips the stack at window y
     /// `y` by `dy` px of wheel, a commit a notch.
-    pub(crate) fn flip_stack(&mut self, path: &Path, y: Pixels, dy: f32, cx: &mut Context<Self>) {
+    pub(in crate::timeline) fn flip_stack(
+        &mut self,
+        path: &Path,
+        y: Pixels,
+        dy: f32,
+        cx: &mut Context<Self>,
+    ) {
         let (Some(row), Some(level)) = (self.stack_at(f32::from(y)), self.table_ruler.level) else {
             return;
         };
@@ -672,7 +683,7 @@ impl Timelines {
     }
 
     /// The table's row of stacks at window y `y`, side by side.
-    pub(crate) fn stack_at(&self, y: f32) -> Option<SlotRow> {
+    pub(in crate::timeline) fn stack_at(&self, y: f32) -> Option<SlotRow> {
         let (s, _) = self.scale_on(Axis::Table, Instant::now());
         let back = (y - self.table_at - TABLE_HEAD - s.slot / 2.0) as f64 + s.pan;
         self.stack_back(Axis::Table, back / s.slot as f64)
@@ -682,7 +693,7 @@ impl Timelines {
     /// along its strips, side by side: they start at the slot's middle.
     /// The deepest open slot whose shade on the panel's ruler covers
     /// `x`, from the ruler's left: its head there closes it.
-    pub(crate) fn band_at(&self, x: f32, depth: Option<u8>) -> Option<SlotRow> {
+    pub(in crate::timeline) fn band_at(&self, x: f32, depth: Option<u8>) -> Option<SlotRow> {
         let (s, _) = self.scale_on(Axis::Panel, Instant::now());
         let slots = s.slots.as_deref()?;
         let (strip, half) = (self.chrono_width, SLOT / 2.0);
@@ -702,7 +713,7 @@ impl Timelines {
 
     /// The ids of the commits of `path`'s stack at window y `y`, side by
     /// side, newest first.
-    pub(crate) fn stack_ids(&self, path: &Path, y: f32) -> Option<Vec<String>> {
+    pub(in crate::timeline) fn stack_ids(&self, path: &Path, y: f32) -> Option<Vec<String>> {
         let row = self.stack_at(y)?;
         let g = self.slots.get(path)?.graph.as_deref()?;
         let ids: Vec<String> = (0..g.commits.len())
@@ -714,7 +725,7 @@ impl Timelines {
 
     /// The table's row of stacks at window y `y`, side by side, when
     /// `path`'s column has a stack in it.
-    pub(crate) fn stack_here(&self, path: &Path, y: f32) -> Option<SlotRow> {
+    pub(in crate::timeline) fn stack_here(&self, path: &Path, y: f32) -> Option<SlotRow> {
         let row = self.stack_at(y)?;
         let g = self.slots.get(path)?.graph.as_deref()?;
         (0..g.commits.len())
@@ -772,7 +783,7 @@ impl Timelines {
     /// What is at `x`, `y` px from the panel ruler's left and top, side by
     /// side: a slot's dot on its lane (false), or an open slot's pill
     /// (true), each a button.
-    pub(crate) fn panel_ruler_hit(&self, x: f32, y: f32) -> Option<(SlotRow, bool)> {
+    pub(in crate::timeline) fn panel_ruler_hit(&self, x: f32, y: f32) -> Option<(SlotRow, bool)> {
         self.layout(Axis::Panel)?;
         // On a lane, not between two.
         let lane = ((y - LANE_TOP) / LANE).round().max(0.0);
@@ -801,7 +812,7 @@ impl Timelines {
 
     /// What is at `x` px from the table ruler's left and window y `y`,
     /// side by side: an open row's pill (true), or a row's dot (false).
-    pub(crate) fn table_ruler_hit(&self, x: f32, y: f32) -> Option<(SlotRow, bool)> {
+    pub(in crate::timeline) fn table_ruler_hit(&self, x: f32, y: f32) -> Option<(SlotRow, bool)> {
         self.layout(Axis::Table)?;
         if let Some(r) = self.table_band_at(x, y) {
             return Some((r, true));
@@ -814,7 +825,12 @@ impl Timelines {
     /// A press on a ruler's row with nothing under it (one commit, or a
     /// slot that doesn't open): the open row holding it folds back onto
     /// its commit, as a double click on a single commit's card does.
-    pub(crate) fn fold_parent(&mut self, a: Axis, row: SlotRow, cx: &mut Context<Self>) {
+    pub(in crate::timeline) fn fold_parent(
+        &mut self,
+        a: Axis,
+        row: SlotRow,
+        cx: &mut Context<Self>,
+    ) {
         let (s, _) = self.scale_on(a, Instant::now());
         let Some(slots) = s.slots else {
             return;
@@ -843,7 +859,7 @@ impl Timelines {
     /// The open row of stacks whose band on the table's ruler is at `x` px
     /// from the ruler's left and window y `y`: on its bar, or its name at
     /// its head. A click there closes it.
-    pub(crate) fn table_band_at(&self, x: f32, y: f32) -> Option<SlotRow> {
+    pub(in crate::timeline) fn table_band_at(&self, x: f32, y: f32) -> Option<SlotRow> {
         let (s, _) = self.scale_on(Axis::Table, Instant::now());
         let slots = s.slots.as_deref()?;
         let (len, half) = (self.table_len, s.slot / 2.0);
@@ -868,7 +884,7 @@ impl Timelines {
             .max_by_key(|r| r.depth)
     }
 
-    pub(crate) fn place_table(&mut self, top: f32, height: f32) {
+    pub(in crate::timeline) fn place_table(&mut self, top: f32, height: f32) {
         self.table_at = top;
         self.table_len = (height - TABLE_HEAD).max(0.0);
     }

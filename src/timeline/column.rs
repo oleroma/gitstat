@@ -30,10 +30,10 @@ use paint::{
     ColumnPaint, column_ends, column_health_body, column_wheel, paint_column, reading, row_bottoms,
 };
 mod geometry;
-pub(crate) use geometry::ColumnGeo;
+pub(in crate::timeline) use geometry::ColumnGeo;
 use geometry::{Geometry, Times};
 mod glance;
-pub(crate) use glance::Glance;
+pub(in crate::timeline) use glance::Glance;
 
 /// A column's width.
 pub const COLUMN_WIDTH: f32 = 380.0;

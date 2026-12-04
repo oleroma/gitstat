@@ -25,7 +25,7 @@ pub(super) struct Geometry {
 /// the top of the table (which the body is lifted to while it shows
 /// time), and how far from its rows to there it is, 0 to 1.
 #[derive(Clone)]
-pub(crate) struct Times {
+pub(in crate::timeline) struct Times {
     pub tops: Arc<Vec<f32>>,
     pub e: f32,
 }
@@ -238,7 +238,7 @@ pub(super) fn partition(n: usize, pred: impl Fn(usize) -> bool) -> usize {
 /// Where a column body at its newest commits puts its tree, for the flip
 /// to turn the tree to.
 #[derive(Clone)]
-pub(crate) struct ColumnGeo {
+pub(in crate::timeline) struct ColumnGeo {
     pub(super) geo: Geometry,
     pub(super) s: f32,
     pub(super) o: (f32, f32),
@@ -247,7 +247,12 @@ pub(crate) struct ColumnGeo {
 }
 
 impl ColumnGeo {
-    pub(crate) fn new(bounds: Bounds<Pixels>, g: &RepoGraph, dirty: bool, s: f32) -> Self {
+    pub(in crate::timeline) fn new(
+        bounds: Bounds<Pixels>,
+        g: &RepoGraph,
+        dirty: bool,
+        s: f32,
+    ) -> Self {
         Self {
             geo: Geometry::new(g, dirty, 0.0),
             s,
@@ -257,17 +262,17 @@ impl ColumnGeo {
         }
     }
 
-    pub(crate) fn at(&self, row: f32, lane: f32) -> (f32, f32) {
+    pub(in crate::timeline) fn at(&self, row: f32, lane: f32) -> (f32, f32) {
         self.geo.at(self.s, self.o, self.rows, row, lane)
     }
 
     /// The body's bottom edge.
-    pub(crate) fn bottom(&self) -> f32 {
+    pub(in crate::timeline) fn bottom(&self) -> f32 {
         self.bottom
     }
 
     /// The rows it draws, a row of slack each side.
-    pub(crate) fn rows(&self) -> (usize, usize) {
+    pub(in crate::timeline) fn rows(&self) -> (usize, usize) {
         let span = self.geo.rows_in(px(self.bottom - self.o.1));
         (span.start.saturating_sub(1), (span.end + 1).min(self.rows))
     }
@@ -275,7 +280,7 @@ impl ColumnGeo {
     /// The work-in-progress dot's centre, and the ends of the dashed
     /// noodle that joins it to HEAD (at HEAD, at the dot) when there is a
     /// HEAD commit. `r` is the dot's radius.
-    pub(crate) fn wip(&self, g: &RepoGraph, r: f32) -> super::super::Wip {
+    pub(in crate::timeline) fn wip(&self, g: &RepoGraph, r: f32) -> super::super::Wip {
         let c = (
             ink::pos(self.s, self.o.0 + self.geo.x(self.geo.wip_lane), STROKE),
             ink::pos(self.s, self.o.1 + self.geo.y(self.geo.wip_pos), STROKE),

@@ -5,11 +5,11 @@ use super::*;
 impl Timelines {
     /// How far `path`'s row is open into its chronology at `now`, and
     /// whether it is on its way.
-    pub(crate) fn chrono_shown(&self, path: &Path, now: Instant) -> (f32, bool) {
+    pub(in crate::timeline) fn chrono_shown(&self, path: &Path, now: Instant) -> (f32, bool) {
         self.chrono.get(path).map_or((0.0, false), |c| c.shown(now))
     }
 
-    pub(crate) fn chrono_moving(&self, now: Instant) -> bool {
+    pub(in crate::timeline) fn chrono_moving(&self, now: Instant) -> bool {
         let ruler =
             |r: &Ruler| r.shown(now).1 || r.shift.as_ref().is_some_and(|s| s.morph.shown(now).1);
         self.chrono.values().any(|c| c.shown(now).1)
@@ -18,7 +18,7 @@ impl Timelines {
             || self.table_chrono.shown(now).1
     }
 
-    pub(crate) fn ruler_of(&self, a: Axis) -> &Ruler {
+    pub(in crate::timeline) fn ruler_of(&self, a: Axis) -> &Ruler {
         match a {
             Axis::Panel => &self.ruler,
             Axis::Table => &self.table_ruler,
@@ -34,7 +34,7 @@ impl Timelines {
 
     /// How long the ruler's strip is, logical px: the panel's rows' width,
     /// or the table's height under the columns' headers.
-    pub(crate) fn length(&self, a: Axis) -> f32 {
+    pub(in crate::timeline) fn length(&self, a: Axis) -> f32 {
         match a {
             Axis::Panel => self.chrono_width,
             Axis::Table => self.table_len,
@@ -64,11 +64,11 @@ impl Timelines {
 
     /// The ruler as it shows now: side by side in slots, and on
     /// its way from one layout to another.
-    pub(crate) fn scale(&self, now: Instant) -> (Scale, bool) {
+    pub(in crate::timeline) fn scale(&self, now: Instant) -> (Scale, bool) {
         self.scale_on(Axis::Panel, now)
     }
 
-    pub(crate) fn scale_on(&self, a: Axis, now: Instant) -> (Scale, bool) {
+    pub(in crate::timeline) fn scale_on(&self, a: Axis, now: Instant) -> (Scale, bool) {
         let r = self.ruler_of(a);
         let (mut s, moving) = r.shown(now);
         s.slots = r.level.map(|l| self.slots_for(a, l));
@@ -200,7 +200,7 @@ impl Timelines {
 
     /// The strip laid out in time, or side by side, at the level it had
     /// there: the ruler's toggle, about the middle of the strip.
-    pub(crate) fn toggle_side(&mut self, a: Axis, cx: &mut Context<Self>) {
+    pub(in crate::timeline) fn toggle_side(&mut self, a: Axis, cx: &mut Context<Self>) {
         let r = self.ruler_of(a);
         let to = match r.level {
             Some(_) => None,
@@ -211,7 +211,12 @@ impl Timelines {
 
     /// The strip laid out in time, or in slots at `level`, from the ruler's
     /// buttons: about the middle of the strip.
-    pub(crate) fn set_layout(&mut self, a: Axis, to: Option<Level>, cx: &mut Context<Self>) {
+    pub(in crate::timeline) fn set_layout(
+        &mut self,
+        a: Axis,
+        to: Option<Level>,
+        cx: &mut Context<Self>,
+    ) {
         let width = self.length(a);
         if width > 0.0 {
             self.lay_out(a, to, width / 2.0, width, cx);
@@ -219,12 +224,12 @@ impl Timelines {
     }
 
     /// The layout the strip has, or goes to.
-    pub(crate) fn layout(&self, a: Axis) -> Option<Level> {
+    pub(in crate::timeline) fn layout(&self, a: Axis) -> Option<Level> {
         self.ruler_of(a).level
     }
 
     /// Whether `path`'s row is open, or opening.
-    pub(crate) fn chrono_open(&self, path: &Path) -> bool {
+    pub(in crate::timeline) fn chrono_open(&self, path: &Path) -> bool {
         self.chrono.get(path).is_some_and(|c| c.open)
     }
 
@@ -238,7 +243,12 @@ impl Timelines {
 
     /// Opens `path`'s row into its chronology, or closes it. `width` is
     /// its strip's, logical px: opened alone, its newest commits fill it.
-    pub(crate) fn toggle_chrono(&mut self, path: &Path, width: f32, cx: &mut Context<Self>) {
+    pub(in crate::timeline) fn toggle_chrono(
+        &mut self,
+        path: &Path,
+        width: f32,
+        cx: &mut Context<Self>,
+    ) {
         let now = Instant::now();
         self.chrono_width = width;
         let was_alone = !self.chrono.values().any(|c| c.open);
@@ -287,7 +297,7 @@ impl Timelines {
 
     /// The rows left open, and the ones the flip closed, open as the panel
     /// opens: at once, as they were.
-    pub(crate) fn chrono_resume(&mut self) {
+    pub(in crate::timeline) fn chrono_resume(&mut self) {
         let now = Instant::now();
         for p in std::mem::take(&mut self.chrono_parked) {
             if let Some(c) = self.chrono.get_mut(&p) {
@@ -306,7 +316,7 @@ impl Timelines {
     /// Every open row closes, the way a double click closes it, all the
     /// way in `over` at most: true when any was open. They open again
     /// when the panel next opens.
-    pub(crate) fn close_chrono(&mut self, over: Duration) -> bool {
+    pub(in crate::timeline) fn close_chrono(&mut self, over: Duration) -> bool {
         let now = Instant::now();
         let mut any = false;
         for (p, c) in self.chrono.iter_mut().filter(|(_, c)| c.open) {
@@ -339,7 +349,7 @@ impl Timelines {
     /// `home` px from the strip's left end, stays put instead: zoomed out,
     /// the commit comes in towards its card, and from where it shows on,
     /// stays put itself.
-    pub(crate) fn zoom_about(
+    pub(in crate::timeline) fn zoom_about(
         &mut self,
         notches: f32,
         (time, home): (f64, f32),
@@ -371,7 +381,7 @@ impl Timelines {
     /// Ctrl+wheel on a dot: zooms about its commit, at `time` (its
     /// moment), which stays exactly where it is; held while the wheel
     /// turns.
-    pub(crate) fn zoom_on(&mut self, notches: f32, time: f64, cx: &mut Context<Self>) {
+    pub(in crate::timeline) fn zoom_on(&mut self, notches: f32, time: f64, cx: &mut Context<Self>) {
         let width = self.chrono_width;
         if width <= 0.0 {
             return;
@@ -384,7 +394,7 @@ impl Timelines {
 
     /// Zooms the ruler by `notches` of the wheel (up zooms in), keeping the
     /// time at `x` (px from the left end of a strip `right` px long) put.
-    pub(crate) fn zoom(
+    pub(in crate::timeline) fn zoom(
         &mut self,
         a: Axis,
         notches: f32,
@@ -503,7 +513,7 @@ impl Timelines {
     }
 
     /// Pans the ruler to `pan` px into the past, at once (a drag).
-    pub(crate) fn pan_to(&mut self, a: Axis, pan: f64, cx: &mut Context<Self>) {
+    pub(in crate::timeline) fn pan_to(&mut self, a: Axis, pan: f64, cx: &mut Context<Self>) {
         self.seek_oldest = None;
         let now = Instant::now();
         let (lo, hi) = self.pan_bounds(a);
@@ -525,7 +535,7 @@ impl Timelines {
 
     /// The panel ruler's lanes that have a button, side by side: each
     /// lane's depth, its level, and whether every slot on it is open.
-    pub(crate) fn lane_buttons(&self, now: Instant) -> Vec<(u8, Level, bool)> {
+    pub(in crate::timeline) fn lane_buttons(&self, now: Instant) -> Vec<(u8, Level, bool)> {
         let (s, _) = self.scale_on(Axis::Panel, now);
         let Some(slots) = s.slots.as_deref() else {
             return Vec::new();
@@ -544,7 +554,12 @@ impl Timelines {
     /// A lane's button: every slot at `level` that opens opens, or, when
     /// all are open, every one folds back. What is in the middle of the
     /// strip stays there.
-    pub(crate) fn toggle_lane(&mut self, a: Axis, level: Level, cx: &mut Context<Self>) {
+    pub(in crate::timeline) fn toggle_lane(
+        &mut self,
+        a: Axis,
+        level: Level,
+        cx: &mut Context<Self>,
+    ) {
         let Some(base) = self.ruler_of(a).level else {
             return;
         };
@@ -613,7 +628,7 @@ impl Timelines {
     /// Glides axis `a`'s ruler to its newest end, or to its oldest: then
     /// the trees' history loads to its first commit, the ruler following
     /// each page in, until a pan or a scroll takes over.
-    pub(crate) fn seek_end(&mut self, a: Axis, oldest: bool, cx: &mut Context<Self>) {
+    pub(in crate::timeline) fn seek_end(&mut self, a: Axis, oldest: bool, cx: &mut Context<Self>) {
         let now = Instant::now();
         let (lo, hi) = self.pan_bounds(a);
         let r = self.ruler_mut(a);
@@ -640,7 +655,7 @@ impl Timelines {
     }
 
     /// Pans the ruler by `dx` px into the past, gliding (the wheel).
-    pub(crate) fn pan_by(&mut self, a: Axis, dx: f32, cx: &mut Context<Self>) {
+    pub(in crate::timeline) fn pan_by(&mut self, a: Axis, dx: f32, cx: &mut Context<Self>) {
         self.seek_oldest = None;
         let now = Instant::now();
         let (lo, hi) = self.pan_bounds(a);
@@ -672,7 +687,7 @@ impl Timelines {
     }
 
     /// A press on an open row at `x`.
-    pub(crate) fn chrono_press(&mut self, path: &Path, x: f32) {
+    pub(in crate::timeline) fn chrono_press(&mut self, path: &Path, x: f32) {
         self.chrono_dragged = false;
         self.chrono_press = Some(Press {
             path: path.to_path_buf(),
@@ -684,7 +699,7 @@ impl Timelines {
 
     /// The mouse moved to `x` with the button down: past the slop, the
     /// ruler pans with it. True while a drag goes on.
-    pub(crate) fn chrono_drag(&mut self, x: f32, cx: &mut Context<Self>) -> bool {
+    pub(in crate::timeline) fn chrono_drag(&mut self, x: f32, cx: &mut Context<Self>) -> bool {
         let Some(press) = &mut self.chrono_press else {
             return false;
         };
@@ -698,7 +713,7 @@ impl Timelines {
     }
 
     /// The button went up: whether the press was a click (it didn't drag).
-    pub(crate) fn chrono_release(&mut self) -> Option<bool> {
+    pub(in crate::timeline) fn chrono_release(&mut self) -> Option<bool> {
         let p = self.chrono_press.take()?;
         self.chrono_dragged = p.moved;
         Some(!p.moved)
@@ -706,11 +721,11 @@ impl Timelines {
 
     /// Whether the press going up now dragged the ruler: then it is no
     /// click on what it went down on.
-    pub(crate) fn chrono_was_drag(&self) -> bool {
+    pub(in crate::timeline) fn chrono_was_drag(&self) -> bool {
         self.chrono_dragging() || self.chrono_dragged
     }
 
-    pub(crate) fn chrono_dragging(&self) -> bool {
+    pub(in crate::timeline) fn chrono_dragging(&self) -> bool {
         self.chrono_press.as_ref().is_some_and(|p| p.moved)
     }
 }

@@ -85,7 +85,7 @@ pub fn slot_groups(dots: &[(usize, f32)], width: f32) -> Vec<Group> {
 impl Timelines {
     /// Which of a stack's commits its card shows: the newest until Ctrl+
     /// wheel flips it.
-    pub(crate) fn picked(&self, g: &RepoGraph, gr: &Group) -> usize {
+    pub(in crate::timeline) fn picked(&self, g: &RepoGraph, gr: &Group) -> usize {
         gr.rows
             .first()
             .and_then(|&row| g.commits.get(row))
@@ -94,7 +94,7 @@ impl Timelines {
     }
 
     /// Puts the `k`th commit of the stack led by `lead` on top.
-    pub(crate) fn pick(&mut self, lead: &str, k: usize, cx: &mut Context<Self>) {
+    pub(in crate::timeline) fn pick(&mut self, lead: &str, k: usize, cx: &mut Context<Self>) {
         if self.chrono_pick.get(lead).copied().unwrap_or(0) != k {
             self.chrono_pick.insert(lead.to_string(), k);
             cx.notify();
@@ -103,7 +103,13 @@ impl Timelines {
 
     /// Ctrl+wheel on a card: flips its stack by `dy` px of wheel, a
     /// commit a notch, newer up.
-    pub(crate) fn flip(&mut self, lead: &str, len: usize, dy: f32, cx: &mut Context<Self>) {
+    pub(in crate::timeline) fn flip(
+        &mut self,
+        lead: &str,
+        len: usize,
+        dy: f32,
+        cx: &mut Context<Self>,
+    ) {
         self.chrono_flip += dy;
         let steps = (self.chrono_flip / FLIP_NOTCH).trunc();
         if steps == 0.0 {
@@ -124,7 +130,7 @@ impl Timelines {
     /// shows one commit of its stack, flipped by Ctrl+wheel, and a stack's
     /// count zooms in on it. Also whether a deck glides.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn chrono_cards(
+    pub(in crate::timeline) fn chrono_cards(
         &self,
         this: &Entity<Timelines>,
         g: &RepoGraph,
@@ -334,7 +340,12 @@ impl Timelines {
     }
 
     /// The cards' commits' messages and line stats, asked for once.
-    pub(crate) fn want_cards(&mut self, path: &Path, rows: &[usize], cx: &mut Context<Self>) {
+    pub(in crate::timeline) fn want_cards(
+        &mut self,
+        path: &Path,
+        rows: &[usize],
+        cx: &mut Context<Self>,
+    ) {
         for &row in rows {
             self.request_message(path, row, cx);
             self.request_stat(path, row, cx);
@@ -345,7 +356,7 @@ impl Timelines {
 /// A commit's lines added and removed as `n` blocks `size` px square, as
 /// GitHub shows them: green for added, red for removed, grey for the rest
 /// of a small change.
-pub(crate) fn diff_blocks(
+pub(in crate::timeline) fn diff_blocks(
     stat: Option<Stat>,
     n: u32,
     size: f32,

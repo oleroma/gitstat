@@ -21,7 +21,7 @@ pub use gitstat_core::chrono::{
     Level, days_from_civil, slot_words, snap, tiers, unit, unit_words, weekday,
 };
 mod cards;
-pub(crate) use cards::{Group, diff_blocks, groups, slot_groups};
+pub(in crate::timeline) use cards::{Group, diff_blocks, groups, slot_groups};
 use cards::{STACK_HEAD, STACK_LINE};
 mod stacks;
 mod view;

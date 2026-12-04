@@ -3,7 +3,7 @@
 use super::*;
 
 /// What a column header shows about a repo beyond its status.
-pub(crate) struct Glance {
+pub(in crate::timeline) struct Glance {
     pub(super) branches: crate::repo_info::BranchSummary,
     /// The default branch's short name, for the words: `main`.
     pub(super) trunk: String,
@@ -18,7 +18,7 @@ pub(crate) struct Glance {
 }
 
 impl Glance {
-    pub(crate) fn new(g: &RepoGraph) -> Self {
+    pub(in crate::timeline) fn new(g: &RepoGraph) -> Self {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs() as i64);
@@ -185,7 +185,7 @@ impl Glance {
 
     /// The open view: a full-width bar, a legend line per fate with the
     /// branch names behind it, then worktrees and the last merge.
-    pub(crate) fn details(&self, p: &Palette, colors: &Colors) -> gpui::Div {
+    pub(in crate::timeline) fn details(&self, p: &Palette, colors: &Colors) -> gpui::Div {
         /// Names listed under a fate before "and N more".
         const NAMES: usize = 5;
         let now = std::time::SystemTime::now()
