@@ -383,7 +383,7 @@ impl WindowScene {
         let own = Key::Own;
         let at = laid.at;
         let sh = |r: Rect| Rect::new(r.left + at.0, r.top + at.1, r.right + at.0, r.bottom + at.1);
-        let h = &l.header;
+        let h = &laid.layout.header;
         parts.push(Part::words(
             Key::Headline,
             sh(h.headline),

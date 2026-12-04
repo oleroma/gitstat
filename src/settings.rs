@@ -1880,6 +1880,7 @@ fn category_place(cfg: &Config, i: usize, n: usize, p: &Palette) -> gpui::Div {
 
 /// A category's filters, each a chip that turns it on or off.
 fn category_chips(cfg: &Config, i: usize, c: &Category, p: &Palette) -> gpui::Div {
+    let hover = p.hover;
     div()
         .flex()
         .flex_wrap()
