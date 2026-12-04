@@ -130,14 +130,48 @@ async fn shot(out: &std::path::Path, name: &str, rect: Rect, cx: &mut AsyncApp) 
     .await
 }
 
-#[allow(
-    clippy::too_many_lines,
-    clippy::cognitive_complexity,
-    reason = "split in cleanup step 4"
-)]
+/// The app went away under the test.
+fn gone<E>(_: E) -> String {
+    "the app went away".to_string()
+}
+
+/// The monitor's px for `v` logical px.
+fn scaled(mon: &win::MonitorInfo, v: f32) -> i32 {
+    (v * mon.scale).round() as i32
+}
+
+/// `r` with room around it for the panel's rim and shadow, cut to the
+/// monitor.
+fn around(mon: &win::MonitorInfo, r: Rect) -> Rect {
+    let room = (220.0 * mon.scale) as i32;
+    let r = r.outset(room);
+    Rect::new(
+        r.left.max(mon.rect.left),
+        r.top.max(mon.rect.top),
+        r.right.min(mon.rect.right),
+        r.bottom.min(mon.rect.bottom),
+    )
+}
+
 async fn run(out: &std::path::Path, report: &mut String, cx: &mut AsyncApp) -> Result<(), String> {
-    let gone = |_| "the app went away".to_string();
-    // The repos, and a moment for their trees.
+    let mon = wait_for_repos(report, cx).await?;
+    let anchor = Anchor::Tray(win::tray_area());
+    let rect = panel_round(out, report, &mon, anchor, cx).await?;
+    let (client, whole) = window_round(out, report, &mon, cx).await?;
+    flip_rounds(out, report, &mon, anchor, (rect, client), whole, cx).await?;
+    cx.update(panel::slide_away).map_err(gone)?;
+    pause(800, cx).await;
+    let grown = float(out, report, cx).await;
+    crate::frames::mute(false);
+    grown
+}
+
+/// Waits for the repos, a moment for their trees and GitHub's pull
+/// requests (the panel is tested with them), and says what it found.
+async fn wait_for_repos(
+    report: &mut String,
+    cx: &mut AsyncApp,
+) -> Result<win::MonitorInfo, String> {
     let began = Instant::now();
     loop {
         let ready = cx
@@ -191,19 +225,17 @@ async fn run(out: &std::path::Path, report: &mut String, cx: &mut AsyncApp) -> R
         "repos: {repos}, found in {} ms",
         began.elapsed().as_millis()
     );
+    Ok(mon)
+}
 
-    // The panel: slides in by the tray, rests, slides away.
-    let anchor = Anchor::Tray(win::tray_area());
-    let around = |r: Rect| {
-        let room = (220.0 * mon.scale) as i32;
-        let r = r.outset(room);
-        Rect::new(
-            r.left.max(mon.rect.left),
-            r.top.max(mon.rect.top),
-            r.right.min(mon.rect.right),
-            r.bottom.min(mon.rect.bottom),
-        )
-    };
+/// The panel: slides in by the tray, rests, slides away. Its place.
+async fn panel_round(
+    out: &std::path::Path,
+    report: &mut String,
+    mon: &win::MonitorInfo,
+    anchor: Anchor,
+    cx: &mut AsyncApp,
+) -> Result<Rect, String> {
     let place = cx.update(panel::guess_place).map_err(gone)?;
     let Some(place) = place else {
         return Err("no place for the panel".into());
@@ -213,7 +245,7 @@ async fn run(out: &std::path::Path, report: &mut String, cx: &mut AsyncApp) -> R
     let before = shot(out, "panel-before", mon.rect, cx).await;
     let opened = Instant::now();
     cx.update(|cx| {
-        crate::frames::crop(Some(around(place)));
+        crate::frames::crop(Some(around(mon, place)));
         panel::toggle(anchor, cx);
     })
     .map_err(gone)?;
@@ -245,7 +277,7 @@ async fn run(out: &std::path::Path, report: &mut String, cx: &mut AsyncApp) -> R
             return Err("clicks beside the panel do not pass through its window".into());
         }
     }
-    let rest = shot(out, "panel-rest", around(rect), cx).await;
+    let rest = shot(out, "panel-rest", around(mon, rect), cx).await;
     shot(
         out,
         "panel-only",
@@ -254,115 +286,140 @@ async fn run(out: &std::path::Path, report: &mut String, cx: &mut AsyncApp) -> R
     )
     .await;
     if let (Some(before), Some(rest)) = (&before, &rest) {
-        // What the panel changed on the screen around itself: its rim just
-        // outside it, its shadow fading out from there, and nothing far
-        // from it.
-        let (mx, my) = rect.centre();
-        let _ = writeln!(
-            report,
-            "panel: sheet {:?} at its middle; rim left {:?} top {:?} right {:?} bottom {:?}",
-            rest.at(mx, my),
-            rest.at(rect.left - 1, my),
-            rest.at(mx, rect.top - 1),
-            rest.at(rect.right, my),
-            rest.at(mx, rect.bottom),
-        );
-        let mut shadow = String::new();
-        for d in [2, 4, 8, 12, 16, 24, 32, 48, 64, 96] {
-            let below = Rect::new(mx - 40, rect.bottom + d, mx + 40, rect.bottom + d + 1);
-            let right = Rect::new(rect.right + d, my - 40, rect.right + d + 1, my + 40);
-            let above = Rect::new(mx - 40, rect.top - d - 1, mx + 40, rect.top - d);
-            let _ = write!(
-                shadow,
-                " {d}px: {}/{}/{}",
-                before.differs(rest, below),
-                before.differs(rest, right),
-                before.differs(rest, above),
-            );
-        }
-        let _ = writeln!(
-            report,
-            "panel: change from the screen before, below/right/above its edge:{shadow}"
-        );
-        // The shadow alone: how much light is left of what was there, in
-        // a line along each side at each distance (100 = untouched).
-        let mut left_of = String::new();
-        for d in [1, 2, 4, 8, 12, 16, 24, 32, 48, 64, 96] {
-            let rim = 2;
-            let bands = [
-                Rect::new(
-                    mx - 60,
-                    rect.bottom + rim + d,
-                    mx + 60,
-                    rect.bottom + rim + d + 1,
-                ),
-                Rect::new(
-                    rect.right + rim + d,
-                    my - 60,
-                    rect.right + rim + d + 1,
-                    my + 60,
-                ),
-                Rect::new(mx - 60, rect.top - rim - d - 1, mx + 60, rect.top - rim - d),
-                Rect::new(
-                    rect.left - rim - d - 1,
-                    my - 60,
-                    rect.left - rim - d,
-                    my + 60,
-                ),
-            ];
-            let _ = write!(left_of, " {d}px:");
-            for band in bands {
-                // Over a dark screen a shadow takes nothing to measure.
-                let was = before.light(band);
-                let was = if was < 120 * 3 * 40 { 0 } else { was };
-                match (rest.light(band) * 100).checked_div(was) {
-                    Some(left) => {
-                        let _ = write!(left_of, " {left}");
-                    }
-                    None => {
-                        let _ = write!(left_of, " -");
-                    }
-                }
-            }
-        }
-        let _ = writeln!(
-            report,
-            "panel: light left under its shadow, % below/right/above/left:{left_of}"
-        );
-        let far = (140.0 * mon.scale) as i32;
-        let strip = Rect::new(
-            rect.right + far,
-            rect.top,
-            rect.right + far + 60,
-            rect.bottom,
-        );
-        let _ = writeln!(
-            report,
-            "panel: change far to its right (must be 0): {}",
-            before.differs(rest, strip)
-        );
+        panel_edges(report, mon, rect, before, rest);
     }
     cx.update(|cx| {
-        crate::frames::crop(Some(around(rect)));
+        crate::frames::crop(Some(around(mon, rect)));
         panel::slide_away(cx);
     })
     .map_err(gone)?;
     pause(1200, cx).await;
     let open = cx.update(|cx| panel::is_open(cx)).map_err(gone)?;
     let _ = writeln!(report, "panel: open after sliding away: {open}");
-    let after = shot(out, "panel-gone", around(rect), cx).await;
+    let after = shot(out, "panel-gone", around(mon, rect), cx).await;
     if let (Some(before), Some(after)) = (&before, &after) {
         let _ = writeln!(
             report,
             "panel: left behind on the screen (must be 0): {}",
-            before.differs(after, around(rect))
+            before.differs(after, around(mon, rect))
         );
     }
     if open {
         return Err("the panel did not close".into());
     }
+    Ok(rect)
+}
 
-    // The big window: opens, rests, closes.
+/// What the panel at `rect` changed on the screen around itself, from
+/// `before` to `rest`: its rim just outside it, its shadow fading out from
+/// there, and nothing far from it.
+fn panel_edges(
+    report: &mut String,
+    mon: &win::MonitorInfo,
+    rect: Rect,
+    before: &Shot,
+    rest: &Shot,
+) {
+    let (mx, my) = rect.centre();
+    let _ = writeln!(
+        report,
+        "panel: sheet {:?} at its middle; rim left {:?} top {:?} right {:?} bottom {:?}",
+        rest.at(mx, my),
+        rest.at(rect.left - 1, my),
+        rest.at(mx, rect.top - 1),
+        rest.at(rect.right, my),
+        rest.at(mx, rect.bottom),
+    );
+    let mut shadow = String::new();
+    for d in [2, 4, 8, 12, 16, 24, 32, 48, 64, 96] {
+        let below = Rect::new(mx - 40, rect.bottom + d, mx + 40, rect.bottom + d + 1);
+        let right = Rect::new(rect.right + d, my - 40, rect.right + d + 1, my + 40);
+        let above = Rect::new(mx - 40, rect.top - d - 1, mx + 40, rect.top - d);
+        let _ = write!(
+            shadow,
+            " {d}px: {}/{}/{}",
+            before.differs(rest, below),
+            before.differs(rest, right),
+            before.differs(rest, above),
+        );
+    }
+    let _ = writeln!(
+        report,
+        "panel: change from the screen before, below/right/above its edge:{shadow}"
+    );
+    let _ = writeln!(
+        report,
+        "panel: light left under its shadow, % below/right/above/left:{}",
+        shadow_light(rect, before, rest)
+    );
+    let far = (140.0 * mon.scale) as i32;
+    let strip = Rect::new(
+        rect.right + far,
+        rect.top,
+        rect.right + far + 60,
+        rect.bottom,
+    );
+    let _ = writeln!(
+        report,
+        "panel: change far to its right (must be 0): {}",
+        before.differs(rest, strip)
+    );
+}
+
+/// The shadow alone: how much light is left of what was there, in a line
+/// along each side of `rect` at each distance (100 = untouched).
+fn shadow_light(rect: Rect, before: &Shot, rest: &Shot) -> String {
+    let (mx, my) = rect.centre();
+    let mut left_of = String::new();
+    for d in [1, 2, 4, 8, 12, 16, 24, 32, 48, 64, 96] {
+        let rim = 2;
+        let bands = [
+            Rect::new(
+                mx - 60,
+                rect.bottom + rim + d,
+                mx + 60,
+                rect.bottom + rim + d + 1,
+            ),
+            Rect::new(
+                rect.right + rim + d,
+                my - 60,
+                rect.right + rim + d + 1,
+                my + 60,
+            ),
+            Rect::new(mx - 60, rect.top - rim - d - 1, mx + 60, rect.top - rim - d),
+            Rect::new(
+                rect.left - rim - d - 1,
+                my - 60,
+                rect.left - rim - d,
+                my + 60,
+            ),
+        ];
+        let _ = write!(left_of, " {d}px:");
+        for band in bands {
+            // Over a dark screen a shadow takes nothing to measure.
+            let was = before.light(band);
+            let was = if was < 120 * 3 * 40 { 0 } else { was };
+            match (rest.light(band) * 100).checked_div(was) {
+                Some(left) => {
+                    let _ = write!(left_of, " {left}");
+                }
+                None => {
+                    let _ = write!(left_of, " -");
+                }
+            }
+        }
+    }
+    left_of
+}
+
+/// The big window: opens, rests, closes. Its client rect, and the screen
+/// while it rested.
+async fn window_round(
+    out: &std::path::Path,
+    report: &mut String,
+    mon: &win::MonitorInfo,
+    cx: &mut AsyncApp,
+) -> Result<(Rect, Option<Shot>), String> {
     cx.update(|cx| {
         crate::frames::crop(None);
         view::show_window(cx);
@@ -384,39 +441,9 @@ async fn run(out: &std::path::Path, report: &mut String, cx: &mut AsyncApp) -> R
         && client.right <= mon.work.right
         && client.bottom <= mon.work.bottom;
     let _ = writeln!(report, "window: inside the work area: {inside}");
-    // Its own title bar: its colour, and Windows finding its parts where
-    // they are drawn.
-    let e = |v: f32| (v * mon.scale).round() as i32;
-    let mid = client.top + e(16.0);
-    let button = |i: i32| client.right - e(46.0) * (2 - i) - e(23.0);
-    if let Some(whole) = &whole {
-        let _ = writeln!(
-            report,
-            "window: title bar {:?} beside its name, {:?} between name and buttons; top bar {:?}; \
-             rim left {:?} top {:?}",
-            whole.at(client.left + e(4.0), mid),
-            whole.at((client.left + button(0)) / 2, mid),
-            whole.at(client.left + e(4.0), client.top + e(36.0)),
-            whole.at(client.left - 1, mid),
-            whole.at(client.left + e(100.0), client.top - 1),
-        );
-    }
-    let hits = unsafe {
-        [
-            win::hit_test(h, (client.left + button(0)) / 2, mid),
-            win::hit_test(h, button(0), mid),
-            win::hit_test(h, button(1), mid),
-            win::hit_test(h, button(2), mid),
-            win::hit_test(h, (client.left + button(0)) / 2, client.top + 1),
-            win::hit_test(h, client.left + e(100.0), client.top + e(60.0)),
-        ]
-    };
-    let _ = writeln!(
-        report,
-        "window: Windows finds title bar, minimise, maximise, close, top edge, inside \
-         (want 2, 8, 9, 20, 12, 1): {hits:?}"
-    );
+    let hits = title_bar(report, mon, h, client, whole.as_ref());
     pause(300, cx).await;
+    let e = |v: f32| scaled(mon, v);
     shot(
         out,
         "window-title-bar",
@@ -447,8 +474,64 @@ async fn run(out: &std::path::Path, report: &mut String, cx: &mut AsyncApp) -> R
     if hits[..4] != [Some(2), Some(8), Some(9), Some(20)] {
         return Err("Windows does not find the title bar's parts where they are drawn".into());
     }
-    // Its maximise button, clicked as Windows tells a click: it maximises,
-    // and again puts it back.
+    maximise_twice(report, mon, h, client, cx).await?;
+    cx.update(view::close_window).map_err(gone)?;
+    pause(500, cx).await;
+    Ok((client, whole))
+}
+
+/// The big window's own title bar: its colour, and Windows finding its
+/// parts where they are drawn (what Windows says is at each).
+fn title_bar(
+    report: &mut String,
+    mon: &win::MonitorInfo,
+    h: isize,
+    client: Rect,
+    whole: Option<&Shot>,
+) -> [Option<isize>; 6] {
+    let e = |v: f32| scaled(mon, v);
+    let mid = client.top + e(16.0);
+    let button = |i: i32| client.right - e(46.0) * (2 - i) - e(23.0);
+    if let Some(whole) = whole {
+        let _ = writeln!(
+            report,
+            "window: title bar {:?} beside its name, {:?} between name and buttons; top bar {:?}; \
+             rim left {:?} top {:?}",
+            whole.at(client.left + e(4.0), mid),
+            whole.at((client.left + button(0)) / 2, mid),
+            whole.at(client.left + e(4.0), client.top + e(36.0)),
+            whole.at(client.left - 1, mid),
+            whole.at(client.left + e(100.0), client.top - 1),
+        );
+    }
+    let hits = unsafe {
+        [
+            win::hit_test(h, (client.left + button(0)) / 2, mid),
+            win::hit_test(h, button(0), mid),
+            win::hit_test(h, button(1), mid),
+            win::hit_test(h, button(2), mid),
+            win::hit_test(h, (client.left + button(0)) / 2, client.top + 1),
+            win::hit_test(h, client.left + e(100.0), client.top + e(60.0)),
+        ]
+    };
+    let _ = writeln!(
+        report,
+        "window: Windows finds title bar, minimise, maximise, close, top edge, inside \
+         (want 2, 8, 9, 20, 12, 1): {hits:?}"
+    );
+    hits
+}
+
+/// Its maximise button, clicked as Windows tells a click: it maximises,
+/// and again puts it back.
+async fn maximise_twice(
+    report: &mut String,
+    mon: &win::MonitorInfo,
+    h: isize,
+    client: Rect,
+    cx: &mut AsyncApp,
+) -> Result<(), String> {
+    let e = |v: f32| scaled(mon, v);
     let mut zoomed = Vec::new();
     for _ in 0..2 {
         // Where its button is now: maximised, the window has moved.
@@ -470,11 +553,30 @@ async fn run(out: &std::path::Path, report: &mut String, cx: &mut AsyncApp) -> R
     if zoomed != [true, false] {
         return Err("the maximise button does not maximise and restore".into());
     }
-    cx.update(view::close_window).map_err(gone)?;
-    pause(500, cx).await;
+    Ok(())
+}
 
-    // The flip: panel to big window and back (closed, then minimised),
-    // every frame that can be caught, against the views at rest.
+/// The views at rest and where they were, for the flips: the panel's, and
+/// the big window's.
+struct Rests {
+    panel: Arc<Shot>,
+    rect: Rect,
+    window: Arc<Shot>,
+    client: Rect,
+    badge: Option<Rect>,
+}
+
+/// The flip: panel to big window and back (closed, then minimised), every
+/// frame that can be caught, against the views at rest.
+async fn flip_rounds(
+    out: &std::path::Path,
+    report: &mut String,
+    mon: &win::MonitorInfo,
+    anchor: Anchor,
+    (rect, client): (Rect, Rect),
+    whole: Option<Shot>,
+    cx: &mut AsyncApp,
+) -> Result<(), String> {
     let window_rest = whole;
     crate::frames::mute(true);
     cx.update(|cx| panel::toggle(anchor, cx)).map_err(gone)?;
@@ -489,134 +591,169 @@ async fn run(out: &std::path::Path, report: &mut String, cx: &mut AsyncApp) -> R
         "flip: the mouse is at {:?}, the badge at {badge:?}",
         win::cursor_pos()
     );
-    let (panel_rest, window_rest) = (Arc::new(panel_rest), Arc::new(window_rest));
-    let mut window_now = window_rest.clone();
+    let rests = Rests {
+        panel: Arc::new(panel_rest),
+        rect,
+        window: Arc::new(window_rest),
+        client,
+        badge,
+    };
     for (round, minimise) in [(1, false), (2, true)] {
-        let what = format!("flip open {round}");
         if !cx.update(|cx| panel::is_open(cx)).map_err(gone)? {
             cx.update(|cx| panel::toggle(anchor, cx)).map_err(gone)?;
             pause(1500, cx).await;
         }
-        gear_log(report, "between flips");
-        let watch = Watch::start(mon.rect, out.join(what.replace(' ', "-")));
-        pause(120, cx).await;
-        let asked = cx
-            .update(|cx| {
-                let handle = cx
-                    .try_global::<panel::PanelSlot>()
-                    .and_then(|s| s.handle())?;
-                handle
-                    .update(cx, |_, window, cx| {
-                        crate::flip::open_window(window, None, cx);
-                    })
-                    .ok()
-            })
-            .map_err(gone)?;
-        if asked.is_none() {
-            return Err("no panel to flip from".into());
-        }
-        flip_ends(cx).await?;
-        pause(300, cx).await;
-        let frames = watch.stop(cx).await;
-        let open = cx.update(|cx| view::window_open(cx)).map_err(gone)?;
-        let now = cx
-            .update(|cx| view::window_hwnd(cx).and_then(win::client_rect))
-            .map_err(gone)?;
-        let _ = writeln!(
-            report,
-            "{what}: window open {open}, client {now:?} (was {client:?}), panel open {}",
-            cx.update(|cx| panel::is_open(cx)).map_err(gone)?
-        );
-        tell(
-            report,
-            out,
-            &what,
-            &frames,
-            (&panel_rest, rect, (1000, 0, 0)),
-            (&window_rest, client, (0, 1000, 1000)),
-            badge,
-        );
-        drop(frames);
-        if !open {
-            return Err("the flip did not open the big window".into());
-        }
-        pause(600, cx).await;
-        let Some(now) = shot(out, &format!("flip-window-rest-{round}"), mon.rect, cx).await else {
-            return Err("no picture of the screen".into());
-        };
-        let _ = writeln!(
-            report,
-            "{what}: the window it ended in against the window opened plainly, px that differ \
-             inside it: {}",
-            changed(&now, &window_rest, client)
-        );
-        window_now = Arc::new(now);
-
-        let what = format!(
-            "flip {} {round}",
-            if minimise { "minimise" } else { "close" }
-        );
-        gear_log(report, "between flips");
-        let watch = Watch::start(mon.rect, out.join(what.replace(' ', "-")));
-        pause(120, cx).await;
-        let asked = if minimise {
-            cx.update(|cx| {
-                let handle = view::window_handle(cx)?;
-                win::mark_minimized();
-                handle
-                    .update(cx, |_, window, cx| crate::flip::flip_back(window, cx))
-                    .ok()
-            })
-            .map_err(gone)?
-        } else {
-            // Closed by its close button, clicked as Windows tells a click.
-            let h = cx.update(view::window_hwnd).map_err(gone)?;
-            let at = h.and_then(win::client_rect);
-            if let (Some(h), Some(c)) = (h, at) {
-                let x = c.right - e(23.0);
-                unsafe { win::click_caption(h, x, c.top + e(16.0), 20) };
-            }
-            let began = Instant::now();
-            loop {
-                pause(10, cx).await;
-                if cx.update(|cx| crate::flip::running(cx)).map_err(gone)? {
-                    break Some(true);
-                }
-                if began.elapsed() > Duration::from_secs(2) {
-                    break Some(false);
-                }
-            }
-        };
-        let _ = writeln!(report, "{what}: taken by the flip: {asked:?}");
-        if asked != Some(true) {
-            return Err("the flip back did not start".into());
-        }
-        flip_ends(cx).await?;
-        pause(if minimise { 300 } else { 900 }, cx).await;
-        let frames = watch.stop(cx).await;
-        tell(
-            report,
-            out,
-            &what,
-            &frames,
-            (&window_now, client, (0, 1000, 1000)),
-            (&panel_rest, rect, (1000, 0, 0)),
-            badge,
-        );
-        drop(frames);
-        let _ = writeln!(
-            report,
-            "{what}: window open {}, panel open {}",
-            cx.update(|cx| view::window_open(cx)).map_err(gone)?,
-            cx.update(|cx| panel::is_open(cx)).map_err(gone)?
-        );
+        let window_now = flip_open(out, report, mon, &rests, round, cx).await?;
+        flip_back(out, report, mon, &rests, &window_now, (round, minimise), cx).await?;
     }
-    let _ = window_now;
-    cx.update(panel::slide_away).map_err(gone)?;
-    pause(800, cx).await;
-    let grown = float(out, report, cx).await;
-    crate::frames::mute(false);
-    grown
+    Ok(())
+}
+
+/// The flip open from the panel, round `round`: the window it ended in.
+async fn flip_open(
+    out: &std::path::Path,
+    report: &mut String,
+    mon: &win::MonitorInfo,
+    rests: &Rests,
+    round: u32,
+    cx: &mut AsyncApp,
+) -> Result<Shot, String> {
+    let what = format!("flip open {round}");
+    gear_log(report, "between flips");
+    let watch = Watch::start(mon.rect, out.join(what.replace(' ', "-")));
+    pause(120, cx).await;
+    let asked = cx
+        .update(|cx| {
+            let handle = cx
+                .try_global::<panel::PanelSlot>()
+                .and_then(|s| s.handle())?;
+            handle
+                .update(cx, |_, window, cx| {
+                    crate::flip::open_window(window, None, cx);
+                })
+                .ok()
+        })
+        .map_err(gone)?;
+    if asked.is_none() {
+        return Err("no panel to flip from".into());
+    }
+    flip_ends(cx).await?;
+    pause(300, cx).await;
+    let frames = watch.stop(cx).await;
+    let open = cx.update(|cx| view::window_open(cx)).map_err(gone)?;
+    let now = cx
+        .update(|cx| view::window_hwnd(cx).and_then(win::client_rect))
+        .map_err(gone)?;
+    let _ = writeln!(
+        report,
+        "{what}: window open {open}, client {now:?} (was {:?}), panel open {}",
+        rests.client,
+        cx.update(|cx| panel::is_open(cx)).map_err(gone)?
+    );
+    tell(
+        report,
+        out,
+        &what,
+        &frames,
+        (&rests.panel, rests.rect, (1000, 0, 0)),
+        (&rests.window, rests.client, (0, 1000, 1000)),
+        rests.badge,
+    );
+    drop(frames);
+    if !open {
+        return Err("the flip did not open the big window".into());
+    }
+    pause(600, cx).await;
+    let Some(now) = shot(out, &format!("flip-window-rest-{round}"), mon.rect, cx).await else {
+        return Err("no picture of the screen".into());
+    };
+    let _ = writeln!(
+        report,
+        "{what}: the window it ended in against the window opened plainly, px that differ \
+         inside it: {}",
+        changed(&now, &rests.window, rests.client)
+    );
+    Ok(now)
+}
+
+/// The flip back to the panel, round `round`: by minimising the big
+/// window, or by its close button.
+async fn flip_back(
+    out: &std::path::Path,
+    report: &mut String,
+    mon: &win::MonitorInfo,
+    rests: &Rests,
+    window_now: &Shot,
+    (round, minimise): (u32, bool),
+    cx: &mut AsyncApp,
+) -> Result<(), String> {
+    let what = format!(
+        "flip {} {round}",
+        if minimise { "minimise" } else { "close" }
+    );
+    gear_log(report, "between flips");
+    let watch = Watch::start(mon.rect, out.join(what.replace(' ', "-")));
+    pause(120, cx).await;
+    let asked = if minimise {
+        cx.update(|cx| {
+            let handle = view::window_handle(cx)?;
+            win::mark_minimized();
+            handle
+                .update(cx, |_, window, cx| crate::flip::flip_back(window, cx))
+                .ok()
+        })
+        .map_err(gone)?
+    } else {
+        close_by_button(mon, cx).await?
+    };
+    let _ = writeln!(report, "{what}: taken by the flip: {asked:?}");
+    if asked != Some(true) {
+        return Err("the flip back did not start".into());
+    }
+    flip_ends(cx).await?;
+    pause(if minimise { 300 } else { 900 }, cx).await;
+    let frames = watch.stop(cx).await;
+    tell(
+        report,
+        out,
+        &what,
+        &frames,
+        (window_now, rests.client, (0, 1000, 1000)),
+        (&rests.panel, rests.rect, (1000, 0, 0)),
+        rests.badge,
+    );
+    drop(frames);
+    let _ = writeln!(
+        report,
+        "{what}: window open {}, panel open {}",
+        cx.update(|cx| view::window_open(cx)).map_err(gone)?,
+        cx.update(|cx| panel::is_open(cx)).map_err(gone)?
+    );
+    Ok(())
+}
+
+/// Closes the big window by its close button, clicked as Windows tells a
+/// click: whether the flip took it within 2 s.
+async fn close_by_button(
+    mon: &win::MonitorInfo,
+    cx: &mut AsyncApp,
+) -> Result<Option<bool>, String> {
+    let h = cx.update(view::window_hwnd).map_err(gone)?;
+    let at = h.and_then(win::client_rect);
+    if let (Some(h), Some(c)) = (h, at) {
+        let x = c.right - scaled(mon, 23.0);
+        unsafe { win::click_caption(h, x, c.top + scaled(mon, 16.0), 20) };
+    }
+    let began = Instant::now();
+    loop {
+        pause(10, cx).await;
+        if cx.update(|cx| crate::flip::running(cx)).map_err(gone)? {
+            return Ok(Some(true));
+        }
+        if began.elapsed() > Duration::from_secs(2) {
+            return Ok(Some(false));
+        }
+    }
 }
 
 /// The badge grows into the floating view and shrinks back, twice: every
@@ -629,7 +766,6 @@ async fn float(
     report: &mut String,
     cx: &mut AsyncApp,
 ) -> Result<(), String> {
-    let gone = |_| "the app went away".to_string();
     let mon = win::primary_monitor();
     let Some(badge) = cx.update(|cx| crate::overlay::placed(cx)).map_err(gone)? else {
         return Err("no badge to grow".into());
@@ -850,7 +986,6 @@ async fn float_wheel(
     report: &mut String,
     cx: &mut AsyncApp,
 ) -> Result<(), String> {
-    let gone = |_| "the app went away".to_string();
     let found = cx
         .update(|cx| crate::overlay::hwnd(cx).zip(crate::overlay::first_strip(cx)))
         .map_err(gone)?;

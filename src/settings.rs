@@ -709,8 +709,292 @@ fn views(cfg: &Config, p: &Palette) -> Vec<AnyElement> {
     ]
 }
 
-#[allow(clippy::too_many_lines, reason = "split in cleanup step 4")]
 fn badges(cfg: &Config, p: &Palette) -> Vec<AnyElement> {
+    vec![
+        notifications(cfg, p),
+        corner_badge(cfg, p),
+        floating_view(cfg, p),
+        badge_number(cfg, p),
+    ]
+}
+
+/// The notifications Windows shows.
+fn notifications(cfg: &Config, p: &Palette) -> AnyElement {
+    group_with_note(
+        "Notifications",
+        "Shown by Windows, which holds them back in Do not disturb.",
+        vec![
+            flag(
+                "notify-review",
+                "A review is asked of you",
+                "When a pull request in your repos asks for your review.",
+                Setting::NotifyReview,
+                cfg.github_prs,
+                cfg,
+                p,
+            ),
+            flag(
+                "notify-new-pr",
+                "A pull request is opened",
+                "When someone opens a pull request in one of your repos.",
+                Setting::NotifyNewPr,
+                cfg.github_prs,
+                cfg,
+                p,
+            ),
+            flag(
+                "notify-checks",
+                "Checks fail",
+                "When an open pull request's checks turn red.",
+                Setting::NotifyChecks,
+                cfg.github_prs,
+                cfg,
+                p,
+            ),
+            flag(
+                "notify-behind",
+                "A repo falls behind",
+                "When a fetch brings in commits you haven't pulled.",
+                Setting::NotifyBehind,
+                true,
+                cfg,
+                p,
+            ),
+            flag(
+                "notify-new-branch",
+                "A new branch appears",
+                "When a fetch brings in a branch that wasn't on the remote before.",
+                Setting::NotifyNewBranch,
+                true,
+                cfg,
+                p,
+            ),
+            flag(
+                "notify-new-commits",
+                "New commits arrive",
+                "When a fetch brings in commits on any remote branch, not your own pushes.",
+                Setting::NotifyNewCommits,
+                true,
+                cfg,
+                p,
+            ),
+        ],
+        p,
+    )
+}
+
+/// The corner badge: whether it shows, where, and when it hides.
+fn corner_badge(cfg: &Config, p: &Palette) -> AnyElement {
+    let on = cfg.overlay.enabled;
+    let corners = CORNERS
+        .iter()
+        .map(|&(c, label)| (label, c == cfg.overlay.corner, TrayAction::SetCorner(c)))
+        .collect();
+    group(
+        "Corner badge",
+        vec![
+            toggle_row(
+                "overlay",
+                "Show the corner badge",
+                "A badge in a corner of the screen. Drag it to move it.",
+                on,
+                true,
+                TrayAction::Toggle(Setting::Overlay),
+                p,
+            ),
+            setting_row(
+                "Corner",
+                "Picking a corner puts a dragged badge back in it.",
+                segmented("corner", corners, on, p),
+                p,
+            )
+            .into_any_element(),
+            flag(
+                "hide-synced",
+                "Hide when all synced",
+                "",
+                Setting::OverlayHideSynced,
+                on,
+                cfg,
+                p,
+            ),
+            flag(
+                "hide-fullscreen",
+                "Hide in fullscreen",
+                "While a fullscreen app or game is in front.",
+                Setting::OverlayHideFullscreen,
+                on,
+                cfg,
+                p,
+            ),
+        ],
+        p,
+    )
+}
+
+/// The floating view the badge grows into, and what brings repos into it.
+fn floating_view(cfg: &Config, p: &Palette) -> AnyElement {
+    let on = cfg.overlay.enabled;
+    let days = if cfg.float_recent_secs().is_some() {
+        cfg.float.recent_days
+    } else {
+        0.0
+    };
+    let auto = on && days > 0.0;
+    let recent = [
+        (0.0, "Off"),
+        (1.0, "1 day"),
+        (3.0, "3 days"),
+        (7.0, "A week"),
+    ]
+    .into_iter()
+    .map(|(d, label)| (label, d == days, TrayAction::SetFloatRecent(d)))
+    .collect();
+    group_with_note(
+        "Floating view",
+        "Right-click the badge and it grows into a small view that stays on top: a row \
+         per repo, its tree and its icon. It lists the repos you pin from their menu and \
+         the ones something new happened in lately. Right-click it again and it is the badge.",
+        vec![
+            setting_row(
+                "Corners",
+                "Of the badge and the view, from square to round.",
+                slider(
+                    1,
+                    cfg.overlay_radius(),
+                    (0.0, cfg.overlay_size() / 2.0, 1.0),
+                    on,
+                    TrayAction::SetOverlayRadius,
+                    p,
+                ),
+                p,
+            ),
+            setting_row(
+                "Background",
+                "From see-through to solid.",
+                slider(
+                    2,
+                    cfg.float_opacity(),
+                    (0.2, 1.0, 0.05),
+                    on,
+                    TrayAction::SetFloatOpacity,
+                    p,
+                ),
+                p,
+            ),
+            setting_row(
+                "Active repos",
+                "Something new in a repo brings it in, after the pinned ones, the latest \
+                 first, for this long. Middle-click one and it stays out until something \
+                 new happens in it again.",
+                segmented("float-recent", recent, on, p),
+                p,
+            ),
+            setting_row(
+                "Order",
+                "Its rows' order. Rows dragged to a place stay there; shake the view hard \
+                 while dragging it and they go back to this order.",
+                sort_stepper(
+                    "float-sort",
+                    cfg.float.sort,
+                    |to| TrayAction::SetFloatSort(to, cfg.float.reverse),
+                    p,
+                ),
+                p,
+            ),
+            setting_row(
+                "Turned round",
+                "What sorts first comes last: with \"Last worked on\", the latest at the \
+                 bottom.",
+                segmented(
+                    "float-reverse",
+                    vec![
+                        (
+                            "Off",
+                            !cfg.float.reverse,
+                            TrayAction::SetFloatSort(cfg.float.sort, false),
+                        ),
+                        (
+                            "On",
+                            cfg.float.reverse,
+                            TrayAction::SetFloatSort(cfg.float.sort, true),
+                        ),
+                    ],
+                    on,
+                    p,
+                ),
+                p,
+            ),
+            flag(
+                "float-on-commit",
+                "New commits",
+                "A commit on any branch, yours or fetched, or a checkout.",
+                Setting::FloatOnCommit,
+                auto,
+                cfg,
+                p,
+            ),
+            flag(
+                "float-on-branch",
+                "New branches",
+                "A branch made here, or one a fetch brings in.",
+                Setting::FloatOnBranch,
+                auto,
+                cfg,
+                p,
+            ),
+            flag(
+                "float-on-pr",
+                "New pull requests",
+                "One opened on its GitHub repo.",
+                Setting::FloatOnPr,
+                auto && cfg.github_prs,
+                cfg,
+                p,
+            ),
+            flag(
+                "float-on-changes",
+                "Local changes",
+                "Files in it start to change.",
+                Setting::FloatOnChanges,
+                auto,
+                cfg,
+                p,
+            ),
+            flag(
+                "float-health",
+                "Health bar",
+                "Along its top: how many repos are synced, need you, or have a problem.",
+                Setting::FloatHealth,
+                on,
+                cfg,
+                p,
+            ),
+            flag(
+                "float-prs",
+                "Pull requests",
+                "Along its bottom: a mark per open pull request.",
+                Setting::FloatPrs,
+                on && cfg.github_prs,
+                cfg,
+                p,
+            ),
+            flag(
+                "float-cards",
+                "Commit cards",
+                "A commit's card when the mouse rests on its dot, as in the panel.",
+                Setting::FloatCards,
+                on,
+                cfg,
+                p,
+            ),
+        ],
+        p,
+    )
+}
+
+/// What the number on the icon and badge counts: one of the kinds of repos, or a category's.
+fn badge_number(cfg: &Config, p: &Palette) -> AnyElement {
     let mut numbers: Vec<AnyElement> = BADGE_NUMBERS
         .iter()
         .enumerate()
@@ -737,276 +1021,12 @@ fn badges(cfg: &Config, p: &Palette) -> Vec<AnyElement> {
             p,
         ));
     }
-    let on = cfg.overlay.enabled;
-    let days = if cfg.float_recent_secs().is_some() {
-        cfg.float.recent_days
-    } else {
-        0.0
-    };
-    let auto = on && days > 0.0;
-    let recent = [
-        (0.0, "Off"),
-        (1.0, "1 day"),
-        (3.0, "3 days"),
-        (7.0, "A week"),
-    ]
-    .into_iter()
-    .map(|(d, label)| (label, d == days, TrayAction::SetFloatRecent(d)))
-    .collect();
-    let corners = CORNERS
-        .iter()
-        .map(|&(c, label)| (label, c == cfg.overlay.corner, TrayAction::SetCorner(c)))
-        .collect();
-    vec![
-        group_with_note(
-            "Notifications",
-            "Shown by Windows, which holds them back in Do not disturb.",
-            vec![
-                flag(
-                    "notify-review",
-                    "A review is asked of you",
-                    "When a pull request in your repos asks for your review.",
-                    Setting::NotifyReview,
-                    cfg.github_prs,
-                    cfg,
-                    p,
-                ),
-                flag(
-                    "notify-new-pr",
-                    "A pull request is opened",
-                    "When someone opens a pull request in one of your repos.",
-                    Setting::NotifyNewPr,
-                    cfg.github_prs,
-                    cfg,
-                    p,
-                ),
-                flag(
-                    "notify-checks",
-                    "Checks fail",
-                    "When an open pull request's checks turn red.",
-                    Setting::NotifyChecks,
-                    cfg.github_prs,
-                    cfg,
-                    p,
-                ),
-                flag(
-                    "notify-behind",
-                    "A repo falls behind",
-                    "When a fetch brings in commits you haven't pulled.",
-                    Setting::NotifyBehind,
-                    true,
-                    cfg,
-                    p,
-                ),
-                flag(
-                    "notify-new-branch",
-                    "A new branch appears",
-                    "When a fetch brings in a branch that wasn't on the remote before.",
-                    Setting::NotifyNewBranch,
-                    true,
-                    cfg,
-                    p,
-                ),
-                flag(
-                    "notify-new-commits",
-                    "New commits arrive",
-                    "When a fetch brings in commits on any remote branch, not your own pushes.",
-                    Setting::NotifyNewCommits,
-                    true,
-                    cfg,
-                    p,
-                ),
-            ],
-            p,
-        ),
-        group(
-            "Corner badge",
-            vec![
-                toggle_row(
-                    "overlay",
-                    "Show the corner badge",
-                    "A badge in a corner of the screen. Drag it to move it.",
-                    on,
-                    true,
-                    TrayAction::Toggle(Setting::Overlay),
-                    p,
-                ),
-                setting_row(
-                    "Corner",
-                    "Picking a corner puts a dragged badge back in it.",
-                    segmented("corner", corners, on, p),
-                    p,
-                )
-                .into_any_element(),
-                flag(
-                    "hide-synced",
-                    "Hide when all synced",
-                    "",
-                    Setting::OverlayHideSynced,
-                    on,
-                    cfg,
-                    p,
-                ),
-                flag(
-                    "hide-fullscreen",
-                    "Hide in fullscreen",
-                    "While a fullscreen app or game is in front.",
-                    Setting::OverlayHideFullscreen,
-                    on,
-                    cfg,
-                    p,
-                ),
-            ],
-            p,
-        ),
-        group_with_note(
-            "Floating view",
-            "Right-click the badge and it grows into a small view that stays on top: a row \
-             per repo, its tree and its icon. It lists the repos you pin from their menu and \
-             the ones something new happened in lately. Right-click it again and it is the badge.",
-            vec![
-                setting_row(
-                    "Corners",
-                    "Of the badge and the view, from square to round.",
-                    slider(
-                        1,
-                        cfg.overlay_radius(),
-                        (0.0, cfg.overlay_size() / 2.0, 1.0),
-                        on,
-                        TrayAction::SetOverlayRadius,
-                        p,
-                    ),
-                    p,
-                ),
-                setting_row(
-                    "Background",
-                    "From see-through to solid.",
-                    slider(
-                        2,
-                        cfg.float_opacity(),
-                        (0.2, 1.0, 0.05),
-                        on,
-                        TrayAction::SetFloatOpacity,
-                        p,
-                    ),
-                    p,
-                ),
-                setting_row(
-                    "Active repos",
-                    "Something new in a repo brings it in, after the pinned ones, the latest \
-                     first, for this long. Middle-click one and it stays out until something \
-                     new happens in it again.",
-                    segmented("float-recent", recent, on, p),
-                    p,
-                ),
-                setting_row(
-                    "Order",
-                    "Its rows' order. Rows dragged to a place stay there; shake the view hard \
-                     while dragging it and they go back to this order.",
-                    sort_stepper(
-                        "float-sort",
-                        cfg.float.sort,
-                        |to| TrayAction::SetFloatSort(to, cfg.float.reverse),
-                        p,
-                    ),
-                    p,
-                ),
-                setting_row(
-                    "Turned round",
-                    "What sorts first comes last: with \"Last worked on\", the latest at the \
-                     bottom.",
-                    segmented(
-                        "float-reverse",
-                        vec![
-                            (
-                                "Off",
-                                !cfg.float.reverse,
-                                TrayAction::SetFloatSort(cfg.float.sort, false),
-                            ),
-                            (
-                                "On",
-                                cfg.float.reverse,
-                                TrayAction::SetFloatSort(cfg.float.sort, true),
-                            ),
-                        ],
-                        on,
-                        p,
-                    ),
-                    p,
-                ),
-                flag(
-                    "float-on-commit",
-                    "New commits",
-                    "A commit on any branch, yours or fetched, or a checkout.",
-                    Setting::FloatOnCommit,
-                    auto,
-                    cfg,
-                    p,
-                ),
-                flag(
-                    "float-on-branch",
-                    "New branches",
-                    "A branch made here, or one a fetch brings in.",
-                    Setting::FloatOnBranch,
-                    auto,
-                    cfg,
-                    p,
-                ),
-                flag(
-                    "float-on-pr",
-                    "New pull requests",
-                    "One opened on its GitHub repo.",
-                    Setting::FloatOnPr,
-                    auto && cfg.github_prs,
-                    cfg,
-                    p,
-                ),
-                flag(
-                    "float-on-changes",
-                    "Local changes",
-                    "Files in it start to change.",
-                    Setting::FloatOnChanges,
-                    auto,
-                    cfg,
-                    p,
-                ),
-                flag(
-                    "float-health",
-                    "Health bar",
-                    "Along its top: how many repos are synced, need you, or have a problem.",
-                    Setting::FloatHealth,
-                    on,
-                    cfg,
-                    p,
-                ),
-                flag(
-                    "float-prs",
-                    "Pull requests",
-                    "Along its bottom: a mark per open pull request.",
-                    Setting::FloatPrs,
-                    on && cfg.github_prs,
-                    cfg,
-                    p,
-                ),
-                flag(
-                    "float-cards",
-                    "Commit cards",
-                    "A commit's card when the mouse rests on its dot, as in the panel.",
-                    Setting::FloatCards,
-                    on,
-                    cfg,
-                    p,
-                ),
-            ],
-            p,
-        ),
-        group_with_note(
-            "Number on the icon and badge",
-            "Their colour always follows sync: red while any repo is unsynced, else green.",
-            numbers,
-            p,
-        ),
-    ]
+    group_with_note(
+        "Number on the icon and badge",
+        "Their colour always follows sync: red while any repo is unsynced, else green.",
+        numbers,
+        p,
+    )
 }
 
 fn folder_icons(cfg: &Config, p: &Palette) -> Vec<AnyElement> {
@@ -1706,7 +1726,6 @@ fn categories_page(
     out
 }
 
-#[allow(clippy::too_many_lines, reason = "split in cleanup step 4")]
 fn category_card(
     cfg: &Config,
     i: usize,
@@ -1716,11 +1735,51 @@ fn category_card(
     view: &Entity<SettingsView>,
     p: &Palette,
 ) -> AnyElement {
+    // The label, typed into in place; its colour; its place.
+    let head = div()
+        .flex()
+        .items_center()
+        .gap_3()
+        .px_4()
+        .py_3()
+        .child(category_label(i, c, editing, view, p))
+        .child(category_tones(cfg, i, c, p))
+        .child(category_place(cfg, i, n, p));
+    // Its filters, any or all of them.
+    let mut rows = vec![
+        head.into_any_element(),
+        category_filters(cfg, i, c, p).into_any_element(),
+    ];
+    rows.extend(category_rows(cfg, i, c, p));
+    let count = rows.len();
+    let mut card = div()
+        .flex()
+        .flex_col()
+        .rounded_lg()
+        .border_1()
+        .border_color(p.border)
+        .bg(p.surface)
+        .overflow_hidden();
+    for (k, row) in rows.into_iter().enumerate() {
+        card = card.child(row);
+        if k + 1 < count {
+            card = card.child(div().mx_4().h(px(1.)).bg(p.border.opacity(0.7)));
+        }
+    }
+    card.into_any_element()
+}
+
+/// A category's label, typed into in place.
+fn category_label(
+    i: usize,
+    c: &Category,
+    editing: Option<&(usize, String)>,
+    view: &Entity<SettingsView>,
+    p: &Palette,
+) -> AnyElement {
     let color = crate::view::tone_color(c.tone, p);
     let hover = p.hover;
-
-    // The label, typed into in place; its colour; its place.
-    let label: AnyElement = match editing {
+    match editing {
         Some((at, text)) if *at == i => div()
             .flex_1()
             .min_w_0()
@@ -1758,33 +1817,40 @@ fn category_card(
                 }
             })
             .into_any_element(),
-    };
-    let tones =
-        div()
-            .flex()
-            .flex_none()
-            .gap_1()
-            .children(
-                crate::config::TONES
-                    .iter()
-                    .enumerate()
-                    .map(|(j, &(tone, _))| {
-                        let on = tone == c.tone;
-                        div()
-                            .id(("category-tone", i * 16 + j))
-                            .size(px(16.))
-                            .rounded_full()
-                            .bg(crate::view::tone_color(tone, p))
-                            .border_2()
-                            .border_color(if on { p.text } else { p.surface })
-                            .when(!on, |d| {
-                                let action = edited(cfg, |v| v[i].tone = tone);
-                                d.cursor_pointer()
-                                    .on_click(move |_, _, cx| send(action.clone(), cx))
-                            })
-                    }),
-            );
-    let place = div()
+    }
+}
+
+/// A category's colour, one of the tones.
+fn category_tones(cfg: &Config, i: usize, c: &Category, p: &Palette) -> gpui::Div {
+    div()
+        .flex()
+        .flex_none()
+        .gap_1()
+        .children(
+            crate::config::TONES
+                .iter()
+                .enumerate()
+                .map(|(j, &(tone, _))| {
+                    let on = tone == c.tone;
+                    div()
+                        .id(("category-tone", i * 16 + j))
+                        .size(px(16.))
+                        .rounded_full()
+                        .bg(crate::view::tone_color(tone, p))
+                        .border_2()
+                        .border_color(if on { p.text } else { p.surface })
+                        .when(!on, |d| {
+                            let action = edited(cfg, |v| v[i].tone = tone);
+                            d.cursor_pointer()
+                                .on_click(move |_, _, cx| send(action.clone(), cx))
+                        })
+                }),
+        )
+}
+
+/// A category's place among the `n`: up, down, or out.
+fn category_place(cfg: &Config, i: usize, n: usize, p: &Palette) -> gpui::Div {
+    div()
         .flex()
         .flex_none()
         .gap_1()
@@ -1809,60 +1875,56 @@ fn category_card(
                 })
             }),
             p,
-        ));
-    let head = div()
-        .flex()
-        .items_center()
-        .gap_3()
-        .px_4()
-        .py_3()
-        .child(label)
-        .child(tones)
-        .child(place);
+        ))
+}
 
-    // Its filters, any or all of them.
-    let chips =
-        div()
-            .flex()
-            .flex_wrap()
-            .gap_2()
-            .children(
-                crate::config::FILTERS
-                    .iter()
-                    .enumerate()
-                    .map(|(j, &(filter, words))| {
-                        let on = c.filters.contains(&filter);
-                        let action = edited(cfg, |v| {
-                            let f = &mut v[i].filters;
-                            if let Some(at) = f.iter().position(|x| *x == filter) {
-                                f.remove(at);
-                            } else {
-                                f.push(filter);
-                            }
-                        });
-                        div()
-                            .id(("category-filter", i * 32 + j))
-                            .px_3()
-                            .py_1()
-                            .rounded_full()
-                            .border_1()
-                            .text_xs()
-                            .cursor_pointer()
-                            .when(on, |d| {
-                                d.bg(p.button)
-                                    .border_color(p.button)
-                                    .text_color(p.button_text)
-                            })
-                            .when(!on, |d| {
-                                d.border_color(p.border)
-                                    .text_color(p.muted)
-                                    .hover(|s| s.bg(hover))
-                            })
-                            .child(words)
-                            .on_click(move |_, _, cx| send(action.clone(), cx))
-                    }),
-            );
-    let filters = div()
+/// A category's filters, each a chip that turns it on or off.
+fn category_chips(cfg: &Config, i: usize, c: &Category, p: &Palette) -> gpui::Div {
+    div()
+        .flex()
+        .flex_wrap()
+        .gap_2()
+        .children(
+            crate::config::FILTERS
+                .iter()
+                .enumerate()
+                .map(|(j, &(filter, words))| {
+                    let on = c.filters.contains(&filter);
+                    let action = edited(cfg, |v| {
+                        let f = &mut v[i].filters;
+                        if let Some(at) = f.iter().position(|x| *x == filter) {
+                            f.remove(at);
+                        } else {
+                            f.push(filter);
+                        }
+                    });
+                    div()
+                        .id(("category-filter", i * 32 + j))
+                        .px_3()
+                        .py_1()
+                        .rounded_full()
+                        .border_1()
+                        .text_xs()
+                        .cursor_pointer()
+                        .when(on, |d| {
+                            d.bg(p.button)
+                                .border_color(p.button)
+                                .text_color(p.button_text)
+                        })
+                        .when(!on, |d| {
+                            d.border_color(p.border)
+                                .text_color(p.muted)
+                                .hover(|s| s.bg(hover))
+                        })
+                        .child(words)
+                        .on_click(move |_, _, cx| send(action.clone(), cx))
+                }),
+        )
+}
+
+/// A category's filters, any or all of them.
+fn category_filters(cfg: &Config, i: usize, c: &Category, p: &Palette) -> gpui::Div {
+    div()
         .flex()
         .flex_col()
         .gap_3()
@@ -1893,9 +1955,13 @@ fn category_card(
                     p,
                 )),
         )
-        .child(chips);
+        .child(category_chips(cfg, i, c, p))
+}
 
-    let mut rows = vec![head.into_any_element(), filters.into_any_element()];
+/// A category's settings under its filters: how far back "lately" looks
+/// when a filter asks, its order, and where its repos show.
+fn category_rows(cfg: &Config, i: usize, c: &Category, p: &Palette) -> Vec<AnyElement> {
+    let mut rows = Vec::new();
     if c.filters
         .iter()
         .any(|f| matches!(f, Filter::Active | Filter::Quiet))
@@ -1972,22 +2038,7 @@ fn category_card(
         |c, on| c.float = on,
     ));
 
-    let count = rows.len();
-    let mut card = div()
-        .flex()
-        .flex_col()
-        .rounded_lg()
-        .border_1()
-        .border_color(p.border)
-        .bg(p.surface)
-        .overflow_hidden();
-    for (k, row) in rows.into_iter().enumerate() {
-        card = card.child(row);
-        if k + 1 < count {
-            card = card.child(div().mx_4().h(px(1.)).bg(p.border.opacity(0.7)));
-        }
-    }
-    card.into_any_element()
+    rows
 }
 
 /// Typing into a category's label: letters add to it, Backspace takes one
