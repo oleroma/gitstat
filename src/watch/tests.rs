@@ -1,4 +1,3 @@
-
 use super::*;
 use notify::event::{DataChange, MetadataKind, RenameMode};
 

@@ -1,4 +1,3 @@
-
 use super::*;
 
 const GREEN: [u8; 3] = [46, 160, 67];

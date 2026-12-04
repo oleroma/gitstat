@@ -1,4 +1,3 @@
-
 use super::*;
 
 /// The shared spec's status cases (`spec/status/labels.json`), whose text and sync the

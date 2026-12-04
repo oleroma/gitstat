@@ -1,4 +1,3 @@
-
 use super::*;
 use FolderIconMode::{RepoSvg, Status};
 use std::cell::RefCell;
