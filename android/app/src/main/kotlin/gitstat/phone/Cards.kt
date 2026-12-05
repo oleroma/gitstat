@@ -52,15 +52,29 @@ object Details {
 
 private val LOCAL = DateTimeFormatter.ofPattern("EEE d MMM yyyy, HH:mm").withZone(ZoneId.systemDefault())
 
+/** How much of a commit a [CommitBody] says, and how big. */
+enum class BodyLook {
+    /** The whole card, its subject first. */
+    WHOLE,
+
+    /** The whole card, small: for the chronology's narrow cards. */
+    SMALL,
+
+    /** All but its message, which shows above the card already. */
+    DETAILS,
+}
+
 /**
  * What a commit's card says, as the PC's open cells and chronology cards do: its message first
- * (its subject with [subject], then the rest; none without [message], when it shows above the
- * card already), then its short id in its dot's colour, who and when, its size,
- * and its branches and what its colour says, then copy and open buttons. [small] for the
- * chronology's narrow cards.
+ * (as [look] says), then its short id in its dot's colour, who and when, its size, and its
+ * branches and what its colour says, then copy and open buttons.
  */
 @Composable
-fun CommitBody(p: Picked, subject: Boolean, modifier: Modifier = Modifier, small: Boolean = false, message: Boolean = true) {
+fun CommitBody(p: Picked, look: BodyLook, modifier: Modifier = Modifier) {
+    val small = when (look) {
+        BodyLook.SMALL -> true
+        BodyLook.WHOLE, BodyLook.DETAILS -> false
+    }
     val c = LocalColors.current
     val context = LocalContext.current
     val uri = LocalUriHandler.current
@@ -68,8 +82,8 @@ fun CommitBody(p: Picked, subject: Boolean, modifier: Modifier = Modifier, small
     val d = detail?.getOrNull()
     val size: TextUnit = if (small) 12.sp else 13.sp
     Column(modifier, verticalArrangement = Arrangement.spacedBy(if (small) 3.dp else 5.dp)) {
-        if (message) {
-            if (subject) Text(p.commit.subject, color = c.text, fontWeight = FontWeight.SemiBold, fontSize = size)
+        if (look != BodyLook.DETAILS) {
+            Text(p.commit.subject, color = c.text, fontWeight = FontWeight.SemiBold, fontSize = size)
             val body = d?.message?.substringAfter('\n', "")?.trim().orEmpty().ifEmpty { p.commit.body }
             if (body.isNotEmpty()) Text(body, color = c.text, fontSize = size)
         }

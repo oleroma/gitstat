@@ -521,7 +521,7 @@ private fun ChronoCard(
                         drawRect(Brush.verticalGradient(listOf(bg.copy(alpha = 0f), bg), startY = size.height - f, endY = size.height), Offset(0f, size.height - f), Size(size.width, f))
                     },
             ) {
-                CommitBody(pick(repo, tree, g.rows[l.shown], inks), subject = true, small = true)
+                CommitBody(pick(repo, tree, g.rows[l.shown], inks), BodyLook.SMALL)
             }
             Column(
                 Modifier.align(Alignment.TopEnd).padding(4.dp),
