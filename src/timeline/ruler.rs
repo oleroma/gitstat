@@ -90,13 +90,7 @@ pub(super) fn chrono_ruler(
             .or_else(|| scale.was.as_ref().and_then(|w| w.slots.clone()));
         let in_slots = t * slotted;
         if let Some(slots) = slots.filter(|_| in_slots > 0.0) {
-            chrono_lanes(
-                (left, right, top, k),
-                (scale, strip, &slots),
-                (m.hot, m.lit, m.t, in_slots),
-                colors,
-                window,
-            );
+            r.lanes(&slots, m, in_slots, colors, window);
         }
     });
     // A hair line along its foot, under the trees and their labels both.
@@ -372,201 +366,149 @@ pub(crate) fn segmented<const N: usize>(
     })
 }
 
-/// The panel's ruler side by side: a lane for each level, the coarsest
-/// on top. A slot that opens is a dot on its level's lane with its words
-/// beside it, lit under the mouse; opened, it stretches into a pill along
-/// its lane over the slots it opened into, whose dots, darker, lie on the
-/// lane under it. A slot that doesn't open (a single commit) has its words
-/// alone.
-pub(super) fn chrono_lanes(
-    (left, right, top, k): (f32, f32, f32, f32),
-    (scale, strip, slots): (&chrono::Scale, f32, &chrono::Slots),
-    (hot, lit, open_t, t): (Option<(chrono::Level, i64)>, bool, f32, f32),
-    colors: &Colors,
-    window: &mut Window,
-) {
-    use crate::scene::text::{Align, Look, paint, width};
-    let s = window.scale_factor();
-    let dev = |v: f32| (v * s).round() as i32;
-    let offset = local_offset();
-    let half = chrono::SLOT / 2.0;
-    let lane = |d: f32| top + (chrono::LANE_TOP + d * chrono::LANE) * k;
-    let ground = if lit {
-        ink::over(colors.ruler.opacity(0.10 * open_t), colors.bg)
-    } else {
-        colors.bg
-    };
-    let seen = |a: f32, b: f32| b >= left && a <= right;
-    // A row going back into the one it came out of eases to its lane.
-    let toggled = scale
-        .was
-        .as_ref()
-        .filter(|w| w.e < 1.0)
-        .and_then(|w| Some((w.slots.as_ref()?, w.e)))
-        .filter(|(was, _)| was.level == slots.level);
-    let depth_of = |r: &chrono::SlotRow| match toggled {
-        Some((was, e)) if !was.place.contains_key(&(r.level, r.start.to_bits())) => {
-            (r.depth as f32 - 1.0).max(0.0) + e
-        }
-        _ => r.depth as f32,
-    };
-    // Every row is a pill along its lane holding its name: one closed
-    // as long as its slot, right over its stack; one open over all the
-    // slots it opened into; a commit's with the second it was made.
-    let mut pills: Vec<(f32, f32, f32, &chrono::SlotRow)> = Vec::new();
-    for &o in &slots.opened {
-        let (r, last) = (&slots.rows[o], slots.last_under(o));
-        let (Some(newest), Some(oldest)) = (slots.rows.get(o + 1), slots.rows.get(last)) else {
-            continue;
+impl RulerSpan<'_> {
+    /// The panel's ruler side by side: a lane for each level, the coarsest
+    /// on top. A slot that opens is a dot on its level's lane with its words
+    /// beside it, lit under the mouse; opened, it stretches into a pill along
+    /// its lane over the slots it opened into, whose dots, darker, lie on the
+    /// lane under it. A slot that doesn't open (a single commit) has its words
+    /// alone.
+    fn lanes(
+        &self,
+        slots: &chrono::Slots,
+        m: &RulerMarks,
+        t: f32,
+        colors: &Colors,
+        window: &mut Window,
+    ) {
+        let (left, right, top, k) = (self.left, self.right, self.top, self.k);
+        let (scale, strip) = (self.scale, self.strip);
+        let (hot, lit, open_t) = (m.hot, m.lit, m.t);
+        use crate::scene::text::{Align, Look, paint, width};
+        let s = window.scale_factor();
+        let dev = |v: f32| (v * s).round() as i32;
+        let offset = local_offset();
+        let half = chrono::SLOT / 2.0;
+        let lane = |d: f32| top + (chrono::LANE_TOP + d * chrono::LANE) * k;
+        let ground = if lit {
+            ink::over(colors.ruler.opacity(0.10 * open_t), colors.bg)
+        } else {
+            colors.bg
         };
-        let a = left + scale.row_x(strip, oldest) - half + chrono::PILL_IN;
-        let b = left + scale.row_x(strip, newest) + half - chrono::PILL_IN;
-        if seen(a, b) {
-            pills.push((a, b, depth_of(r), r));
-        }
-    }
-    let near = scale.rows_near(slots, strip, -chrono::SLOT, strip + chrono::SLOT);
-    for r in slots.rows[near].iter().filter(|r| !r.open) {
-        let x = left + scale.row_x(strip, r);
-        let (a, b) = (x - half + chrono::PILL_IN, x + half - chrono::PILL_IN);
-        if seen(a, b) {
-            pills.push((a, b, depth_of(r), r));
-        }
-    }
-    if let Some((was, e)) = toggled {
-        for r in &was.rows {
-            if r.open || slots.place.contains_key(&(r.level, r.start.to_bits())) {
-                continue;
+        let seen = |a: f32, b: f32| b >= left && a <= right;
+        // A row going back into the one it came out of eases to its lane.
+        let toggled = scale
+            .was
+            .as_ref()
+            .filter(|w| w.e < 1.0)
+            .and_then(|w| Some((w.slots.as_ref()?, w.e)))
+            .filter(|(was, _)| was.level == slots.level);
+        let depth_of = |r: &chrono::SlotRow| match toggled {
+            Some((was, e)) if !was.place.contains_key(&(r.level, r.start.to_bits())) => {
+                (r.depth as f32 - 1.0).max(0.0) + e
             }
+            _ => r.depth as f32,
+        };
+        // Every row is a pill along its lane holding its name: one closed
+        // as long as its slot, right over its stack; one open over all the
+        // slots it opened into; a commit's with the second it was made.
+        let mut pills: Vec<(f32, f32, f32, &chrono::SlotRow)> = Vec::new();
+        for &o in &slots.opened {
+            let (r, last) = (&slots.rows[o], slots.last_under(o));
+            let (Some(newest), Some(oldest)) = (slots.rows.get(o + 1), slots.rows.get(last)) else {
+                continue;
+            };
+            let a = left + scale.row_x(strip, oldest) - half + chrono::PILL_IN;
+            let b = left + scale.row_x(strip, newest) + half - chrono::PILL_IN;
+            if seen(a, b) {
+                pills.push((a, b, depth_of(r), r));
+            }
+        }
+        let near = scale.rows_near(slots, strip, -chrono::SLOT, strip + chrono::SLOT);
+        for r in slots.rows[near].iter().filter(|r| !r.open) {
             let x = left + scale.row_x(strip, r);
             let (a, b) = (x - half + chrono::PILL_IN, x + half - chrono::PILL_IN);
             if seen(a, b) {
-                pills.push((a, b, (r.depth as f32 - e).max(0.0), r));
+                pills.push((a, b, depth_of(r), r));
             }
         }
-    }
-    // The deepest first, so those going back in pass under the others.
-    pills.sort_by(|a, b| b.2.total_cmp(&a.2));
-    let tall = chrono::PILL * k;
-    // Where the span of the top level changes, its words with the slot's.
-    let mut spans = std::collections::HashSet::new();
-    for &(a, b, d, r) in &pills {
-        let y = lane(d);
-        let on = hot == Some((r.level, r.start as i64));
-        let fill_k = chrono::pill_fill(r.level);
-        // Every row a pill on its lane, a commit's too with the second it
-        // was made. One that opens is a button: lit under the mouse; a
-        // press opens it, or folds it back.
-        {
-            let tone = if on {
-                ink::over(colors.trunk.opacity(0.6 * t), ground)
+        if let Some((was, e)) = toggled {
+            for r in &was.rows {
+                if r.open || slots.place.contains_key(&(r.level, r.start.to_bits())) {
+                    continue;
+                }
+                let x = left + scale.row_x(strip, r);
+                let (a, b) = (x - half + chrono::PILL_IN, x + half - chrono::PILL_IN);
+                if seen(a, b) {
+                    pills.push((a, b, (r.depth as f32 - e).max(0.0), r));
+                }
+            }
+        }
+        // The deepest first, so those going back in pass under the others.
+        pills.sort_by(|a, b| b.2.total_cmp(&a.2));
+        let tall = chrono::PILL * k;
+        // Where the span of the top level changes, its words with the slot's.
+        let mut spans = std::collections::HashSet::new();
+        for &(a, b, d, r) in &pills {
+            let y = lane(d);
+            let on = hot == Some((r.level, r.start as i64));
+            let fill_k = chrono::pill_fill(r.level);
+            // Every row a pill on its lane, a commit's too with the second it
+            // was made. One that opens is a button: lit under the mouse; a
+            // press opens it, or folds it back.
+            {
+                let tone = if on {
+                    ink::over(colors.trunk.opacity(0.6 * t), ground)
+                } else {
+                    ink::over(colors.ruler.opacity(fill_k * t), ground)
+                };
+                let (a0, b0) = (ink::pos(s, a, 1.0), ink::pos(s, b, 1.0));
+                window.paint_quad(
+                    fill(
+                        Bounds::new(
+                            point(px(a0), px(y - tall / 2.0)),
+                            size(px(b0 - a0), px(tall)),
+                        ),
+                        tone,
+                    )
+                    .corner_radii(gpui::Corners::all(px(tall / 2.0))),
+                );
+            }
+            // Its name at its left end, held in view while any of it is.
+            let mut text = chrono::slot_words(r.level, r.start, offset).0;
+            let top_start = slots.level.start(r.start, offset);
+            let (_, key, span) = chrono::slot_words(slots.level, top_start, offset);
+            if r.depth == 0 && !r.open && !span.is_empty() && (spans.insert(key) || a < left + 4.0)
+            {
+                text = format!("{text} {span}");
+            }
+            let at = a.max(left + 2.0) + 8.0;
+            let room = b.min(right) - at - 6.0;
+            if room < 12.0 || k < 0.5 {
+                continue;
+            }
+            // On a dark pill, its words in the ground's colour.
+            let tone = if on || fill_k >= 0.4 {
+                ground.opacity(t)
             } else {
-                ink::over(colors.ruler.opacity(fill_k * t), ground)
+                colors.ruler.opacity(0.85 * t)
             };
-            let (a0, b0) = (ink::pos(s, a, 1.0), ink::pos(s, b, 1.0));
-            window.paint_quad(
-                fill(
-                    Bounds::new(
-                        point(px(a0), px(y - tall / 2.0)),
-                        size(px(b0 - a0), px(tall)),
-                    ),
-                    tone,
-                )
-                .corner_radii(gpui::Corners::all(px(tall / 2.0))),
+            let look = Look::new(10.5, tone);
+            let look = if on || r.open { look.bold() } else { look };
+            let w = width(&text, &look, window).min(room);
+            if w <= 0.0 {
+                continue;
+            }
+            paint(
+                window,
+                &text.into(),
+                &look,
+                (dev(at), dev(y - 6.5)),
+                13.0,
+                Some(dev(room)),
+                Align::Left,
             );
         }
-        // Its name at its left end, held in view while any of it is.
-        let mut text = chrono::slot_words(r.level, r.start, offset).0;
-        let top_start = slots.level.start(r.start, offset);
-        let (_, key, span) = chrono::slot_words(slots.level, top_start, offset);
-        if r.depth == 0 && !r.open && !span.is_empty() && (spans.insert(key) || a < left + 4.0) {
-            text = format!("{text} {span}");
-        }
-        let at = a.max(left + 2.0) + 8.0;
-        let room = b.min(right) - at - 6.0;
-        if room < 12.0 || k < 0.5 {
-            continue;
-        }
-        // On a dark pill, its words in the ground's colour.
-        let tone = if on || fill_k >= 0.4 {
-            ground.opacity(t)
-        } else {
-            colors.ruler.opacity(0.85 * t)
-        };
-        let look = Look::new(10.5, tone);
-        let look = if on || r.open { look.bold() } else { look };
-        let w = width(&text, &look, window).min(room);
-        if w <= 0.0 {
-            continue;
-        }
-        paint(
-            window,
-            &text.into(),
-            &look,
-            (dev(at), dev(y - 6.5)),
-            13.0,
-            Some(dev(room)),
-            Align::Left,
-        );
-    }
-}
-
-/// The stems from an open row's dots down to their cards, whose tops are
-/// at `top`: a stack's dots all lead to its one card.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn chrono_stems(
-    bounds: Bounds<Pixels>,
-    top: f32,
-    groups: &[chrono::Group],
-    fades: &[f32],
-    dots: &[(Point<Pixels>, Dot)],
-    t: f32,
-    g: &RepoGraph,
-    colors: &Colors,
-    window: &mut Window,
-) {
-    let left = f32::from(bounds.left());
-    let s = window.scale_factor();
-    for (gr, &fade) in groups.iter().zip(fades) {
-        let t = t * fade;
-        if t <= 0.0 {
-            continue;
-        }
-        let to = (ink::pos(s, left + gr.attach, 1.0), top);
-        for &row in gr.rows.iter().take(chrono::STEMS) {
-            let Some(&(at, _)) = dots.iter().find(|(_, d)| *d == Dot::Commit(row)) else {
-                continue;
-            };
-            let from = (f32::from(at.x), f32::from(at.y) + DOT + 1.0);
-            let lead = Some(&row) == gr.rows.get(gr.shown);
-            let alpha = if lead { 0.55 } else { 0.25 } * t;
-            let color = ink::over(colors.node(g, row).opacity(alpha), colors.bg);
-            let c = graph::noodle(from, to, (0.0, 1.0));
-            ink::cubic(window, c, 1.0, color, None);
-        }
-        // The dot whose card shows: larger, ringed apart from the tree.
-        let Some(&row) = gr.rows.get(gr.shown) else {
-            continue;
-        };
-        let Some(&(at, _)) = dots.iter().find(|(_, d)| *d == Dot::Commit(row)) else {
-            continue;
-        };
-        let node = colors.node(g, row);
-        let c = (f32::from(at.x), f32::from(at.y));
-        ink::circle(
-            window,
-            c,
-            DOT + 4.0,
-            Some(ink::over(node.opacity(0.18 * t), colors.bg)),
-            Some((1.0, ink::over(node.opacity(0.7 * t), colors.bg), false)),
-        );
-        ink::circle(
-            window,
-            c,
-            DOT + 1.5,
-            Some(ink::over(node.opacity(t), colors.bg)),
-            None,
-        );
     }
 }
 

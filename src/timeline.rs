@@ -26,8 +26,10 @@ mod turn;
 use card::{BODY_LINE_CHARS, BODY_LINES, message_parts};
 pub use chrono::Axis;
 pub use column::{COLUMN_WIDTH, row_lines};
-use paint::{fade, fade_ends, paint_strip, paint_strip_tree, scroll_max, strip_hidden};
-use ruler::{chrono_stems, segmented};
+use paint::{
+    Ink, StripPose, fade, fade_ends, paint_strip, paint_strip_tree, scroll_max, strip_hidden,
+};
+use ruler::segmented;
 pub use turn::{Turning, paint_turning, turned};
 
 use crate::git::RepoStatus;
@@ -439,6 +441,27 @@ type StackGroups = std::cell::RefCell<
         ),
     >,
 >;
+
+/// Who draws a strip's or a column's tree.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TreeBy {
+    /// The strip or column itself.
+    Itself,
+    /// The flip, which draws the tree itself: the strip or column draws
+    /// only its rows' lines and words, and a strip its tag and stash
+    /// marks.
+    Flip,
+}
+
+/// Which window a strip is in.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum StripIn {
+    Panel,
+    /// The floating view: that window is no bigger than the view, so the
+    /// strip says what the mouse rests on itself, and a click opens the
+    /// big window through the panel.
+    Float,
+}
 
 /// A repo's strip in the panel ([`Timelines::strip`]).
 pub struct Strip {
@@ -1243,6 +1266,17 @@ impl Timelines {
         let g = self.slots.get(path)?.graph.as_ref()?;
         Some(g.commits.get(row)?.id.clone())
     }
+}
+
+/// One repo's tree as it is drawn: its graph and path, and the colours it
+/// is drawn in. What the parts of a strip or column (rows, cells, cards,
+/// decks) are all drawn from.
+#[derive(Clone, Copy)]
+struct Draw<'a> {
+    g: &'a RepoGraph,
+    path: &'a Path,
+    colors: &'a Colors,
+    p: &'a Palette,
 }
 
 /// The strip's colours: GitHub's Primer palette.

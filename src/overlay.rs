@@ -51,7 +51,7 @@ use crate::scene::panel::{TINY, line_height};
 use crate::scene::parts::{Key, Part, Picture, Sheet, What, lerp_color};
 use crate::scene::text::Look;
 use crate::state::{AppState, FloatLists, Input};
-use crate::timeline::Timelines;
+use crate::timeline::{StripIn, Timelines, TreeBy};
 use crate::view::{self, Palette, Ui};
 use crate::win;
 use gpui::{
@@ -313,7 +313,8 @@ impl Render for OverlayView {
                 let color = view::status_color(s, &p);
                 let (graph, label, checkout, status) = match &self.timelines {
                     Some(t) => {
-                        let strip = Timelines::strip(t, i, s, &strip_p, true, true, cx);
+                        let strip =
+                            Timelines::strip(t, i, s, &strip_p, TreeBy::Itself, StripIn::Float, cx);
                         (
                             Some(strip.graph),
                             Some(strip.label),

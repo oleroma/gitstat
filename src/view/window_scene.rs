@@ -29,7 +29,7 @@ use crate::scene::window::{
     self as place, CellSpec, HEAD_ICON, HEAD_LINE, HEAD_NAME, HEADLINE, HeadSpec,
 };
 use crate::state::AppState;
-use crate::timeline::Timelines;
+use crate::timeline::{Timelines, TreeBy};
 use gpui::{
     AnyElement, App, Bounds, ContentMask, Context, DispatchPhase, Element, ElementId,
     GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId, IntoElement, LayoutId,
@@ -999,6 +999,8 @@ impl StatusView {
             .then(|| (tone_counts(&state.statuses), sweeping));
 
         let live = staged.is_none();
+        // In a flip, the flip draws the trees.
+        let tree = if live { TreeBy::Itself } else { TreeBy::Flip };
         let settings = live.then(|| {
             hit("settings", true, &p)
                 .rounded_md()
@@ -1089,7 +1091,7 @@ impl StatusView {
                             )
                         }
                         Cell::Repo(repo) => CellPart::Column(seen.then(|| {
-                            let c = Timelines::column(t, i, repo, &p, live, window, cx);
+                            let c = Timelines::column(t, i, repo, &p, tree, window, cx);
                             Box::new(ColumnPart {
                                 repo: Arc::new(repo.clone()),
                                 color: status_color(repo, &p),

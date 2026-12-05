@@ -25,7 +25,7 @@ use crate::scene::panel::{self as place, HEADLINE, MARK, SMALL, TINY, line_heigh
 use crate::scene::parts::{Key, Part, Picture, Sheet, What};
 use crate::scene::text::{self, Look, text};
 use crate::state::AppState;
-use crate::timeline::Timelines;
+use crate::timeline::{StripIn, Timelines, TreeBy};
 use crate::win;
 use gpui::{
     AnyElement, App, AvailableSpace, Bounds, ContentMask, Context, DispatchPhase, Element,
@@ -823,7 +823,9 @@ impl StatusView {
         let health = (state.has_result && !state.statuses.is_empty())
             .then(|| (tone_counts(&state.statuses), sweeping));
 
-        let sections = panel_sections(state, timelines.as_ref(), &p, staged, cx);
+        // In a flip, the flip draws the trees.
+        let tree = if staged { TreeBy::Flip } else { TreeBy::Itself };
+        let sections = panel_sections(state, timelines.as_ref(), &p, tree, cx);
         let tail = panel_tail(state, &p, cx);
 
         let scene = PanelScene {
@@ -973,7 +975,7 @@ fn panel_sections(
     state: &AppState,
     timelines: Option<&gpui::Entity<Timelines>>,
     p: &Palette,
-    staged: bool,
+    tree: TreeBy,
     cx: &App,
 ) -> Vec<SectionPart> {
     let sorted = state.sorted_for_panel();
@@ -1015,7 +1017,7 @@ fn panel_sections(
             repos
                 .iter()
                 .enumerate()
-                .map(|(i, s)| row_part(s, index + i, timelines, p, staged, cx))
+                .map(|(i, s)| row_part(s, index + i, timelines, p, tree, cx))
                 .collect()
         } else {
             Vec::new()
@@ -1041,13 +1043,13 @@ fn row_part(
     index: usize,
     timelines: Option<&gpui::Entity<Timelines>>,
     p: &Palette,
-    staged: bool,
+    tree: TreeBy,
     cx: &App,
 ) -> RowPart {
     let color = status_color(s, p);
     match timelines {
         Some(t) => {
-            let strip = Timelines::strip(t, index, s, p, !staged, false, cx);
+            let strip = Timelines::strip(t, index, s, p, tree, StripIn::Panel, cx);
             RowPart {
                 repo: Arc::new(s.clone()),
                 color,

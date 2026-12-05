@@ -4,8 +4,9 @@
 //! whole message and the files it changed, read on with the wheel.
 //! Ctrl+wheel still flips the stack under it; a right click closes it.
 
+use super::card::CardText;
 use super::chrono::{FLIP_NOTCH, diff_blocks};
-use super::{Colors, RepoGraph, Timelines};
+use super::{Colors, Draw, Timelines};
 use crate::history::{self, FileStat};
 use crate::view::Palette;
 use gpui::{
@@ -91,14 +92,8 @@ impl Timelines {
     }
 
     /// `path`'s commit open whole, filling what holds it, or `None`.
-    pub(super) fn maxed_view(
-        &self,
-        this: &Entity<Timelines>,
-        g: &RepoGraph,
-        path: &Path,
-        colors: &Colors,
-        p: &Palette,
-    ) -> Option<AnyElement> {
+    pub(super) fn maxed_view(&self, this: &Entity<Timelines>, d: Draw) -> Option<AnyElement> {
+        let Draw { g, path, colors, p } = d;
         let m = self.maxed.as_ref().filter(|m| m.path == path)?;
         let n = m.ids.len();
         let pick = self
@@ -112,7 +107,7 @@ impl Timelines {
         let c = &g.commits[row];
         let color = colors.node(g, row);
         let stat = self.stats.get(&id).copied();
-        let mut lines = self.commit_card(g, row, path, colors, p, true)?;
+        let mut lines = self.commit_card(d, row, CardText::Cell)?;
         // Where it is in its stack, and its change at a glance.
         let head = div()
             .flex()

@@ -4,7 +4,8 @@
 //! opened together line up by time. The wheel zooms the ruler, a drag
 //! pans it, and a double click closes the row the same way back.
 
-use super::{Colors, PAD, PRELOAD, RepoGraph, STEP, Timelines, progress};
+use super::card::CardText;
+use super::{Colors, Draw, PAD, PRELOAD, RepoGraph, STEP, Timelines, progress};
 use crate::history::Stat;
 use crate::view::Palette;
 use gpui::{

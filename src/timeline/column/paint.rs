@@ -156,7 +156,7 @@ pub(super) fn commit_at(dots: &[RowHit], pos: Point<Pixels>) -> Option<usize> {
 pub(super) struct ColumnPaint {
     pub(super) graph: Option<Arc<RepoGraph>>,
     pub(super) moving: bool,
-    pub(super) tree: bool,
+    pub(super) tree: TreeBy,
     pub(super) guides: Arc<Vec<(f32, f32)>>,
     pub(super) time_e: f32,
     pub(super) colors: Colors,
@@ -209,7 +209,7 @@ impl ColumnPaint {
         if self.moving {
             window.request_animation_frame();
         }
-        if !self.tree {
+        if self.tree == TreeBy::Flip {
             return;
         }
         let dots = window.with_content_mask(Some(ContentMask { bounds }), |window| {

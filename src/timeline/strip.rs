@@ -27,19 +27,17 @@ const END_SLACK: f32 = 0.5;
 impl Timelines {
     /// One repo's strip in the panel: what lies under its row's parts (its
     /// tree, and where the mouse finds its label), and its label's words
-    /// for the scene to draw. `float`, it is the floating view's: that
-    /// window is no bigger than the view, so it says what the mouse rests
-    /// on itself, and a click opens the big window through the panel.
-    #[allow(clippy::too_many_arguments)]
+    /// for the scene to draw.
     pub fn strip(
         this: &Entity<Timelines>,
         index: usize,
         status: &RepoStatus,
         p: &Palette,
-        tree: bool,
-        float: bool,
+        tree: TreeBy,
+        within: StripIn,
         cx: &App,
     ) -> Strip {
+        let float = within == StripIn::Float;
         let t = this.read(cx);
         let path = status.path.clone();
         let slot = t.slots.get(&path);
@@ -79,23 +77,22 @@ impl Timelines {
             Some(g) if open_t > 0.0 => t.strip_groups(g, &scale, width),
             _ => Vec::new(),
         });
-        let (cards, decks_moving) = match &graph {
-            Some(g) if open_t > 0.0 => t.chrono_cards(
-                this,
-                g,
-                &path,
-                &groups,
-                (cards_top, width, open_t),
-                g.info.web.as_deref(),
-                &colors,
-                p,
-            ),
+        let draw = |g| Draw {
+            g,
+            path: &path,
+            colors: &colors,
+            p,
+        };
+        let (cards, decks_moving) = match graph.as_deref() {
+            Some(g) if open_t > 0.0 => {
+                t.chrono_cards(this, draw(g), &groups, cards_top, width, open_t)
+            }
             _ => (Vec::new(), false),
         };
         let maxed = graph
-            .as_ref()
+            .as_deref()
             .filter(|_| open_t > 0.0)
-            .and_then(|g| t.strip_maxed(this, g, &path, &groups, cards_top, &colors, p));
+            .and_then(|g| t.strip_maxed(this, draw(g), &groups, cards_top));
         let wanted: Vec<usize> = groups
             .iter()
             .filter_map(|g| g.rows.get(g.shown).copied())
@@ -132,7 +129,10 @@ impl Timelines {
             grow,
             copied,
             dirty,
-            tree,
+            ink: match tree {
+                TreeBy::Itself => Ink::Whole,
+                TreeBy::Flip => Ink::Marks,
+            },
             time,
             colors,
             surface: p.surface,
@@ -140,20 +140,19 @@ impl Timelines {
             ruler,
             below,
             moving,
-            stem_fades: vec![1.0; groups.len()],
             groups,
             bounds: strip_bounds.clone(),
             dots: strip_dots.clone(),
             entity: this.clone(),
             path: path.clone(),
-            float,
+            within,
             is_open,
             web,
             picks: picks.clone(),
         }
         .into_canvas(this.clone(), path.clone(), wanted);
 
-        let wheel = strip_wheel(this.clone(), path.clone(), float);
+        let wheel = strip_wheel(this.clone(), path.clone(), within);
         let on_graph = GraphWheel {
             entity: this.clone(),
             path: path.clone(),
@@ -189,7 +188,7 @@ impl Timelines {
         }
         lines.push((status_text.clone(), status_color));
         lines.extend(crate::view::status_details(status, p));
-        let label = strip_label(this, index, status, p, float, lines, wheel);
+        let label = strip_label(this, index, status, p, within, lines, wheel);
         Strip {
             graph: graph_slot,
             label,
@@ -219,17 +218,14 @@ impl Timelines {
 
     /// The commit opened whole, over its stack's card from its top (`top`
     /// down the strip) to the strip's foot, as wide as the card.
-    #[allow(clippy::too_many_arguments)]
     fn strip_maxed(
         &self,
         this: &Entity<Timelines>,
-        g: &RepoGraph,
-        path: &Path,
+        d: Draw,
         groups: &[Group],
         top: f32,
-        colors: &Colors,
-        p: &Palette,
     ) -> Option<AnyElement> {
+        let Draw { g, path, .. } = d;
         let lead = &self.maxed.as_ref().filter(|m| m.path == path)?.ids[0];
         let gr = groups.iter().find(|gr| {
             gr.rows
@@ -237,7 +233,7 @@ impl Timelines {
                 .and_then(|&r| g.commits.get(r))
                 .is_some_and(|c| &c.id == lead)
         })?;
-        let view = self.maxed_view(this, g, path, colors, p)?;
+        let view = self.maxed_view(this, d)?;
         Some(
             div()
                 .absolute()
@@ -330,7 +326,7 @@ struct StripPaint {
     grow: Grow,
     copied: Option<usize>,
     dirty: bool,
-    tree: bool,
+    ink: Ink,
     time: Option<(Scale, f32)>,
     colors: Colors,
     surface: Hsla,
@@ -339,19 +335,76 @@ struct StripPaint {
     below: f32,
     moving: bool,
     groups: Arc<Vec<Group>>,
-    stem_fades: Vec<f32>,
     /// Where it was last painted, and its dots then, for the wheel.
     bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     dots: Rc<RefCell<Dots>>,
     entity: Entity<Timelines>,
     path: PathBuf,
-    float: bool,
+    within: StripIn,
     is_open: bool,
     web: Option<String>,
     picks: Picks,
 }
 
 impl StripPaint {
+    /// The stems from an open row's dots down to their cards, whose tops are
+    /// at `top`: a stack's dots all lead to its one card.
+    fn paint_stems(
+        &self,
+        g: &RepoGraph,
+        bounds: Bounds<Pixels>,
+        top: f32,
+        dots: &[(Point<Pixels>, Dot)],
+        window: &mut Window,
+    ) {
+        let Some((_, t)) = self.time else {
+            return;
+        };
+        let colors = &self.colors;
+        let left = f32::from(bounds.left());
+        let s = window.scale_factor();
+        for gr in self.groups.iter() {
+            if t <= 0.0 {
+                continue;
+            }
+            let to = (ink::pos(s, left + gr.attach, 1.0), top);
+            for &row in gr.rows.iter().take(chrono::STEMS) {
+                let Some(&(at, _)) = dots.iter().find(|(_, d)| *d == Dot::Commit(row)) else {
+                    continue;
+                };
+                let from = (f32::from(at.x), f32::from(at.y) + DOT + 1.0);
+                let lead = Some(&row) == gr.rows.get(gr.shown);
+                let alpha = if lead { 0.55 } else { 0.25 } * t;
+                let color = ink::over(colors.node(g, row).opacity(alpha), colors.bg);
+                let c = graph::noodle(from, to, (0.0, 1.0));
+                ink::cubic(window, c, 1.0, color, None);
+            }
+            // The dot whose card shows: larger, ringed apart from the tree.
+            let Some(&row) = gr.rows.get(gr.shown) else {
+                continue;
+            };
+            let Some(&(at, _)) = dots.iter().find(|(_, d)| *d == Dot::Commit(row)) else {
+                continue;
+            };
+            let node = colors.node(g, row);
+            let c = (f32::from(at.x), f32::from(at.y));
+            ink::circle(
+                window,
+                c,
+                DOT + 4.0,
+                Some(ink::over(node.opacity(0.18 * t), colors.bg)),
+                Some((1.0, ink::over(node.opacity(0.7 * t), colors.bg), false)),
+            );
+            ink::circle(
+                window,
+                c,
+                DOT + 1.5,
+                Some(ink::over(node.opacity(t), colors.bg)),
+                None,
+            );
+        }
+    }
+
     /// The canvas that paints it; while it shows, the row's commits and
     /// the `wanted` cards load.
     fn into_canvas(
@@ -405,41 +458,28 @@ impl StripPaint {
         );
         let time = self.time.as_ref().map(|(s, t)| (s, *t));
         let dots = window.with_content_mask(Some(ContentMask { bounds: mask }), |window| {
-            paint_strip(
-                band,
-                &g,
-                self.scroll,
-                self.grow,
-                self.copied,
-                self.dirty,
-                (self.tree, true),
+            let pose = StripPose {
+                scroll: self.scroll,
+                grow: self.grow,
+                copied: self.copied,
+                dirty: self.dirty,
+                ink: self.ink,
                 time,
-                &self.colors,
-                window,
-            )
+            };
+            paint_strip(band, &g, pose, &self.colors, window)
         });
         let ends = strip_hidden(band, &g, self.scroll, self.dirty, time, window);
         fade(bounds, self.surface, ends, window);
         if self.grey > 0.0 {
             window.paint_quad(fill(bounds, self.surface.opacity(GREY_OPACITY * self.grey)));
         }
-        if let Some((_, t)) = self.time {
+        if self.time.is_some() {
             let top = f32::from(band.bottom()) + chrono::STEM;
             window.with_content_mask(Some(ContentMask { bounds }), |window| {
-                chrono_stems(
-                    bounds,
-                    top,
-                    &self.groups,
-                    &self.stem_fades,
-                    &dots,
-                    t,
-                    &g,
-                    &self.colors,
-                    window,
-                );
+                self.paint_stems(&g, bounds, top, &dots, window);
             });
         }
-        if !self.tree {
+        if let Ink::Marks = self.ink {
             return;
         }
         // Only dots that show can be hovered: not ones past the strip's
@@ -458,7 +498,7 @@ impl StripPaint {
             left: f32::from(bounds.left()),
             width: f32::from(bounds.size.width),
             dirty: self.dirty,
-            float: self.float,
+            within: self.within,
             is_open: self.is_open,
             web: self.web,
             picks: self.picks,
@@ -494,7 +534,7 @@ struct Pointer {
     left: f32,
     width: f32,
     dirty: bool,
-    float: bool,
+    within: StripIn,
     is_open: bool,
     web: Option<String>,
     picks: Picks,
@@ -554,7 +594,7 @@ impl Pointer {
         match on_commit {
             // A double click on a commit's dot opens the row down to that
             // commit, alone at its finest level.
-            Some(row) if double && !self.float => {
+            Some(row) if double && self.within == StripIn::Panel => {
                 let x = f32::from(e.position.x) - self.left;
                 let width = self.width;
                 self.entity
@@ -562,12 +602,11 @@ impl Pointer {
             }
             // Elsewhere it opens the row into its chronology; open, only
             // its title closes it.
-            _ if double && (self.float || !self.is_open) => {
-                let (float, width) = (self.float, self.width);
-                self.entity.update(cx, |t, cx| {
-                    if float {
-                        t.scroll_home(path, cx);
-                    } else {
+            _ if double && (self.within == StripIn::Float || !self.is_open) => {
+                let (within, width) = (self.within, self.width);
+                self.entity.update(cx, |t, cx| match within {
+                    StripIn::Float => t.scroll_home(path, cx),
+                    StripIn::Panel => {
                         t.chrono_press = None;
                         t.toggle_chrono(path, width, cx);
                     }
@@ -630,7 +669,7 @@ impl Pointer {
 /// on the strip. Shift+wheel, which Windows sends sideways, scrolls every
 /// strip through time; a sideways swipe or tilt scrolls this one. Up or
 /// left goes back in time.
-fn strip_wheel(entity: Entity<Timelines>, path: PathBuf, float: bool) -> Wheel {
+fn strip_wheel(entity: Entity<Timelines>, path: PathBuf, within: StripIn) -> Wheel {
     Rc::new(move |e: &ScrollWheelEvent, cx: &mut App| {
         let d = e.delta.pixel_delta(px(NOTCH));
         let (x, y) = (f32::from(d.x), f32::from(d.y));
@@ -638,7 +677,7 @@ fn strip_wheel(entity: Entity<Timelines>, path: PathBuf, float: bool) -> Wheel {
             (if x != 0.0 { x } else { y }, true)
         } else if x.abs() > y.abs() {
             (x, false)
-        } else if float {
+        } else if within == StripIn::Float {
             // The floating view's trees each go their own way, with the
             // plain wheel too.
             (y, false)
@@ -746,7 +785,7 @@ fn strip_label(
     index: usize,
     status: &RepoStatus,
     p: &Palette,
-    float: bool,
+    within: StripIn,
     lines: Vec<(String, Hsla)>,
     wheel: Wheel,
 ) -> AnyElement {
@@ -757,7 +796,7 @@ fn strip_label(
         .size_full()
         .cursor_pointer()
         .hover(|s| s.bg(p.hover))
-        .when(!float, |d| {
+        .when(within == StripIn::Panel, |d| {
             let status = status.clone();
             d.on_scroll_wheel(move |e: &ScrollWheelEvent, _, cx| wheel(e, cx))
                 .on_mouse_down(gpui::MouseButton::Right, move |_, window, cx| {
@@ -777,7 +816,9 @@ fn strip_label(
                     });
                 })
         })
-        .when(!float, |d| d.tooltip(crate::view::tip(lines, p)))
+        .when(within == StripIn::Panel, |d| {
+            d.tooltip(crate::view::tip(lines, p))
+        })
         .into_any_element()
 }
 
