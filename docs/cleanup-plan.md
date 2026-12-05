@@ -56,12 +56,39 @@ complexity 25.
    so today's code passes, and list the functions closest to them. Allow today's worst offenders by
    name (`#[allow]` with a one-line reason) rather than raising the limits for everyone.
    Kotlin: none for now (detekt would be a new tool; ask Olex first).
-4. **Split the worst functions,** one area per branch, worst first: `timeline.rs strip`, then
+4. ✅ **Split the worst functions,** one area per branch, worst first: `timeline.rs strip`, then
    `selftest.rs` (`run`, `float`), `column.rs column`, `overlay.rs sync`, `app.rs on_action`.
    Add tests first where a function has none. After each, remove its `#[allow]` and lower the limits.
-5. **Split the huge files** by responsibility while doing step 4 (no file over ~1,500 lines).
-6. **Style pass** per area, alongside step 4: named constants for bare numbers, `match` for nested
+5. ✅ **Split the huge files** by responsibility while doing step 4 (no file over ~1,500 lines).
+6. ✅ **Style pass** per area, alongside step 4: named constants for bare numbers, `match` for nested
    ifs, early returns. Don't churn code you aren't otherwise touching.
+
+## Done (steps 4–6, one branch: `split-big-functions`)
+Olex asked for the rest in one branch rather than one per step.
+- Step 4: every function that carried an `#[allow]` is split into named helpers (paint and pointer
+  structs for canvases, one helper per settings card or self-test round), and no `#[allow]` for
+  `too_many_lines` or `cognitive_complexity` is left. The limits stay at 200 lines and complexity
+  30: the longest functions now sit just under 200 (`selftest.rs float`, `probe.rs run`,
+  `chrono.rs chrono_cards`), so lowering the line limit would mean splitting those too.
+- Step 5: no Rust file is over 1,500 lines. Test modules over a few hundred lines moved to their own
+  `tests.rs` (`config`, `git`, `watch`, `monitor`, `repo_icon`, `folder_icons`); the big UI files
+  became modules: `timeline/{card,paint,ruler}.rs`, `timeline/chrono/{view,stacks,cards}.rs`,
+  `timeline/column/{geometry,glance,paint}.rs`, `overlay/{scene,mouse,placing}.rs`,
+  `settings/{controls,categories}.rs`, `view/prs.rs`. Code moved as it was.
+- Step 6: no churn. The code that was split was tidied where it was rewritten (early returns, fewer
+  nested closures); moved code was left as it was. The style rules apply to code as it's next changed.
+
+- Phone app (Olex asked for it on the same branch): detekt 1.23.8 runs in the phone's full check
+  (`phone-gradle detekt :app:lintRelease`) with the same limits as clippy, 200 lines and cognitive
+  complexity 30 (`android/detekt.yml`, those two rules only). Every Kotlin function over them is
+  split: draw code into pen classes over `DrawScope` (`StripPen`, `TreePen`, `RulerPen`), gestures
+  into `ChronoTouch`, big composables into one per part. The app's own lint warnings are fixed
+  (UseKtx, ModifierParameter, UnusedAttribute, DataExtractionRules: nothing goes to a backup
+  or a new phone, as `allowBackup="false"` already said for older Androids); left as they are: GradleDependency
+  (library upgrades, not cleanup), OldTargetApi (a target SDK upgrade), TrustAllX509TrustManager
+  (inside the JGit jar), ScopedStorage (cloning needs all-files access) and ChromeOsAbiSupport (the
+  Rust core is built for arm64 only). One ObsoleteSdkInt stays too: without its `-v26`, the launcher icon
+  folder (`mipmap-anydpi-v26`) broke the PC's resource linking.
 
 Keep this apart from the git.exe spawning fix (the PC memory leak): that's a bug fix with its own
 test, not a refactor.

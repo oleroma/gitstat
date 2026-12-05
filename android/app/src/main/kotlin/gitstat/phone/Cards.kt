@@ -60,7 +60,7 @@ private val LOCAL = DateTimeFormatter.ofPattern("EEE d MMM yyyy, HH:mm").withZon
  * chronology's narrow cards.
  */
 @Composable
-fun CommitBody(p: Picked, subject: Boolean, small: Boolean = false, modifier: Modifier = Modifier, message: Boolean = true) {
+fun CommitBody(p: Picked, subject: Boolean, modifier: Modifier = Modifier, small: Boolean = false, message: Boolean = true) {
     val c = LocalColors.current
     val context = LocalContext.current
     val uri = LocalUriHandler.current

@@ -327,41 +327,49 @@ private fun clock(secs: Long, seconds: Boolean): String {
 
 /** The ticks of [unit] from [from] to [to] (local time [offset] seconds ahead of UTC): each one's time and its label. */
 fun ticks(unit: Unit, from: Double, to: Double, offset: Long): Ticks {
-    val out = mutableListOf<Pair<Long, String>>()
     val lo = floor(from).toLong() + offset
     val hi = ceil(to).toLong() + offset
-    when (unit.kind) {
-        Unit.Kind.MONTHS, Unit.Kind.YEARS -> {
-            val months = if (unit.kind == Unit.Kind.YEARS) unit.n * 12 else unit.n
-            val (y0, m0, _) = civil(Math.floorDiv(lo, 86_400L))
-            var k = Math.floorDiv(y0 * 12 + m0 - 1, months) * months
-            while (true) {
-                val y = Math.floorDiv(k, 12L)
-                val m = Math.floorMod(k, 12L) + 1
-                val t = daysFromCivil(y, m, 1) * 86_400
-                if (t > hi || out.size >= 400) break
-                if (t >= lo) out += (t - offset) to (if (m == 1L) y.toString() else MONTHS[(m - 1).toInt()])
-                k += months
+    return when (unit.kind) {
+        Unit.Kind.MONTHS, Unit.Kind.YEARS -> monthTicks(unit, lo, hi, offset)
+        else -> stepTicks(unit, lo, hi, offset)
+    }
+}
+
+/** [ticks] of months or years, from local [lo] to [hi]: on the first of a month. */
+private fun monthTicks(unit: Unit, lo: Long, hi: Long, offset: Long): Ticks {
+    val out = mutableListOf<Pair<Long, String>>()
+    val months = if (unit.kind == Unit.Kind.YEARS) unit.n * 12 else unit.n
+    val (y0, m0, _) = civil(Math.floorDiv(lo, 86_400L))
+    var k = Math.floorDiv(y0 * 12 + m0 - 1, months) * months
+    while (true) {
+        val y = Math.floorDiv(k, 12L)
+        val m = Math.floorMod(k, 12L) + 1
+        val t = daysFromCivil(y, m, 1) * 86_400
+        if (t > hi || out.size >= 400) break
+        if (t >= lo) out += (t - offset) to (if (m == 1L) y.toString() else MONTHS[(m - 1).toInt()])
+        k += months
+    }
+    return out
+}
+
+/** [ticks] of a fixed step (seconds up to weeks), from local [lo] to [hi]. */
+private fun stepTicks(unit: Unit, lo: Long, hi: Long, offset: Long): Ticks {
+    val out = mutableListOf<Pair<Long, String>>()
+    val step = unit.approxSecs().roundToLong()
+    // Days and weeks from midnight; a week from a Monday.
+    val base = if (unit.kind == Unit.Kind.DAYS && unit.n == 7L) 4 * 86_400L else 0L
+    var t = Math.floorDiv(lo - base, step) * step + base
+    while (t <= hi && out.size < 400) {
+        if (t >= lo) {
+            val secs = Math.floorMod(t, 86_400L)
+            val label = when {
+                secs == 0L -> civil(Math.floorDiv(t, 86_400L)).let { (_, m, d) -> "${MONTHS[(m - 1).toInt()]} $d" }
+                secs % 60 != 0L -> clock(secs, true)
+                else -> clock(secs, false)
             }
+            out += (t - offset) to label
         }
-        else -> {
-            val step = unit.approxSecs().roundToLong()
-            // Days and weeks from midnight; a week from a Monday.
-            val base = if (unit.kind == Unit.Kind.DAYS && unit.n == 7L) 4 * 86_400L else 0L
-            var t = Math.floorDiv(lo - base, step) * step + base
-            while (t <= hi && out.size < 400) {
-                if (t >= lo) {
-                    val secs = Math.floorMod(t, 86_400L)
-                    val label = when {
-                        secs == 0L -> civil(Math.floorDiv(t, 86_400L)).let { (_, m, d) -> "${MONTHS[(m - 1).toInt()]} $d" }
-                        secs % 60 != 0L -> clock(secs, true)
-                        else -> clock(secs, false)
-                    }
-                    out += (t - offset) to label
-                }
-                t += step
-            }
-        }
+        t += step
     }
     return out
 }

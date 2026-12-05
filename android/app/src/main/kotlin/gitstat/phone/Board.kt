@@ -34,6 +34,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.gestures.scrollable
+import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -304,6 +305,54 @@ private fun Pill(repo: Repo, selected: Boolean, onClick: () -> Unit) {
     }
 }
 
+/** A repo page's header: its icon, name and place, its branches by fate, and its clone on the phone. */
+@Composable
+private fun PageHeader(repo: Repo, login: String, position: String) {
+    val c = LocalColors.current
+    Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+        RepoMark(repo, 24.dp)
+        Spacer(Modifier.width(10.dp))
+        Text(
+            repo.name,
+            color = c.text,
+            fontWeight = FontWeight.SemiBold,
+            fontSize = 17.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        Text(position, color = c.muted, fontSize = 12.sp)
+    }
+    // The repo summed up, as the PC's column header: its branches by fate, each count in its colour.
+    val fates = remember(repo) { gitstat.core.RepoHealth.of(repo, System.currentTimeMillis() / 1000).fates }
+    val tones = mapOf(gitstat.core.Fate.MERGED to c.purple, gitstat.core.Fate.IN_REVIEW to c.green, gitstat.core.Fate.HANGING to c.red)
+    Text(
+        androidx.compose.ui.text.buildAnnotatedString {
+            val parts = gitstat.core.Fate.entries.mapNotNull { f -> fates[f]?.size?.takeIf { it > 0 }?.let { f to it } }
+            when {
+                repo.problem != null -> append("couldn't read")
+                parts.isEmpty() -> append("only ${repo.defaultBranch}")
+                else -> parts.forEachIndexed { i, (f, count) ->
+                    if (i > 0) append("  ")
+                    withStyle(androidx.compose.ui.text.SpanStyle(color = tones.getValue(f))) { append("● $count ${f.words}") }
+                }
+            }
+            if (repo.owner != login) append(" · ${repo.owner}")
+        },
+        color = c.muted,
+        fontSize = 13.sp,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+    )
+    // Its clone on the phone, if any: the PC's status text, in its colour.
+    val (local, cloning) = rememberLocal(repo.slug)
+    if (cloning) {
+        Text("Cloning…", color = c.muted, fontSize = 13.sp, maxLines = 1)
+    } else if (local != null) {
+        Text(local.line(), color = toneColor(local.tone), fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
+}
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun RepoPage(
@@ -355,48 +404,7 @@ private fun RepoPage(
                 .combinedClickable(onLongClick = { onMenu(repo) }) { health = !health }
                 .padding(horizontal = 14.dp, vertical = 8.dp),
         ) {
-            Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-                RepoMark(repo, 24.dp)
-                Spacer(Modifier.width(10.dp))
-                Text(
-                    repo.name,
-                    color = c.text,
-                    fontWeight = FontWeight.SemiBold,
-                    fontSize = 17.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
-                )
-                Text(position, color = c.muted, fontSize = 12.sp)
-            }
-            // The repo summed up, as the PC's column header: its branches by fate, each count in its colour.
-            val fates = remember(repo) { gitstat.core.RepoHealth.of(repo, System.currentTimeMillis() / 1000).fates }
-            val tones = mapOf(gitstat.core.Fate.MERGED to c.purple, gitstat.core.Fate.IN_REVIEW to c.green, gitstat.core.Fate.HANGING to c.red)
-            Text(
-                androidx.compose.ui.text.buildAnnotatedString {
-                    val parts = gitstat.core.Fate.entries.mapNotNull { f -> fates[f]?.size?.takeIf { it > 0 }?.let { f to it } }
-                    when {
-                        repo.problem != null -> append("couldn't read")
-                        parts.isEmpty() -> append("only ${repo.defaultBranch}")
-                        else -> parts.forEachIndexed { i, (f, count) ->
-                            if (i > 0) append("  ")
-                            withStyle(androidx.compose.ui.text.SpanStyle(color = tones.getValue(f))) { append("● $count ${f.words}") }
-                        }
-                    }
-                    if (repo.owner != login) append(" · ${repo.owner}")
-                },
-                color = c.muted,
-                fontSize = 13.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            // Its clone on the phone, if any: the PC's status text, in its colour.
-            val (local, cloning) = rememberLocal(repo.slug)
-            if (cloning) {
-                Text("Cloning…", color = c.muted, fontSize = 13.sp, maxLines = 1)
-            } else if (local != null) {
-                Text(local.line(), color = toneColor(local.tone), fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            }
+            PageHeader(repo, login, position)
         }
         Box(Modifier.fillMaxWidth().height(1.dp).background(c.border))
         // The tree stays laid out under the health, so going back to it is instant.
@@ -540,25 +548,10 @@ private fun TreeCanvas(
             mine.heights.clear()
         }
     }
-    /**
-     * Each row's top and, last, the bottom of the last, each row as tall as its tallest cell in
-     * the repos laid out, as in one table. Worked out once per change (each frame while cards
-     * glide), and read where rows are drawn, laid out and touched alike.
-     */
-    val topsState = remember(mine, rowPx, ids) {
-        derivedStateOf {
-            // Most rows are one line tall: only the few that aren't (open, or measured taller) are summed.
-            val live = table.values.filter { it.live }
-            val special = java.util.TreeSet<Int>()
-            for (cell in live) {
-                for (id in cell.opened.keys) cell.index[id]?.let { special += it }
-                for ((id, h) in cell.heights) if (h > rowPx) cell.index[id]?.let { special += it }
-            }
-            val at = special.filter { it < ids.size }.toIntArray()
-            val extra = IntArray(at.size) { k -> maxOf(rowPx, live.maxOfOrNull { it.extent(at[k], rowPx) } ?: rowPx) - rowPx }
-            Tops(ids.size, rowPx, at, extra)
-        }
-    }
+    // Each row's top and, last, the bottom of the last, each row as tall as its tallest cell in
+    // the repos laid out, as in one table. Worked out once per change (each frame while cards
+    // glide), and read where rows are drawn, laid out and touched alike.
+    val topsState = remember(mine, rowPx, ids) { derivedStateOf { tableTops(table.values, rowPx, ids.size) } }
     fun tops(): Tops = topsState.value
     fun rowH(i: Int): Int = tops().height(i)
     // Rows open across every repo, as on the PC's table: a tap opens or shuts the row, by its place.
@@ -573,19 +566,7 @@ private fun TreeCanvas(
         }
     }
     // Each repo's cells follow the shared rows: opening where one is open, shutting where none is.
-    // Watched as state, so a tap opens the row at once, in every repo, not at the next recomposition.
-    LaunchedEffect(ids) {
-        var first = true
-        androidx.compose.runtime.snapshotFlow { ids.indices.map { rows[it] == true } to whole }.collect { (want, w) ->
-            for (i in ids.indices) {
-                val o = opened[ids[i]]
-                if (want[i] && o == null) opened[ids[i]] = OpenRow().also { it.whole = ids[i] == w; it.instant = first }
-                else if (o != null && o.open != want[i]) o.open = want[i]
-                if (o != null && want[i]) o.whole = ids[i] == w
-            }
-            first = false
-        }
-    }
+    FollowRows(ids, rows, opened) { whole }
 
     // Only the rows on screen, and a screen's worth either side, are laid out and drawn: the
     // tree can hold a clone's whole history, far past what one layout could measure.
@@ -637,119 +618,224 @@ private fun TreeCanvas(
             ),
     ) {
         Canvas(Modifier.matchParentSize().clipToBounds()) {
-            val t = tops()
-            val top = scroll.value.toFloat()
             val (first, last) = window
-            translate(top = -top) {
-            val lanePx = LANE.toPx()
-            val x0 = 7.dp.toPx() + lanePx / 2
-            fun x(l: Float) = x0 + l.coerceAtMost((lanes - 1).toFloat()) * lanePx
-            // A dot sits on its row's first line, however tall the row has grown.
-            fun y(r: Float): Float {
-                val i = r.toInt().coerceIn(0, tree.rows)
-                return t.top(i) + rowPx / 2f
-            }
-            // The cells' borders, as on the PC: a crisp line between rows, all the way across.
-            val line = 1.dp.toPx().coerceAtLeast(1f)
-            for (i in maxOf(1, first) until minOf(tree.rows, last + 1)) {
-                val y = kotlin.math.floor(t.top(i).toFloat()) + line / 2
-                drawLine(c.border, Offset(0f, y), Offset(size.width, y), line)
-            }
-            // Open rows tinted in their dot's colour, all the way across.
-            for (r in first until minOf(tree.rows, last)) {
-                val o = opened[ids[r]] ?: continue
-                val k = if (o.natural > 0) (o.height.value / minOf(o.natural, capPx)).coerceIn(0f, 1f) else 0f
-                if (k > 0f) {
-                    // A darker ground, tinted in its dot's colour.
-                    val at = Offset(0f, t.top(r).toFloat())
-                    val sz = Size(size.width, (t.top(r + 1) - t.top(r)).toFloat())
-                    drawRect(Color.Black.copy(alpha = (if (dark) 0.40f else 0.12f) * k), at, sz)
-                    drawRect(Color(inks.node(tree, r)).copy(alpha = 0.08f * k), at, sz)
-                }
-            }
-            val selColor = if (selRow >= 0) Color(inks.node(tree, selRow)) else Color.Transparent
-            if (selRow >= 0) drawRect(selColor.copy(alpha = 0.16f), Offset(0f, t.top(selRow).toFloat()), Size(size.width, maxOf(rowPx, heights[ids[selRow]] ?: rowPx).toFloat()))
-            val stroke = Stroke(width = 1.6.dp.toPx(), cap = StrokeCap.Round)
-            for (e in tree.edges) {
-                val color = Color(inks.edge(tree, e))
-                for (s in Tree.segments(e, tree.rows)) {
-                    if (maxOf(s.row1, s.row2) < first - 1 || minOf(s.row1, s.row2) > last + 1) continue
-                    val a = Offset(x(s.lane1), y(s.row1))
-                    val b = Offset(x(s.lane2), y(s.row2))
-                    if (s.curve && a.x != b.x) {
-                        // The bend keeps its shape at the top of a grown row, then runs straight down.
-                        val bend = minOf(b.y - a.y, rowPx.toFloat())
-                        val ym = a.y + bend / 2
-                        val p = Path().apply {
-                            moveTo(a.x, a.y)
-                            cubicTo(a.x, ym, b.x, ym, b.x, a.y + bend)
-                            if (a.y + bend < b.y) lineTo(b.x, b.y)
-                        }
-                        drawPath(p, color, style = stroke)
-                    } else {
-                        drawLine(color, a, b, strokeWidth = stroke.width, cap = StrokeCap.Round)
-                    }
-                }
-            }
-            val r = DOT.toPx()
-            for (row in first until minOf(tree.rows, last)) {
-                val n = tree.nodes[row]
-                val at = Offset(x(n.lane.toFloat()), y(row.toFloat()))
-                val ink = Color(inks.node(tree, row))
-                drawCircle(ink, r, at)
-                if (n.merge) drawCircle(c.surface, r * 0.45f, at)
-                val o = opened[ids[row]]
-                if (row == selRow || o?.open == true) drawCircle(ink, r * 1.9f, at, style = Stroke(1.6.dp.toPx()))
-            }
+            translate(top = -scroll.value.toFloat()) {
+                val pen = TreePen(this, tops(), tree, inks, lanes, rowPx, first, last)
+                pen.borders(c.border)
+                pen.grounds(opened, ids, capPx, dark)
+                if (selRow >= 0) pen.selection(selRow, maxOf(rowPx, heights[ids[selRow]] ?: rowPx))
+                pen.edges()
+                pen.dots(opened, ids, selRow, c.surface)
             }
         }
         // Each commit's subject beside its dot, and an open row's card under it, at its row's top.
         val (first, last) = window
-        androidx.compose.ui.layout.Layout(
-            content = {
-                for (i in first until last) {
-                    val commit = repo.commits[i]
-                    androidx.compose.runtime.key(commit.id) {
-                        val o = opened[commit.id]
-                        Column(Modifier.fillMaxWidth()) {
-                            // The message, the row as tall as it needs: its first line level with the dot.
-                            Row(
-                                Modifier.heightIn(min = row).padding(end = 8.dp)
-                                    .onSizeChanged { if (heights[commit.id] != it.height) heights[commit.id] = it.height },
-                                verticalAlignment = androidx.compose.ui.Alignment.Top,
-                            ) {
-                                // The message's first line; open, the rest of it runs on in the card under it.
-                                val all = if (commit.body.isEmpty()) commit.subject else commit.subject + "\n" + commit.body
-                                val isOpen = o?.open == true
-                                Text(
-                                    all,
-                                    color = c.text,
-                                    fontSize = 13.sp,
-                                    lineHeight = 18.sp,
-                                    maxLines = 1,
-                                    overflow = if (isOpen) TextOverflow.Clip else TextOverflow.Ellipsis,
-                                    onTextLayout = { t -> t.getLineEnd(0, visibleEnd = true).let { if (cut[commit.id] != it) cut[commit.id] = it } },
-                                    modifier = Modifier.weight(1f).padding(vertical = lineGap),
-                                )
-                            }
-                            if (o != null) {
-                                val all = if (commit.body.isEmpty()) commit.subject else commit.subject + "\n" + commit.body
-                                val rest = all.substring((cut[commit.id] ?: all.length).coerceIn(0, all.length)).trim()
-                                OpenCard(repo, tree, i, inks, o, capPx, rest) { opened.remove(commit.id) }
-                            }
-                        }
-                    }
-                }
-            },
-            modifier = Modifier.fillMaxSize().padding(start = treeW),
-        ) { ms, cons ->
-            val t = tops()
-            val ps = ms.map { it.measure(cons.copy(minHeight = 0, maxHeight = androidx.compose.ui.unit.Constraints.Infinity)) }
-            layout(cons.maxWidth, cons.maxHeight) {
-                // Read while placing: a scroll moves the rows without measuring them again.
-                val top = scroll.value
-                ps.forEachIndexed { k, p -> p.place(0, t.top(first + k) - top) }
+        TreeRows(
+            repo, tree, inks, mine, first until last, row, lineGap, capPx, cut, scroll, ::tops,
+            Modifier.fillMaxSize().padding(start = treeW),
+        )
+    }
+}
+
+/**
+ * Each row's top and, last, the bottom of the last, each row as tall as its tallest cell in
+ * the [cells] laid out, as in one table.
+ */
+private fun tableTops(cells: Collection<Cells>, rowPx: Int, n: Int): Tops {
+    // Most rows are one line tall: only the few that aren't (open, or measured taller) are summed.
+    val live = cells.filter { it.live }
+    val special = java.util.TreeSet<Int>()
+    for (cell in live) {
+        for (id in cell.opened.keys) cell.index[id]?.let { special += it }
+        for ((id, h) in cell.heights) if (h > rowPx) cell.index[id]?.let { special += it }
+    }
+    val at = special.filter { it < n }.toIntArray()
+    val extra = IntArray(at.size) { k -> maxOf(rowPx, live.maxOfOrNull { it.extent(at[k], rowPx) } ?: rowPx) - rowPx }
+    return Tops(n, rowPx, at, extra)
+}
+
+/**
+ * Opens a repo's cards where the shared [rows] are open and shuts them where none is, the one
+ * [whole] names whole. Watched as state, so a tap opens the row at once, in every repo, not at
+ * the next recomposition.
+ */
+@Composable
+private fun FollowRows(ids: List<String>, rows: SnapshotStateMap<Int, Boolean>, opened: MutableMap<String, OpenRow>, whole: () -> String?) {
+    LaunchedEffect(ids) {
+        var first = true
+        androidx.compose.runtime.snapshotFlow { ids.indices.map { rows[it] == true } to whole() }.collect { (want, w) ->
+            for (i in ids.indices) {
+                val o = opened[ids[i]]
+                if (want[i] && o == null) opened[ids[i]] = OpenRow().also { it.whole = ids[i] == w; it.instant = first }
+                else if (o != null && o.open != want[i]) o.open = want[i]
+                if (o != null && want[i]) o.whole = ids[i] == w
             }
+            first = false
+        }
+    }
+}
+
+/** Draws a repo's tree page on [d], rows [first] to [last]: borders, open and selected grounds, edges and dots. */
+private class TreePen(
+    private val d: DrawScope,
+    private val t: Tops,
+    private val tree: Tree,
+    private val inks: TreeInks,
+    private val lanes: Int,
+    private val rowPx: Int,
+    private val first: Int,
+    private val last: Int,
+) {
+    private val lanePx = with(d) { LANE.toPx() }
+    private val x0 = with(d) { 7.dp.toPx() } + lanePx / 2
+
+    private fun x(l: Float) = x0 + l.coerceAtMost((lanes - 1).toFloat()) * lanePx
+
+    // A dot sits on its row's first line, however tall the row has grown.
+    private fun y(r: Float): Float {
+        val i = r.toInt().coerceIn(0, tree.rows)
+        return t.top(i) + rowPx / 2f
+    }
+
+    /** The cells' borders, as on the PC: a crisp line between rows, all the way across. */
+    fun borders(color: Color) = with(d) {
+        val line = 1.dp.toPx().coerceAtLeast(1f)
+        for (i in maxOf(1, first) until minOf(tree.rows, last + 1)) {
+            val y = kotlin.math.floor(t.top(i).toFloat()) + line / 2
+            drawLine(color, Offset(0f, y), Offset(size.width, y), line)
+        }
+    }
+
+    /** Open rows on a darker ground tinted in their dot's colour, all the way across. */
+    fun grounds(opened: Map<String, OpenRow>, ids: List<String>, capPx: Int, dark: Boolean) = with(d) {
+        for (r in first until minOf(tree.rows, last)) {
+            val o = opened[ids[r]] ?: continue
+            val k = if (o.natural > 0) (o.height.value / minOf(o.natural, capPx)).coerceIn(0f, 1f) else 0f
+            if (k > 0f) {
+                val at = Offset(0f, t.top(r).toFloat())
+                val sz = Size(size.width, (t.top(r + 1) - t.top(r)).toFloat())
+                drawRect(Color.Black.copy(alpha = (if (dark) 0.40f else 0.12f) * k), at, sz)
+                drawRect(Color(inks.node(tree, r)).copy(alpha = 0.08f * k), at, sz)
+            }
+        }
+    }
+
+    /** The selected row, [h] tall, tinted in its dot's colour. */
+    fun selection(row: Int, h: Int) = with(d) {
+        drawRect(Color(inks.node(tree, row)).copy(alpha = 0.16f), Offset(0f, t.top(row).toFloat()), Size(size.width, h.toFloat()))
+    }
+
+    fun edges() = with(d) {
+        val stroke = Stroke(width = 1.6.dp.toPx(), cap = StrokeCap.Round)
+        for (e in tree.edges) {
+            val color = Color(inks.edge(tree, e))
+            for (s in Tree.segments(e, tree.rows)) {
+                if (maxOf(s.row1, s.row2) < first - 1 || minOf(s.row1, s.row2) > last + 1) continue
+                val a = Offset(x(s.lane1), y(s.row1))
+                val b = Offset(x(s.lane2), y(s.row2))
+                if (s.curve && a.x != b.x) {
+                    // The bend keeps its shape at the top of a grown row, then runs straight down.
+                    val bend = minOf(b.y - a.y, rowPx.toFloat())
+                    val ym = a.y + bend / 2
+                    val p = Path().apply {
+                        moveTo(a.x, a.y)
+                        cubicTo(a.x, ym, b.x, ym, b.x, a.y + bend)
+                        if (a.y + bend < b.y) lineTo(b.x, b.y)
+                    }
+                    drawPath(p, color, style = stroke)
+                } else {
+                    drawLine(color, a, b, strokeWidth = stroke.width, cap = StrokeCap.Round)
+                }
+            }
+        }
+    }
+
+    /** The dots, ringed where the row is selected or open; a merge's has a [hole]. */
+    fun dots(opened: Map<String, OpenRow>, ids: List<String>, selRow: Int, hole: Color) = with(d) {
+        val r = DOT.toPx()
+        for (row in first until minOf(tree.rows, last)) {
+            val n = tree.nodes[row]
+            val at = Offset(x(n.lane.toFloat()), y(row.toFloat()))
+            val ink = Color(inks.node(tree, row))
+            drawCircle(ink, r, at)
+            if (n.merge) drawCircle(hole, r * 0.45f, at)
+            val o = opened[ids[row]]
+            if (row == selRow || o?.open == true) drawCircle(ink, r * 1.9f, at, style = Stroke(1.6.dp.toPx()))
+        }
+    }
+}
+
+/**
+ * The commits of [shown] beside their dots, each with its open card under it, placed at its
+ * row's top in [tops] less [scroll]: read while placing, so a scroll moves the rows without
+ * measuring them again.
+ */
+@Composable
+private fun TreeRows(
+    repo: Repo,
+    tree: Tree,
+    inks: TreeInks,
+    mine: Cells,
+    shown: IntRange,
+    row: Dp,
+    lineGap: Dp,
+    capPx: Int,
+    cut: MutableMap<String, Int>,
+    scroll: TreeScroll,
+    tops: () -> Tops,
+    modifier: Modifier,
+) {
+    androidx.compose.ui.layout.Layout(
+        content = {
+            for (i in shown) {
+                val commit = repo.commits[i]
+                androidx.compose.runtime.key(commit.id) {
+                    TreeRow(repo, tree, inks, i, mine, row, lineGap, capPx, cut)
+                }
+            }
+        },
+        modifier = modifier,
+    ) { ms, cons ->
+        val t = tops()
+        val ps = ms.map { it.measure(cons.copy(minHeight = 0, maxHeight = androidx.compose.ui.unit.Constraints.Infinity)) }
+        layout(cons.maxWidth, cons.maxHeight) {
+            val top = scroll.value
+            ps.forEachIndexed { k, p -> p.place(0, t.top(shown.first + k) - top) }
+        }
+    }
+}
+
+/** One commit beside its dot: its message's first line, the row as tall as it needs, and its card under it while open. */
+@Composable
+private fun TreeRow(repo: Repo, tree: Tree, inks: TreeInks, i: Int, mine: Cells, row: Dp, lineGap: Dp, capPx: Int, cut: MutableMap<String, Int>) {
+    val c = LocalColors.current
+    val commit = repo.commits[i]
+    val heights = mine.heights
+    val o = mine.opened[commit.id]
+    val all = if (commit.body.isEmpty()) commit.subject else commit.subject + "\n" + commit.body
+    Column(Modifier.fillMaxWidth()) {
+        // The message, the row as tall as it needs: its first line level with the dot.
+        Row(
+            Modifier.heightIn(min = row).padding(end = 8.dp)
+                .onSizeChanged { if (heights[commit.id] != it.height) heights[commit.id] = it.height },
+            verticalAlignment = androidx.compose.ui.Alignment.Top,
+        ) {
+            // The message's first line; open, the rest of it runs on in the card under it.
+            val isOpen = o?.open == true
+            Text(
+                all,
+                color = c.text,
+                fontSize = 13.sp,
+                lineHeight = 18.sp,
+                maxLines = 1,
+                overflow = if (isOpen) TextOverflow.Clip else TextOverflow.Ellipsis,
+                onTextLayout = { t -> t.getLineEnd(0, visibleEnd = true).let { if (cut[commit.id] != it) cut[commit.id] = it } },
+                modifier = Modifier.weight(1f).padding(vertical = lineGap),
+            )
+        }
+        if (o != null) {
+            val rest = all.substring((cut[commit.id] ?: all.length).coerceIn(0, all.length)).trim()
+            OpenCard(repo, tree, i, inks, o, capPx, rest) { mine.opened.remove(commit.id) }
         }
     }
 }

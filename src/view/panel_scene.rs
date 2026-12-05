@@ -801,7 +801,6 @@ fn footer(state: &AppState, p: &Palette) -> AnyElement {
 impl StatusView {
     /// The panel: one element that draws it, under the root that takes
     /// its keys.
-    #[allow(clippy::too_many_lines, reason = "split in cleanup step 4")]
     pub(super) fn render_panel(
         &mut self,
         window: &mut Window,
@@ -824,178 +823,13 @@ impl StatusView {
         // draws the trees.
         let pose = crate::flip::pose(cx);
         let staged = pose.is_some();
-        let mut buttons = vec![Button {
-            key: Key::Own,
-            glyph: "↻".into(),
-            family: None,
-            enabled: !sweeping,
-            slot: Some(
-                hit("refresh", !sweeping, &p)
-                    .rounded_md()
-                    .on_click(move |_, _, cx| {
-                        if !sweeping {
-                            refresh(cx);
-                        }
-                    })
-                    .into_any_element(),
-            ),
-        }];
-        if state.config.window {
-            buttons.push(Button {
-                key: Key::Own,
-                glyph: "⧉".into(),
-                family: None,
-                enabled: true,
-                slot: Some(
-                    hit("pop-out", true, &p)
-                        .rounded_md()
-                        .on_click(|_, window, cx| {
-                            crate::flip::open_window(window, None, cx);
-                        })
-                        .into_any_element(),
-                ),
-            });
-        }
-        buttons.push(Button {
-            key: Key::Settings,
-            glyph: super::window_scene::GEAR.into(),
-            family: Some(super::window_scene::caption_font(cx)),
-            enabled: true,
-            slot: Some(
-                hit("settings", true, &p)
-                    .rounded_md()
-                    .on_click(|_, window, cx| {
-                        panel::dismiss(window, cx);
-                        crate::settings::show(cx);
-                    })
-                    .into_any_element(),
-            ),
-        });
+        let buttons = top_buttons(sweeping, state.config.window, &p, cx);
 
         let health = (state.has_result && !state.statuses.is_empty())
             .then(|| (tone_counts(&state.statuses), sweeping));
 
-        // The sections, each with its heading and its rows unless folded;
-        // the GitHub repos with no clone come last.
-        let sorted = state.sorted_for_panel();
-        let categories = state.config.categories();
-        let grouped = state.categorized(sorted, crate::state::unix_now());
-        let remote = state.sorted(&state.remote_statuses);
-        let no_remote = remote.is_empty();
-        let mut sections = Vec::new();
-        let mut index = 0;
-        let listed = grouped
-            .into_iter()
-            .enumerate()
-            .filter(|(i, _)| categories[*i].panel)
-            .map(|(i, repos)| (Section::Category(i as u8), repos))
-            .chain([(Section::GithubOnly, remote)]);
-        for (section, repos) in listed {
-            if repos.is_empty() {
-                continue;
-            }
-            let n = repos.len();
-            let color = section_color(section, &categories, &p);
-            let words = section_text(section, &categories, n, Chips::of(&repos));
-            let open = !state.folded(section);
-            let tooltip = match section {
-                Section::GithubOnly => Some(vec![
-                    (format!("{n} GitHub repos not cloned here"), p.text),
-                    ("Their trees come from GitHub".to_string(), p.muted),
-                ]),
-                _ => None,
-            };
-            let id: ElementId = match section {
-                Section::Category(i) => ("category", i as usize).into(),
-                _ => "remote".into(),
-            };
-            let slot = hit(id, true, &p)
-                .when_some(tooltip, |d, lines| d.tooltip(tip(lines, &p)))
-                .on_click(fold(section))
-                .into_any_element();
-            let rows = if open {
-                repos
-                    .iter()
-                    .enumerate()
-                    .map(|(i, s)| {
-                        let color = status_color(s, &p);
-                        match &timelines {
-                            Some(t) => {
-                                let strip =
-                                    Timelines::strip(t, index + i, s, &p, dark, !staged, false, cx);
-                                RowPart {
-                                    repo: Arc::new((*s).clone()),
-                                    color,
-                                    checkout: strip.checkout.into(),
-                                    status: strip.status.into(),
-                                    graph: Some(strip.graph),
-                                    label: Some(strip.label),
-                                    ruler: strip.ruler,
-                                    below: strip.below,
-                                }
-                            }
-                            // Before the app is up: the words alone.
-                            None => RowPart {
-                                repo: Arc::new((*s).clone()),
-                                color,
-                                checkout: SharedString::default(),
-                                status: s.label().into(),
-                                graph: None,
-                                label: None,
-                                ruler: 0.0,
-                                below: 0.0,
-                            },
-                        }
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            index += n;
-            sections.push(SectionPart {
-                section,
-                count: n,
-                open,
-                color,
-                words: words.into(),
-                slot: Some(slot),
-                rows,
-            });
-        }
-
-        // What follows the rows: why GitHub's repos can't be read (the
-        // pull requests say it when they show), the pull requests, and
-        // that there is no repo here.
-        let mut tail = Vec::new();
-        let remote_problem = if state.config.github_prs || !state.config.github_repos {
-            None
-        } else {
-            state.github_problem.as_deref()
-        };
-        if let Some(problem) = remote_problem.filter(|_| no_remote) {
-            tail.push(remote_problem_row(problem, &p));
-        }
-        tail.extend(prs_block(state, super::Mode::Panel, &p, cx));
-        let problem = state.problem();
-        if state.has_result && state.statuses.is_empty() && problem.is_none() {
-            let words = match state.config.depth() {
-                1 => "No git repos directly inside this folder. Set \"path\" or \"depth\" in \
-                      config.json."
-                    .to_string(),
-                depth => format!(
-                    "No git repos in this folder, down to {depth} levels below it. Set \"path\" \
-                     or \"depth\" in config.json."
-                ),
-            };
-            tail.push(
-                div()
-                    .p_4()
-                    .text_sm()
-                    .text_color(p.muted)
-                    .child(text(words))
-                    .into_any_element(),
-            );
-        }
+        let sections = panel_sections(state, timelines.as_ref(), &p, dark, staged, cx);
+        let tail = panel_tail(state, &p, cx);
 
         let scene = PanelScene {
             p,
@@ -1010,32 +844,16 @@ impl StatusView {
             footer: Some(footer(state, &p)),
             scroll: self.list.clone(),
             edge: (!staged).then(|| {
-                let grip = div()
-                    .id("panel-edge")
-                    .size_full()
-                    .cursor(gpui::CursorStyle::ResizeLeftRight)
-                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-                        cx.stop_propagation();
-                        panel::begin_resize(cx);
-                    })
-                    .into_any_element();
-                (grip, panel::resizes_left(cx))
+                (
+                    grip("panel-edge", panel::begin_resize),
+                    panel::resizes_left(cx),
+                )
             }),
             ruler: match &timelines {
                 Some(t) if !staged => Timelines::ruler_bar(t, &p, dark, cx),
                 _ => (0.0, None),
             },
-            split: (!staged).then(|| {
-                div()
-                    .id("panel-split")
-                    .size_full()
-                    .cursor(gpui::CursorStyle::ResizeLeftRight)
-                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-                        cx.stop_propagation();
-                        panel::begin_split(cx);
-                    })
-                    .into_any_element()
-            }),
+            split: (!staged).then(|| grip("panel-split", panel::begin_split)),
         };
         div()
             .id("root")
@@ -1102,4 +920,216 @@ impl StatusView {
             })
             .into_any_element()
     }
+}
+
+/// The top bar's buttons: refresh, pop out (when the window is on) and
+/// settings.
+fn top_buttons(sweeping: bool, window: bool, p: &Palette, cx: &App) -> Vec<Button> {
+    let mut buttons = vec![Button {
+        key: Key::Own,
+        glyph: "↻".into(),
+        family: None,
+        enabled: !sweeping,
+        slot: Some(
+            hit("refresh", !sweeping, p)
+                .rounded_md()
+                .on_click(move |_, _, cx| {
+                    if !sweeping {
+                        refresh(cx);
+                    }
+                })
+                .into_any_element(),
+        ),
+    }];
+    if window {
+        buttons.push(Button {
+            key: Key::Own,
+            glyph: "⧉".into(),
+            family: None,
+            enabled: true,
+            slot: Some(
+                hit("pop-out", true, p)
+                    .rounded_md()
+                    .on_click(|_, window, cx| {
+                        crate::flip::open_window(window, None, cx);
+                    })
+                    .into_any_element(),
+            ),
+        });
+    }
+    buttons.push(Button {
+        key: Key::Settings,
+        glyph: super::window_scene::GEAR.into(),
+        family: Some(super::window_scene::caption_font(cx)),
+        enabled: true,
+        slot: Some(
+            hit("settings", true, p)
+                .rounded_md()
+                .on_click(|_, window, cx| {
+                    panel::dismiss(window, cx);
+                    crate::settings::show(cx);
+                })
+                .into_any_element(),
+        ),
+    });
+    buttons
+}
+
+/// The sections, each with its heading and its rows unless folded; the
+/// GitHub repos with no clone come last.
+fn panel_sections(
+    state: &AppState,
+    timelines: Option<&gpui::Entity<Timelines>>,
+    p: &Palette,
+    dark: bool,
+    staged: bool,
+    cx: &App,
+) -> Vec<SectionPart> {
+    let sorted = state.sorted_for_panel();
+    let categories = state.config.categories();
+    let grouped = state.categorized(sorted, crate::state::unix_now());
+    let remote = state.sorted(&state.remote_statuses);
+    let mut sections = Vec::new();
+    let mut index = 0;
+    let listed = grouped
+        .into_iter()
+        .enumerate()
+        .filter(|(i, _)| categories[*i].panel)
+        .map(|(i, repos)| (Section::Category(i as u8), repos))
+        .chain([(Section::GithubOnly, remote)]);
+    for (section, repos) in listed {
+        if repos.is_empty() {
+            continue;
+        }
+        let n = repos.len();
+        let color = section_color(section, &categories, p);
+        let words = section_text(section, &categories, n, Chips::of(&repos));
+        let open = !state.folded(section);
+        let tooltip = match section {
+            Section::GithubOnly => Some(vec![
+                (format!("{n} GitHub repos not cloned here"), p.text),
+                ("Their trees come from GitHub".to_string(), p.muted),
+            ]),
+            _ => None,
+        };
+        let id: ElementId = match section {
+            Section::Category(i) => ("category", i as usize).into(),
+            _ => "remote".into(),
+        };
+        let slot = hit(id, true, p)
+            .when_some(tooltip, |d, lines| d.tooltip(tip(lines, p)))
+            .on_click(fold(section))
+            .into_any_element();
+        let rows = if open {
+            repos
+                .iter()
+                .enumerate()
+                .map(|(i, s)| row_part(s, index + i, timelines, p, dark, staged, cx))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        index += n;
+        sections.push(SectionPart {
+            section,
+            count: n,
+            open,
+            color,
+            words: words.into(),
+            slot: Some(slot),
+            rows,
+        });
+    }
+    sections
+}
+
+/// A repo's row: its strip from the timelines, or before the app is up,
+/// the words alone.
+fn row_part(
+    s: &RepoStatus,
+    index: usize,
+    timelines: Option<&gpui::Entity<Timelines>>,
+    p: &Palette,
+    dark: bool,
+    staged: bool,
+    cx: &App,
+) -> RowPart {
+    let color = status_color(s, p);
+    match timelines {
+        Some(t) => {
+            let strip = Timelines::strip(t, index, s, p, dark, !staged, false, cx);
+            RowPart {
+                repo: Arc::new(s.clone()),
+                color,
+                checkout: strip.checkout.into(),
+                status: strip.status.into(),
+                graph: Some(strip.graph),
+                label: Some(strip.label),
+                ruler: strip.ruler,
+                below: strip.below,
+            }
+        }
+        None => RowPart {
+            repo: Arc::new(s.clone()),
+            color,
+            checkout: SharedString::default(),
+            status: s.label().into(),
+            graph: None,
+            label: None,
+            ruler: 0.0,
+            below: 0.0,
+        },
+    }
+}
+
+/// What follows the rows: why GitHub's repos can't be read (the pull
+/// requests say it when they show), the pull requests, and that there is
+/// no repo here.
+fn panel_tail(state: &AppState, p: &Palette, cx: &App) -> Vec<AnyElement> {
+    let mut tail = Vec::new();
+    let remote_problem = if state.config.github_prs || !state.config.github_repos {
+        None
+    } else {
+        state.github_problem.as_deref()
+    };
+    if let Some(problem) =
+        remote_problem.filter(|_| state.sorted(&state.remote_statuses).is_empty())
+    {
+        tail.push(remote_problem_row(problem, p));
+    }
+    tail.extend(prs_block(state, super::Mode::Panel, p, cx));
+    let problem = state.problem();
+    if state.has_result && state.statuses.is_empty() && problem.is_none() {
+        let words = match state.config.depth() {
+            1 => "No git repos directly inside this folder. Set \"path\" or \"depth\" in \
+                  config.json."
+                .to_string(),
+            depth => format!(
+                "No git repos in this folder, down to {depth} levels below it. Set \"path\" \
+                 or \"depth\" in config.json."
+            ),
+        };
+        tail.push(
+            div()
+                .p_4()
+                .text_sm()
+                .text_color(p.muted)
+                .child(text(words))
+                .into_any_element(),
+        );
+    }
+    tail
+}
+
+/// A grip the mouse holds to drag the panel's edge or its split.
+fn grip(id: &'static str, begin: fn(&mut App)) -> AnyElement {
+    div()
+        .id(id)
+        .size_full()
+        .cursor(gpui::CursorStyle::ResizeLeftRight)
+        .on_mouse_down(gpui::MouseButton::Left, move |_, _, cx| {
+            cx.stop_propagation();
+            begin(cx);
+        })
+        .into_any_element()
 }
