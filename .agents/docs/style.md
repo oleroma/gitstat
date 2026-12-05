@@ -37,3 +37,21 @@ Good: `if (list.isEmpty())`, `if (flag)`
 ## No unused parameters
 Bad: a parameter passed down three calls and never read.
 Good: remove it, and add it back when code reads it.
+
+## Change the data, not add a flag
+When a feature doesn't fit the existing data, change the data structure instead of adding a flag or
+special case.
+Bad: `var fromSearch = false`, set before `open(item)` and checked deep inside it.
+Good: `open(item, Source.SEARCH)`, where the source is part of the call's data.
+
+## Split only where it makes sense
+Split a function only where the pieces make sense alone. If the pieces pass the same values to each
+other, put those values in a struct or keep the function whole.
+Bad: `drawIcon(x, y, w, h, scale, alpha)` and `drawLabel(x, y, w, h, scale, alpha)` split out of one function.
+Good: `class Box(val x: Float, val y: Float, val w: Float, val h: Float, val scale: Float, val alpha: Float)`,
+then `drawIcon(box)` and `drawLabel(box)`; or keep the function whole.
+
+## Enums over strings and flags
+When a value is one of a few known choices, make it an enum and `when`/`match` it without `else`.
+Bad: `lock: String = "left"`, `draw(l, false, true)`
+Good: `enum class Lock { PORTRAIT, LEFT, RIGHT }`, `draw(l, Label.HIDDEN)`
