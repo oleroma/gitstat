@@ -366,7 +366,7 @@ pub fn toggle(anchor: Anchor, cx: &mut App) {
     {
         return;
     }
-    open(anchor, true, false, cx);
+    open(anchor, Arrive::Slide, cx);
 }
 
 /// Whether the open panel is on screen yet: drawn, and no longer cloaked.
@@ -446,7 +446,7 @@ pub fn reopen_cloaked(cx: &mut App) -> bool {
         close(cx);
     }
     if !is_open(cx) {
-        open(anchor, false, true, cx);
+        open(anchor, Arrive::Cloaked, cx);
     }
     is_open(cx)
 }
@@ -547,9 +547,20 @@ fn anchor_rect(anchor: Anchor) -> Rect {
     }
 }
 
-/// Opens the panel at `anchor`, sliding in when `slide`; `cloaked`, it
-/// stays off screen until the flip back reveals it.
-fn open(anchor: Anchor, slide: bool, cloaked: bool, cx: &mut App) {
+/// How the panel comes on screen as it opens.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Arrive {
+    /// It slides in (when the slide takes any time).
+    Slide,
+    /// It is there at once.
+    AtOnce,
+    /// It stays off screen until the flip back reveals it.
+    Cloaked,
+}
+
+/// Opens the panel at `anchor`, coming on screen as `arrive` says.
+fn open(anchor: Anchor, arrive: Arrive, cx: &mut App) {
+    let cloaked = arrive == Arrive::Cloaked;
     let Some(state) = cx.try_global::<Ui>().map(|ui| ui.state.clone()) else {
         return;
     };
@@ -575,7 +586,7 @@ fn open(anchor: Anchor, slide: bool, cloaked: bool, cx: &mut App) {
     let rect = place(anchor, Height::Rows(rows), width(cx));
     // Slides in from the taskbar's side, or the badge's top or bottom.
     let ms = state.read(cx).config.panel_slide_ms;
-    let slide = (slide && ms > 0).then(|| {
+    let slide = (arrive == Arrive::Slide && ms > 0).then(|| {
         let (edge, work) = slide_from(anchor);
         Slide {
             start: Instant::now(),
@@ -819,7 +830,8 @@ pub fn then_window(anchor: Anchor, cx: &mut App) {
         if leaving {
             close(cx);
         }
-        open(anchor, !leaving, false, cx);
+        let arrive = if leaving { Arrive::AtOnce } else { Arrive::Slide };
+        open(anchor, arrive, cx);
         wait = cx
             .try_global::<PanelSlot>()
             .and_then(|s| s.slide.as_ref().map(remaining))

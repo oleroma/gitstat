@@ -406,7 +406,7 @@ private fun OpenCard(
                     Box(Modifier.fillMaxWidth(share).height(3.dp).background(color, CircleShape))
                 }
             }
-            CommitBody(pick(repo, tree, row, inks), subject = true, small = true)
+            CommitBody(pick(repo, tree, row, inks), BodyLook.SMALL)
         }
         if (cut) {
             // Too long for the deck: it fades out, and a tap shows it whole.
@@ -465,7 +465,7 @@ private fun FocusView(repo: Repo, tree: Tree, inks: TreeInks, row: Int, e: Float
                 Spacer(Modifier.width(8.dp))
                 Text(d?.files?.let { "$it file" + if (it == 1) "" else "s" } ?: "", color = c.muted, fontSize = 12.sp)
             }
-            CommitBody(pick(repo, tree, row, inks), subject = true)
+            CommitBody(pick(repo, tree, row, inks), BodyLook.WHOLE)
         }
     }
 }

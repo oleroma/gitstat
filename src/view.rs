@@ -1262,6 +1262,8 @@ pub(crate) fn tip(
 
 #[derive(Clone, Copy)]
 pub struct Palette {
+    /// Drawn for a dark theme.
+    pub dark: bool,
     pub bg: Hsla,
     pub surface: Hsla,
     pub hover: Hsla,
@@ -1283,6 +1285,7 @@ impl Palette {
         );
         if dark {
             Self {
+                dark,
                 bg: rgb(0x1e1f22).into(),
                 surface: rgb(0x2b2d31).into(),
                 hover: rgb(0x35373c).into(),
@@ -1297,6 +1300,7 @@ impl Palette {
             }
         } else {
             Self {
+                dark,
                 bg: rgb(0xf6f7f9).into(),
                 surface: rgb(0xffffff).into(),
                 hover: rgb(0xeef0f4).into(),

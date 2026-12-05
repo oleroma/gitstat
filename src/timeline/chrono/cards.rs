@@ -14,6 +14,16 @@ pub struct Group {
     pub shown: usize,
 }
 
+/// Where a deck goes, px down and along the strip, how tall it is, and
+/// how solid.
+#[derive(Clone, Copy)]
+pub(super) struct Place {
+    pub left: f32,
+    pub top: f32,
+    pub h: f32,
+    pub alpha: f32,
+}
+
 /// Lays the cards out along a strip `width` px wide, from the commits'
 /// dots `(row, x)`: from the newest, each card centred under its dot
 /// (kept inside the strip while its dot is), and every older commit whose
@@ -129,18 +139,17 @@ impl Timelines {
     /// growing from a card's height as the layout changes; in time each
     /// shows one commit of its stack, flipped by Ctrl+wheel, and a stack's
     /// count zooms in on it. Also whether a deck glides.
-    #[allow(clippy::too_many_arguments)]
     pub(in crate::timeline) fn chrono_cards(
         &self,
         this: &Entity<Timelines>,
-        g: &RepoGraph,
-        path: &Path,
+        d: Draw,
         groups: &[Group],
-        (top, width, alpha): (f32, f32, f32),
-        web: Option<&str>,
-        colors: &Colors,
-        p: &Palette,
+        top: f32,
+        width: f32,
+        alpha: f32,
     ) -> (Vec<AnyElement>, bool) {
+        let Draw { g, colors, p, .. } = d;
+        let web = g.info.web.as_deref();
         let w = CARD_W - PLATE * PLATES;
         let h = CARD_H - PLATE * PLATES;
         let mut out = Vec::new();
@@ -156,16 +165,13 @@ impl Timelines {
                     continue;
                 }
                 let slot = slots.row_of(moment(g, gr.rows[0])).copied();
-                let (deck, glides) = Self::deck_card(
-                    this,
-                    self,
-                    g,
-                    path,
-                    (&gr.rows, slot),
-                    (gr.left, top, tall, alpha),
-                    colors,
-                    p,
-                );
+                let place = Place {
+                    left: gr.left,
+                    top,
+                    h: tall,
+                    alpha,
+                };
+                let (deck, glides) = self.deck_card(this, d, &gr.rows, slot, place);
                 out.push(deck);
                 moving |= glides;
             }
@@ -182,7 +188,9 @@ impl Timelines {
                 continue;
             };
             let (lead, id) = (lead.id.clone(), c.id.clone());
-            let mut lines = self.short_card(g, row, path, colors, p, 2);
+            let mut lines = self
+                .commit_card(d, row, CardText::Short(2))
+                .unwrap_or_default();
             if let Some(web) = web {
                 let url = format!("{web}/commit/{id}");
                 let words = if web.contains("github.com") {
@@ -405,32 +413,32 @@ impl Timelines {
     /// and a click anywhere else on it (not a drag) opens its slot into
     /// the slots under it, right in the timeline. Also whether its deck
     /// glides.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn deck_card(
+        &self,
         this: &Entity<Timelines>,
-        t: &Timelines,
-        g: &RepoGraph,
-        path: &Path,
-        (rows, slot): (&[usize], Option<SlotRow>),
-        (left, top, h, alpha): (f32, f32, f32, f32),
-        colors: &Colors,
-        p: &Palette,
+        d: Draw,
+        rows: &[usize],
+        slot: Option<SlotRow>,
+        Place {
+            left,
+            top,
+            h,
+            alpha,
+        }: Place,
     ) -> (AnyElement, bool) {
+        let Draw { g, path, colors, p } = d;
         let n = rows.len();
         let lead = g.commits[rows[0]].id.clone();
-        let pick = t
+        let pick = self
             .chrono_pick
             .get(&lead)
             .copied()
             .unwrap_or(0)
             .min(n.saturating_sub(1));
-        let unix_now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs() as i64);
         // The stack's biggest change, which each one's size is set beside.
         let biggest = rows
             .iter()
-            .filter_map(|&r| t.stats.get(&g.commits[r].id))
+            .filter_map(|&r| self.stats.get(&g.commits[r].id))
             .map(|s| s.added + s.removed)
             .max()
             .unwrap_or(0);
@@ -439,9 +447,9 @@ impl Timelines {
             .enumerate()
             .map(|(k, &row)| {
                 if k == pick {
-                    Self::deck_open(t, g, row, path, (n, biggest), colors, p)
+                    self.deck_open(d, row, n, biggest)
                 } else {
-                    Self::deck_line(this, t, g, row, (k, pick), &lead, unix_now, colors, p)
+                    self.deck_line(this, d, row, k, pick, &lead)
                 }
             })
             .collect();
@@ -452,7 +460,7 @@ impl Timelines {
             .map(|&r| (g.commits[r].time, colors.node(g, r)))
             .collect();
         let span = deck_span(times, pick, p.muted);
-        let (body, moving) = Self::deck((this, t), (path, &lead), (rows, pick), items, colors, p);
+        let (body, moving) = self.deck(this, d, &lead, rows, pick, items);
         let opens = slot.filter(SlotRow::opens);
         let head = deck_head(slot, n, p);
         let (opener, scroller, flip_lead) = (this.clone(), this.clone(), lead.clone());
@@ -508,19 +516,13 @@ impl Timelines {
 
     /// A deck's picked commit, open: how big a change it is beside the
     /// stack's biggest, its card's lines and where it is on the web.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn deck_open(
-        t: &Timelines,
-        g: &RepoGraph,
-        row: usize,
-        path: &Path,
-        (n, biggest): (usize, u32),
-        colors: &Colors,
-        p: &Palette,
-    ) -> AnyElement {
+    pub(super) fn deck_open(&self, d: Draw, row: usize, n: usize, biggest: u32) -> AnyElement {
+        let Draw { g, colors, p, .. } = d;
         let c = &g.commits[row];
         let color = colors.node(g, row);
-        let mut lines = t.short_card(g, row, path, colors, p, 3);
+        let mut lines = self
+            .commit_card(d, row, CardText::Short(3))
+            .unwrap_or_default();
         if let Some(web) = &g.info.web {
             let url = format!("{web}/commit/{}", c.id);
             lines.push(
@@ -547,7 +549,7 @@ impl Timelines {
         }
         // How big a change it is, at a glance: its lines added and
         // removed as blocks, and its size beside the stack's biggest.
-        let stat = t.stats.get(&c.id).copied();
+        let stat = self.stats.get(&c.id).copied();
         let changed = stat.map_or(0, |s| s.added + s.removed);
         let share = if biggest > 0 {
             changed as f32 / biggest as f32
@@ -592,18 +594,19 @@ impl Timelines {
     }
 
     /// One of a deck's other commits, as a line: a click picks it.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn deck_line(
+        &self,
         this: &Entity<Timelines>,
-        t: &Timelines,
-        g: &RepoGraph,
+        d: Draw,
         row: usize,
-        (k, pick): (usize, usize),
+        k: usize,
+        pick: usize,
         lead: &str,
-        unix_now: i64,
-        colors: &Colors,
-        p: &Palette,
     ) -> AnyElement {
+        let Draw { g, colors, p, .. } = d;
+        let unix_now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
         let c = &g.commits[row];
         let color = colors.node(g, row);
         let picker = this.clone();
@@ -639,7 +642,13 @@ impl Timelines {
                     .text_color(p.text)
                     .child(c.subject.clone()),
             )
-            .child(diff_blocks(t.stats.get(&c.id).copied(), 5, 5.0, colors, p))
+            .child(diff_blocks(
+                self.stats.get(&c.id).copied(),
+                5,
+                5.0,
+                colors,
+                p,
+            ))
             .child(
                 div()
                     .flex_none()
@@ -666,20 +675,24 @@ impl Timelines {
     /// ended with "…": the wheel is the panel's, and a right click opens
     /// the commit whole.
     pub(super) fn deck(
-        (this, t): (&Entity<Timelines>, &Timelines),
-        (path, lead): (&Path, &str),
-        (rows, pick): (&[usize], usize),
+        &self,
+        this: &Entity<Timelines>,
+        d: Draw,
+        lead: &str,
+        rows: &[usize],
+        pick: usize,
         items: Vec<AnyElement>,
-        colors: &Colors,
-        p: &Palette,
     ) -> (AnyElement, bool) {
+        let Draw {
+            path, colors, p, ..
+        } = d;
         let now = Instant::now();
         let row = STACK_LINE + DECK_GAP;
         let top = DECK_AROUND * row;
         let height = DECK_FRAME;
         let body = top + height + DECK_GAP + DECK_AROUND * row;
         let (shown, moving) = {
-            let mut glides = t.chrono_glides.borrow_mut();
+            let mut glides = self.chrono_glides.borrow_mut();
             let gl = glides.entry(lead.to_string()).or_insert(Glide {
                 from: pick as f32,
                 to: pick,
@@ -722,13 +735,13 @@ impl Timelines {
         }
         let edge = rows
             .get(pick)
-            .and_then(|&r| Some(colors.node(t.slots.get(path)?.graph.as_ref()?, r)))
+            .and_then(|&r| Some(colors.node(self.slots.get(path)?.graph.as_ref()?, r)))
             .unwrap_or(p.border);
         let glow = rows
             .get(pick)
             .and_then(|&r| {
                 Some(
-                    t.slots
+                    self.slots
                         .get(path)?
                         .graph
                         .as_ref()?
@@ -738,7 +751,7 @@ impl Timelines {
                         .clone(),
                 )
             })
-            .map_or(0.0, |id| t.focus_glow(&id, now));
+            .map_or(0.0, |id| self.focus_glow(&id, now));
         let (wanter, want_path, want_rows) = (this.clone(), path.to_path_buf(), rows.to_vec());
         let frame = card.map(|card| {
             div()

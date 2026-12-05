@@ -26,8 +26,10 @@ mod turn;
 use card::{BODY_LINE_CHARS, BODY_LINES, message_parts};
 pub use chrono::Axis;
 pub use column::{COLUMN_WIDTH, row_lines};
-use paint::{fade, fade_ends, paint_strip, paint_strip_tree, scroll_max, strip_hidden};
-use ruler::{chrono_stems, segmented};
+use paint::{
+    Ink, StripPose, fade, fade_ends, paint_strip, paint_strip_tree, scroll_max, strip_hidden,
+};
+use ruler::segmented;
 pub use turn::{Turning, paint_turning, turned};
 
 use crate::git::RepoStatus;
@@ -439,6 +441,27 @@ type StackGroups = std::cell::RefCell<
         ),
     >,
 >;
+
+/// Who draws a strip's or a column's tree.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TreeBy {
+    /// The strip or column itself.
+    Itself,
+    /// The flip, which draws the tree itself: the strip or column draws
+    /// only its rows' lines and words, and a strip its tag and stash
+    /// marks.
+    Flip,
+}
+
+/// Which window a strip is in.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum StripIn {
+    Panel,
+    /// The floating view: that window is no bigger than the view, so the
+    /// strip says what the mouse rests on itself, and a click opens the
+    /// big window through the panel.
+    Float,
+}
 
 /// A repo's strip in the panel ([`Timelines::strip`]).
 pub struct Strip {
@@ -1011,15 +1034,13 @@ impl Timelines {
         }
     }
 
-    /// The mouse moved to `pos` over `path`'s strip, onto a dot or off them;
-    /// `card`, the dot's card shows once the mouse settles.
+    /// The mouse moved to `pos` over `path`'s strip, onto a dot (`hit`) or
+    /// off them.
     fn hover_at(
         &mut self,
         path: &Path,
         pos: Point<Pixels>,
-        hit: Option<(Dot, Point<Pixels>, bool, bool)>,
-        window: Option<isize>,
-        card: bool,
+        hit: Option<Hover>,
         cx: &mut Context<Self>,
     ) {
         // Dragging the table, no dot is hovered.
@@ -1031,15 +1052,7 @@ impl Timelines {
             return;
         }
         let new = match hit {
-            Some((dot, at, above, dirty)) => Some(Hover {
-                repo: path.to_path_buf(),
-                dot,
-                at,
-                above,
-                dirty,
-                window,
-                card,
-            }),
+            hit @ Some(_) => hit,
             // Another strip's hover is not ours to clear.
             None if self.hover.as_ref().is_some_and(|h| h.repo != path) => return,
             // A card snapped over its dot, in a short window, hides the dot
@@ -1245,6 +1258,17 @@ impl Timelines {
     }
 }
 
+/// One repo's tree as it is drawn: its graph and path, and the colours it
+/// is drawn in. What the parts of a strip or column (rows, cells, cards,
+/// decks) are all drawn from.
+#[derive(Clone, Copy)]
+struct Draw<'a> {
+    g: &'a RepoGraph,
+    path: &'a Path,
+    colors: &'a Colors,
+    p: &'a Palette,
+}
+
 /// The strip's colours: GitHub's Primer palette.
 #[derive(Clone)]
 struct Colors {
@@ -1268,9 +1292,9 @@ struct Colors {
 }
 
 impl Colors {
-    fn new(dark: bool, p: &Palette) -> Self {
+    fn new(p: &Palette) -> Self {
         let c = |v: u32| -> Hsla { rgb(v).into() };
-        if dark {
+        if p.dark {
             Self {
                 merged: c(0xa371f7),
                 unpushed: c(0xd29922),

@@ -51,15 +51,15 @@ use crate::scene::panel::{TINY, line_height};
 use crate::scene::parts::{Key, Part, Picture, Sheet, What, lerp_color};
 use crate::scene::text::Look;
 use crate::state::{AppState, FloatLists, Input};
-use crate::timeline::Timelines;
+use crate::timeline::{StripIn, Timelines, TreeBy};
 use crate::view::{self, Palette, Ui};
 use crate::win;
 use gpui::{
     AnyElement, App, AppContext, Bounds, BoxShadow, ContentMask, Context, DispatchPhase, Element,
     ElementId, Entity, Global, GlobalElementId, Hsla, InspectorElementId, IntoElement, LayoutId,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Render, ScrollWheelEvent,
-    SharedString, Style, Window, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
-    WindowHandle, WindowKind, WindowOptions, point, px, relative, rgb, size,
+    SharedString, Style, Window, WindowBackgroundAppearance, WindowBounds, WindowHandle,
+    WindowKind, WindowOptions, point, px, relative, rgb, size,
 };
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
@@ -252,10 +252,6 @@ impl Render for OverlayView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let hwnd = win::hwnd(window);
         let p = Palette::for_appearance(window.appearance());
-        let dark = matches!(
-            window.appearance(),
-            WindowAppearance::Dark | WindowAppearance::VibrantDark
-        );
         let font = view::caption_font(cx);
         let slot = cx.default_global::<OverlaySlot>();
         let (g, moving) = slot.growth();
@@ -317,7 +313,8 @@ impl Render for OverlayView {
                 let color = view::status_color(s, &p);
                 let (graph, label, checkout, status) = match &self.timelines {
                     Some(t) => {
-                        let strip = Timelines::strip(t, i, s, &strip_p, dark, true, true, cx);
+                        let strip =
+                            Timelines::strip(t, i, s, &strip_p, TreeBy::Itself, StripIn::Float, cx);
                         (
                             Some(strip.graph),
                             Some(strip.label),

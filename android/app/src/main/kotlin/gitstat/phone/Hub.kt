@@ -43,8 +43,8 @@ data class UiState(
     val problem: String? = null,
     val notify: Boolean = true,
     val rows: Boolean = false,
-    /** The kinds of news told ([gitstat.core.NewsKind] names). */
-    val newsOn: Set<String> = emptySet(),
+    /** The kinds of news told. */
+    val newsOn: Set<NewsKind> = emptySet(),
     /** Repos hidden from every view, by slug. */
     val hidden: Set<String> = emptySet(),
     /** The repos on the phone, as last read. */
@@ -105,7 +105,7 @@ object Hub {
                 val was = before?.repos?.associateBy { it.slug }.orEmpty()
                 val snap = read.copy(repos = read.repos.map { GitHub.keepDepth(it, was[it.slug]) })
                 publish(store, snap)
-                if (store.notify) tell(context, news(before, snap, NewsKind.entries.filter { it.name in store.newsOn }.toSet()).filter { it.kind.name in store.newsOn })
+                if (store.notify) store.newsOn.let { on -> tell(context, news(before, snap, on).filter { it.kind in on }) }
                 null
             } catch (e: GitHubException) {
                 offline = e.offline
@@ -143,7 +143,7 @@ object Hub {
                 val fresh = GitHub.keepDepth(withContext(Dispatchers.IO) { GitHub(GitHub.https(token)).readOne(repo) }, repo)
                 val snap = before.copy(repos = before.repos.map { if (it.slug == slug) fresh else it })
                 publish(store, snap)
-                if (store.notify) tell(context, news(before, snap, NewsKind.entries.filter { it.name in store.newsOn }.toSet()).filter { it.kind.name in store.newsOn })
+                if (store.notify) store.newsOn.let { on -> tell(context, news(before, snap, on).filter { it.kind in on }) }
                 null
             } catch (e: GitHubException) {
                 if (e.offline) "Offline. ${repo.name} couldn't be read." else e.message ?: "${repo.name} couldn't be read"
@@ -310,7 +310,7 @@ object Hub {
         kotlinx.coroutines.MainScope().launch { runCatching { GitstatWidget().updateAll(context) } }
     }
 
-    fun setNews(context: Context, kinds: Set<String>) {
+    fun setNews(context: Context, kinds: Set<NewsKind>) {
         Store(context).newsOn = kinds
         _state.update { it.copy(newsOn = kinds) }
     }

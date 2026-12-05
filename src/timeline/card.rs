@@ -57,17 +57,25 @@ pub(super) fn wip_card(g: &RepoGraph, colors: &Colors, p: &Palette) -> Vec<AnyEl
     ]
 }
 
+/// Which of a commit card's lines show, and how.
+#[derive(Clone, Copy)]
+pub(super) enum CardText {
+    /// The hover card: the id beside the subject, and "Copied" under them
+    /// once the id is copied.
+    Hover,
+    /// An open row's cell, which shows the id on its first line: the
+    /// subject alone, and the whole body.
+    Cell,
+    /// Cut to a card of fixed size: each line one line, cut off with "…",
+    /// and at most this many lines of the message's body.
+    Short(usize),
+}
+
 impl Timelines {
     /// The card for the dot under the mouse, drawn above everything once
     /// the mouse has settled, beside the dot rather than over it.
-    pub fn hover_card(
-        &self,
-        p: &Palette,
-        dark: bool,
-        window: Option<isize>,
-        cx: &App,
-    ) -> Option<AnyElement> {
-        let (card, h) = self.card_for(p, dark, window, cx)?;
+    pub fn hover_card(&self, p: &Palette, window: Option<isize>, cx: &App) -> Option<AnyElement> {
+        let (card, h) = self.card_for(p, window, cx)?;
         let gap = px(DOT_HOVER + CARD_GAP);
         let x = h.at.x - px(12.);
         let (corner, y) = if h.above {
@@ -106,7 +114,6 @@ impl Timelines {
     pub fn card_for(
         &self,
         p: &Palette,
-        dark: bool,
         window: Option<isize>,
         cx: &App,
     ) -> Option<(AnyElement, Hover)> {
@@ -126,9 +133,15 @@ impl Timelines {
             return None;
         }
         let g = self.slots.get(&h.repo)?.graph.as_ref()?;
-        let colors = Colors::new(dark, p);
+        let colors = Colors::new(p);
+        let d = Draw {
+            g,
+            path: &h.repo,
+            colors: &colors,
+            p,
+        };
         let card = match h.dot {
-            Dot::Commit(row) => self.commit_card(g, row, &h.repo, &colors, p, false)?,
+            Dot::Commit(row) => self.commit_card(d, row, CardText::Hover)?,
             Dot::Wip => wip_card(g, &colors, p),
         };
         let card = div()
@@ -183,46 +196,25 @@ impl Timelines {
         Some((card.into_any_element(), h.clone()))
     }
 
-    /// A commit card's lines. `cell`, for an open row's cell, which shows
-    /// the id on its first line: the subject alone, and the whole body.
+    /// A commit card's lines, as `text` asks for them.
     pub(super) fn commit_card(
         &self,
-        g: &RepoGraph,
+        d: Draw,
         row: usize,
-        repo: &Path,
-        colors: &Colors,
-        p: &Palette,
-        cell: bool,
+        text: CardText,
     ) -> Option<Vec<AnyElement>> {
-        self.card_lines(g, row, repo, colors, p, cell, None)
-    }
-
-    /// A commit card's lines cut to a card of fixed size: each one line,
-    /// cut off with "…", and at most `body` lines of its message's body.
-    pub(super) fn short_card(
-        &self,
-        g: &RepoGraph,
-        row: usize,
-        repo: &Path,
-        colors: &Colors,
-        p: &Palette,
-        body: usize,
-    ) -> Vec<AnyElement> {
-        self.card_lines(g, row, repo, colors, p, true, Some(body))
-            .unwrap_or_default()
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn card_lines(
-        &self,
-        g: &RepoGraph,
-        row: usize,
-        repo: &Path,
-        colors: &Colors,
-        p: &Palette,
-        cell: bool,
-        short: Option<usize>,
-    ) -> Option<Vec<AnyElement>> {
+        let Draw {
+            g,
+            path: repo,
+            colors,
+            p,
+        } = d;
+        // A cell's (and a short card's) row line shows the id, so the card
+        // leaves it out.
+        let cell = match text {
+            CardText::Hover => false,
+            CardText::Cell | CardText::Short(_) => true,
+        };
         let c = g.commits.get(row)?;
         let node = g.layout.nodes.get(row)?;
         let now = std::time::SystemTime::now()
@@ -274,7 +266,7 @@ impl Timelines {
             .or_else(|| (!c.message.is_empty()).then(|| c.message.clone()))
             .unwrap_or_else(|| c.subject.clone());
         let (subject, body) = message_parts(&message, !cell);
-        if let Some(n) = short {
+        if let CardText::Short(n) = text {
             let one = |d: gpui::Div| d.whitespace_nowrap().overflow_hidden().text_ellipsis();
             let mut out = vec![
                 one(div().font_weight(gpui::FontWeight::SEMIBOLD))
