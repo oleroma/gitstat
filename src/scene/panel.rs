@@ -186,18 +186,10 @@ pub struct Layout {
     pub footer: Option<Rect>,
 }
 
-/// Lays the panel out.
-#[allow(clippy::too_many_lines, reason = "split in cleanup step 4")]
-pub fn layout(spec: &Spec) -> Layout {
-    let s = if spec.scale.is_finite() && spec.scale > 0.0 {
-        spec.scale
-    } else {
-        1.0
-    };
+/// Lays out the top bar: the titles, then the buttons at its right. Gives
+/// it and its height in logical px.
+fn lay_header(spec: &Spec, s: f32, w: i32) -> (Header, f32) {
     let e = |v: f32| px(v, s);
-    let w = spec.width.max(0);
-
-    // The top bar: the titles, then the buttons at its right.
     let titles_h = line_height(HEADLINE)
         + line_height(TINY)
         + if spec.health.is_some() {
@@ -261,6 +253,20 @@ pub fn layout(spec: &Spec) -> Layout {
         counts,
         buttons,
     };
+    (header, header_h)
+}
+
+/// Lays the panel out.
+pub fn layout(spec: &Spec) -> Layout {
+    let s = if spec.scale.is_finite() && spec.scale > 0.0 {
+        spec.scale
+    } else {
+        1.0
+    };
+    let e = |v: f32| px(v, s);
+    let w = spec.width.max(0);
+
+    let (header, header_h) = lay_header(spec, s, w);
 
     // The list, unscrolled, from the top bar down: logical px, so every
     // edge is rounded once from the panel's corner.

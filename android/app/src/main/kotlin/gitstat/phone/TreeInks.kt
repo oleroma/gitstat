@@ -4,6 +4,7 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.Path
+import androidx.core.graphics.createBitmap
 import gitstat.core.Ink
 import gitstat.core.Tree
 
@@ -54,7 +55,7 @@ const val MAX_LANES = 6
  * lanes alternating above and below it. Sizes are in px.
  */
 fun stripBitmap(tree: Tree, inks: TreeInks, bg: Int, widthPx: Int, heightPx: Int, density: Float): Bitmap {
-    val bmp = Bitmap.createBitmap(widthPx.coerceAtLeast(1), heightPx.coerceAtLeast(1), Bitmap.Config.ARGB_8888)
+    val bmp = createBitmap(widthPx.coerceAtLeast(1), heightPx.coerceAtLeast(1))
     val c = Canvas(bmp)
     val step = 11f * density
     val lane = 4.5f * density
@@ -129,7 +130,7 @@ fun sliceBitmap(
     /** Ring the dot, for an open commit. */
     ring: Boolean = open,
 ): Bitmap {
-    val bmp = Bitmap.createBitmap(widthPx.coerceAtLeast(1), heightPx.coerceAtLeast(1), Bitmap.Config.ARGB_8888)
+    val bmp = createBitmap(widthPx.coerceAtLeast(1), heightPx.coerceAtLeast(1))
     val c = Canvas(bmp)
     val h = heightPx.toFloat()
     fun x(l: Float) = sliceX(tree, l, density)
@@ -193,7 +194,7 @@ fun sliceBitmap(
  * card's height.
  */
 fun gapBitmap(tree: Tree, row: Int, inks: TreeInks, widthPx: Int, heightPx: Int, density: Float): Bitmap {
-    val bmp = Bitmap.createBitmap(widthPx.coerceAtLeast(1), heightPx.coerceAtLeast(1), Bitmap.Config.ARGB_8888)
+    val bmp = createBitmap(widthPx.coerceAtLeast(1), heightPx.coerceAtLeast(1))
     val c = Canvas(bmp)
     val paint = Paint().apply { strokeWidth = 1.5f * density }
     val r = row.toFloat()

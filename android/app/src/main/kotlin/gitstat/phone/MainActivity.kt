@@ -166,7 +166,6 @@ private fun RepoScreen(state: UiState) {
     val c = LocalColors.current
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var menu by remember { mutableStateOf(false) }
     var newsDialog by remember { mutableStateOf(false) }
     var hiddenDialog by remember { mutableStateOf(false) }
     var localDialog by remember { mutableStateOf(false) }
@@ -187,73 +186,38 @@ private fun RepoScreen(state: UiState) {
         if (!granted) Hub.setNotify(context, false)
     }
     LaunchedEffect(Unit) {
-        if (state.notify && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
-            PackageManager.PERMISSION_GRANTED
-        ) {
-            askNotify.launch(Manifest.permission.POST_NOTIFICATIONS)
-        }
+        if (state.notify && mayNotNotify(context)) askNotify.launch(Manifest.permission.POST_NOTIFICATIONS)
         val read = state.snapshot?.readAt ?: 0
         if (System.currentTimeMillis() - read > 60_000) Hub.refresh(context) else Hub.loadLocal(context)
     }
 
     val menuButton: @Composable () -> Unit = {
-        Box {
-            TextButton(onClick = { menu = true }) { Text("⋮", fontSize = 20.sp, color = c.text) }
-            DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                DropdownMenuItem(
-                    text = { Text("Notifications…") },
-                    onClick = { menu = false; newsDialog = true },
-                )
-                DropdownMenuItem(
-                    text = { Text("Hidden repos…") },
-                    onClick = { menu = false; hiddenDialog = true },
-                )
-                DropdownMenuItem(
-                    text = { Text("Local repos…") },
-                    onClick = { menu = false; localDialog = true },
-                )
-                DropdownMenuItem(
-                    text = { Text("Sign out") },
-                    onClick = { menu = false; scope.launch { Hub.signOut(context) } },
-                )
-            }
-        }
-    }
-
-    if (localDialog) LocalReposDialog(state) { localDialog = false }
-    if (hiddenDialog) {
-        HiddenDialog(state.hidden, onShow = { Hub.setHidden(context, state.hidden - it) }, onClose = { hiddenDialog = false })
-    }
-    if (newsDialog) {
-        NewsDialog(
-            on = state.notify,
-            kinds = state.newsOn,
-            onAll = { on ->
-                Hub.setNotify(context, on)
-                if (on && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    askNotify.launch(Manifest.permission.POST_NOTIFICATIONS)
-                }
-            },
-            onKinds = { Hub.setNews(context, it) },
-            onClose = { newsDialog = false },
+        MenuButton(
+            onNews = { newsDialog = true },
+            onHidden = { hiddenDialog = true },
+            onLocal = { localDialog = true },
+            onSignOut = { scope.launch { Hub.signOut(context) } },
         )
     }
+
+    RepoDialogs(
+        state,
+        Dialogs(local = localDialog, hidden = hiddenDialog, news = newsDialog),
+        onClose = { localDialog = false; hiddenDialog = false; newsDialog = false },
+        askNotify = { askNotify.launch(Manifest.permission.POST_NOTIFICATIONS) },
+    )
 
     // The repo on screen in the one-repo-per-screen view: a pull down there reads only it.
     var onScreen by remember { mutableStateOf<String?>(null) }
 
     // Top right: read every repo again, the switch between one repo per screen and a row per repo, then the menu.
     val actions: @Composable () -> Unit = {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            TextButton(onClick = { scope.launch { Hub.refresh(context) } }, enabled = !state.refreshing) {
-                Text("↻", fontSize = 20.sp, color = if (state.refreshing) c.muted else c.text)
-            }
-            TextButton(onClick = { focus = null; Hub.setRows(context, !state.rows) }) {
-                Text(if (state.rows) "↕" else "↔", fontSize = 20.sp, color = c.text)
-            }
-            menuButton()
-        }
+        TopActions(
+            state,
+            onRefresh = { scope.launch { Hub.refresh(context) } },
+            onSwitch = { focus = null; Hub.setRows(context, !state.rows) },
+            menu = menuButton,
+        )
     }
 
     Scaffold(
@@ -277,30 +241,11 @@ private fun RepoScreen(state: UiState) {
                 Box(Modifier.padding(horizontal = 12.dp, vertical = 4.dp)) { Summary(snap, state.problem, state.refreshing) }
             }
             if (snap == null) {
-                Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
-                    Row(Modifier.fillMaxWidth().padding(start = 16.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Text("gitstat", fontWeight = FontWeight.Bold, fontSize = 20.sp, color = c.text, modifier = Modifier.weight(1f))
-                        actions()
-                    }
-                    summary()
-                }
+                NoReposYet(actions, summary)
             } else if (state.rows) {
                 RowsView(
                     snap,
-                    top = {
-                        Column {
-                        Row(
-                            Modifier.fillMaxWidth().padding(start = 12.dp, top = 4.dp, bottom = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            HealthBadge(snap, state.problem) { health = true }
-                            Spacer(Modifier.width(10.dp))
-                            Text("gitstat", fontWeight = FontWeight.Bold, fontSize = 20.sp, color = c.text, modifier = Modifier.weight(1f))
-                            actions()
-                        }
-                        FilterField(filter) { filter = it }
-                        }
-                    },
+                    top = { RowsTop(snap, state.problem, filter, onFilter = { filter = it }, onHealth = { health = true }, actions) },
                     highlight = lit,
                     jump = jump,
                     onHighlight = { lit = it; jump = false },
@@ -326,10 +271,133 @@ private fun RepoScreen(state: UiState) {
         }
     }
 
+    RepoSheets(state, sheet, health, onCloseMenu = { sheet = null }, onCloseHealth = { health = false })
+}
+
+/** Notifications are on, but Android hasn't yet let the app show them. */
+private fun mayNotNotify(context: android.content.Context): Boolean =
+    Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+        ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+
+/** Top right: read every repo again, the switch between one repo per screen and a row per repo, then the [menu]. */
+@Composable
+private fun TopActions(state: UiState, onRefresh: () -> Unit, onSwitch: () -> Unit, menu: @Composable () -> Unit) {
+    val c = LocalColors.current
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        TextButton(onClick = onRefresh, enabled = !state.refreshing) {
+            Text("↻", fontSize = 20.sp, color = if (state.refreshing) c.muted else c.text)
+        }
+        TextButton(onClick = onSwitch) {
+            Text(if (state.rows) "↕" else "↔", fontSize = 20.sp, color = c.text)
+        }
+        menu()
+    }
+}
+
+/** Before the first read: the title, the [actions] and the [summary] of what's happening. */
+@Composable
+private fun NoReposYet(actions: @Composable () -> Unit, summary: @Composable () -> Unit) {
+    val c = LocalColors.current
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+        Row(Modifier.fillMaxWidth().padding(start = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text("gitstat", fontWeight = FontWeight.Bold, fontSize = 20.sp, color = c.text, modifier = Modifier.weight(1f))
+            actions()
+        }
+        summary()
+    }
+}
+
+/** The row view's top: the health badge, the title, the [actions], then the filter. */
+@Composable
+private fun RowsTop(
+    snap: Snapshot,
+    problem: String?,
+    filter: String,
+    onFilter: (String) -> Unit,
+    onHealth: () -> Unit,
+    actions: @Composable () -> Unit,
+) {
+    val c = LocalColors.current
+    Column {
+        Row(
+            Modifier.fillMaxWidth().padding(start = 12.dp, top = 4.dp, bottom = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            HealthBadge(snap, problem, onHealth)
+            Spacer(Modifier.width(10.dp))
+            Text("gitstat", fontWeight = FontWeight.Bold, fontSize = 20.sp, color = c.text, modifier = Modifier.weight(1f))
+            actions()
+        }
+        FilterField(filter, onFilter)
+    }
+}
+
+/** Which of the repo screen's dialogs is open. */
+private class Dialogs(val local: Boolean, val hidden: Boolean, val news: Boolean)
+
+/** The repo screen's dialogs: local repos, hidden repos and notifications; [onClose] shuts the open one. */
+@Composable
+private fun RepoDialogs(state: UiState, open: Dialogs, onClose: () -> Unit, askNotify: () -> Unit) {
+    val context = LocalContext.current
+    if (open.local) LocalReposDialog(state) { onClose() }
+    if (open.hidden) {
+        HiddenDialog(state.hidden, onShow = { Hub.setHidden(context, state.hidden - it) }, onClose = onClose)
+    }
+    if (open.news) {
+        NewsDialog(
+            on = state.notify,
+            kinds = state.newsOn,
+            onAll = { on ->
+                Hub.setNotify(context, on)
+                if (on && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    askNotify()
+                }
+            },
+            onKinds = { Hub.setNews(context, it) },
+            onClose = onClose,
+        )
+    }
+}
+
+/** The ⋮ menu: notifications, hidden repos, local repos and signing out. */
+@Composable
+private fun MenuButton(onNews: () -> Unit, onHidden: () -> Unit, onLocal: () -> Unit, onSignOut: () -> Unit) {
+    val c = LocalColors.current
+    var menu by remember { mutableStateOf(false) }
+    Box {
+        TextButton(onClick = { menu = true }) { Text("⋮", fontSize = 20.sp, color = c.text) }
+        DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+            DropdownMenuItem(
+                text = { Text("Notifications…") },
+                onClick = { menu = false; onNews() },
+            )
+            DropdownMenuItem(
+                text = { Text("Hidden repos…") },
+                onClick = { menu = false; onHidden() },
+            )
+            DropdownMenuItem(
+                text = { Text("Local repos…") },
+                onClick = { menu = false; onLocal() },
+            )
+            DropdownMenuItem(
+                text = { Text("Sign out") },
+                onClick = { menu = false; onSignOut() },
+            )
+        }
+    }
+}
+
+/** The sheets over the repos: a repo's menu ([sheet], its slug) and the to-do list ([health]). */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun RepoSheets(state: UiState, sheet: String?, health: Boolean, onCloseMenu: () -> Unit, onCloseHealth: () -> Unit) {
+    val c = LocalColors.current
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val snap = state.snapshot
     val repo = snap?.repos?.firstOrNull { it.slug == sheet }
     if (snap != null && repo != null) {
-        ModalBottomSheet(onDismissRequest = { sheet = null }, containerColor = c.surface) {
+        ModalBottomSheet(onDismissRequest = onCloseMenu, containerColor = c.surface) {
             RepoMenu(
                 repo,
                 local = state.local.firstOrNull { it.slug.equals(repo.slug, ignoreCase = true) },
@@ -340,12 +408,12 @@ private fun RepoScreen(state: UiState) {
                     }
                 },
                 onHide = { Hub.setHidden(context, state.hidden + repo.slug) },
-                onClose = { sheet = null },
+                onClose = onCloseMenu,
             )
         }
     }
     if (snap != null && health) {
-        ModalBottomSheet(onDismissRequest = { health = false }, containerColor = c.surface) {
+        ModalBottomSheet(onDismissRequest = onCloseHealth, containerColor = c.surface) {
             TodoSheet(snap, state.problem)
         }
     }
@@ -422,7 +490,6 @@ private fun TodoSheet(snap: Snapshot, problem: String?) {
     val context = LocalContext.current
     val all = remember(snap, c) { todos(snap, c) }
     var hidden by remember { mutableStateOf(Store(context).todoHidden) }
-    var filter by remember { mutableStateOf(false) }
     val items = all.filter { it.kind.name !in hidden }
     Column(Modifier.verticalScroll(rememberScrollState()).padding(start = 16.dp, end = 16.dp, bottom = 24.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -434,30 +501,7 @@ private fun TodoSheet(snap: Snapshot, problem: String?) {
                 modifier = Modifier.weight(1f),
             )
             // Tick the kinds to show; kept for next time.
-            Box {
-                TextButton(onClick = { filter = true }) {
-                    Text(if (hidden.isEmpty()) "Filter" else "Filter · ${TodoKind.entries.size - hidden.size}/${TodoKind.entries.size}")
-                }
-                DropdownMenu(expanded = filter, onDismissRequest = { filter = false }) {
-                    for (k in TodoKind.entries) {
-                        val on = k.name !in hidden
-                        DropdownMenuItem(
-                            leadingIcon = { Checkbox(checked = on, onCheckedChange = null) },
-                            text = {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    KindBadge(k, 16.dp)
-                                    Spacer(Modifier.width(8.dp))
-                                    Text("${k.label} (${all.count { it.kind == k }})")
-                                }
-                            },
-                            onClick = {
-                                hidden = if (on) hidden + k.name else hidden - k.name
-                                Store(context).todoHidden = hidden
-                            },
-                        )
-                    }
-                }
-            }
+            TodoFilter(all, hidden) { hidden = it; Store(context).todoHidden = it }
         }
         if (items.isEmpty()) {
             Text(
@@ -467,40 +511,72 @@ private fun TodoSheet(snap: Snapshot, problem: String?) {
             )
         }
         Spacer(Modifier.height(6.dp))
-        for (t in items) {
-            Row(
-                Modifier.fillMaxWidth().clickable { uri.openUri(t.url) }.padding(vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                // The repo's icon with a badge saying what kind of thing it is.
-                Box(Modifier.size(26.dp)) {
-                    RepoMark(t.repo, 22.dp)
-                    KindBadge(t.kind, 13.dp, Modifier.align(Alignment.BottomEnd))
-                }
-                Spacer(Modifier.width(10.dp))
-                Column(Modifier.weight(1f)) {
-                    Text(
-                        t.title,
-                        color = c.text,
-                        fontFamily = if (t.title.startsWith("#")) FontFamily.Default else FontFamily.Monospace,
-                        fontSize = 14.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Text(
-                        t.repo.name + " · " + t.detail,
-                        color = t.color,
-                        fontSize = 12.sp,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-            }
-        }
+        for (t in items) TodoRow(t) { uri.openUri(t.url) }
         Spacer(Modifier.height(10.dp))
         Box(Modifier.fillMaxWidth().height(1.dp).background(c.border))
         Text("Read ${ago(snap.readAt)} · ${snap.repos.size} repos", color = c.muted, fontSize = 12.sp, modifier = Modifier.padding(top = 8.dp))
         problem?.let { Text(it, color = c.amber, fontSize = 13.sp, modifier = Modifier.padding(top = 4.dp)) }
+    }
+}
+
+/** The to-do list's filter: tick the kinds to show; [onHidden] gets the kinds left out. */
+@Composable
+private fun TodoFilter(all: List<Todo>, hidden: Set<String>, onHidden: (Set<String>) -> Unit) {
+    var filter by remember { mutableStateOf(false) }
+    Box {
+        TextButton(onClick = { filter = true }) {
+            Text(if (hidden.isEmpty()) "Filter" else "Filter · ${TodoKind.entries.size - hidden.size}/${TodoKind.entries.size}")
+        }
+        DropdownMenu(expanded = filter, onDismissRequest = { filter = false }) {
+            for (k in TodoKind.entries) {
+                val on = k.name !in hidden
+                DropdownMenuItem(
+                    leadingIcon = { Checkbox(checked = on, onCheckedChange = null) },
+                    text = {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            KindBadge(k, 16.dp)
+                            Spacer(Modifier.width(8.dp))
+                            Text("${k.label} (${all.count { it.kind == k }})")
+                        }
+                    },
+                    onClick = { onHidden(if (on) hidden + k.name else hidden - k.name) },
+                )
+            }
+        }
+    }
+}
+
+/** A thing to do: the repo's icon with a badge for its kind, its title and details; [onOpen] on a tap. */
+@Composable
+private fun TodoRow(t: Todo, onOpen: () -> Unit) {
+    val c = LocalColors.current
+    Row(
+        Modifier.fillMaxWidth().clickable(onClick = onOpen).padding(vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        // The repo's icon with a badge saying what kind of thing it is.
+        Box(Modifier.size(26.dp)) {
+            RepoMark(t.repo, 22.dp)
+            KindBadge(t.kind, 13.dp, Modifier.align(Alignment.BottomEnd))
+        }
+        Spacer(Modifier.width(10.dp))
+        Column(Modifier.weight(1f)) {
+            Text(
+                t.title,
+                color = c.text,
+                fontFamily = if (t.title.startsWith("#")) FontFamily.Default else FontFamily.Monospace,
+                fontSize = 14.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                t.repo.name + " · " + t.detail,
+                color = t.color,
+                fontSize = 12.sp,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
     }
 }
 

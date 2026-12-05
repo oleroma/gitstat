@@ -37,38 +37,42 @@ data class News(val kind: NewsKind, val slug: String, val title: String, val tex
 fun news(before: Snapshot?, now: Snapshot, on: Set<NewsKind> = NewsKind.entries.toSet()): List<News> {
     if (before == null) return emptyList()
     val was = before.repos.associateBy { it.slug }
+    return now.repos.flatMap { r ->
+        val old = was[r.slug]
+        if (old == null || r.problem != null || old.problem != null) emptyList() else repoNews(old, r, now, on)
+    }
+}
+
+/** What is new in repo [r] since [old], read in [now], of the kinds [on]. */
+private fun repoNews(old: Repo, r: Repo, now: Snapshot, on: Set<NewsKind>): List<News> {
     val out = mutableListOf<News>()
-    for (r in now.repos) {
-        val old = was[r.slug] ?: continue
-        if (r.problem != null || old.problem != null) continue
-        if (r.health == Health.RED && old.health != Health.RED) {
-            val hanging = r.hanging
-            out += News(NewsKind.RED, r.slug, "${r.name}: ${hanging.size} ${if (hanging.size == 1) "branch" else "branches"} not merged",
-                hanging.joinToString(", ") { "${it.name} (+${it.notInMain})" })
+    if (r.health == Health.RED && old.health != Health.RED) {
+        val hanging = r.hanging
+        out += News(NewsKind.RED, r.slug, "${r.name}: ${hanging.size} ${if (hanging.size == 1) "branch" else "branches"} not merged",
+            hanging.joinToString(", ") { "${it.name} (+${it.notInMain})" })
+    }
+    // Which pull requests have news is the PC's rule (core/src/news.rs): an old one updated
+    // into the list read isn't "opened", and failing again on the same commit isn't told twice.
+    val byNumber = r.openPrs.associateBy { it.number }
+    for ((number, what) in prNews(old.openPrs, r.openPrs, now.login, on)) {
+        val p = byNumber[number] ?: continue
+        out += when (what) {
+            "review" -> News(NewsKind.REVIEW, r.slug, "${r.name}: #${p.number} asks for your review", p.title)
+            "opened" -> News(NewsKind.PR_OPENED, r.slug, "${r.name}: #${p.number} opened", listOfNotNull(p.title, p.author.takeIf { it.isNotEmpty() }?.let { "by $it" }).joinToString(" "))
+            else -> News(NewsKind.CHECKS, r.slug, "${r.name}: #${p.number} checks failing", p.title)
         }
-        // Which pull requests have news is the PC's rule (core/src/news.rs): an old one updated
-        // into the list read isn't "opened", and failing again on the same commit isn't told twice.
-        val byNumber = r.openPrs.associateBy { it.number }
-        for ((number, what) in prNews(old.openPrs, r.openPrs, now.login, on)) {
-            val p = byNumber[number] ?: continue
-            out += when (what) {
-                "review" -> News(NewsKind.REVIEW, r.slug, "${r.name}: #${p.number} asks for your review", p.title)
-                "opened" -> News(NewsKind.PR_OPENED, r.slug, "${r.name}: #${p.number} opened", listOfNotNull(p.title, p.author.takeIf { it.isNotEmpty() }?.let { "by $it" }).joinToString(" "))
-                else -> News(NewsKind.CHECKS, r.slug, "${r.name}: #${p.number} checks failing", p.title)
-            }
-        }
-        val oldBranches = old.branches.map { it.name }.toSet() + old.defaultBranch
-        for (b in r.branches) {
-            if (b.name !in oldBranches) out += News(NewsKind.BRANCH, r.slug, "${r.name}: new branch ${b.name}", "+${b.notInMain} not on ${r.defaultBranch}")
-        }
-        val seen = old.commits.map { it.id }.toSet()
-        // Only commits newer than the newest already seen: an older one just read for the first time isn't news.
-        val newest = old.commits.maxOfOrNull { it.time } ?: 0
-        val fresh = r.commits.filter { it.id !in seen && it.time > newest && (now.name.isEmpty() || it.author != now.name) }
-        if (fresh.isNotEmpty()) {
-            out += News(NewsKind.COMMITS, r.slug, "${r.name}: ${fresh.size} new commit${if (fresh.size == 1) "" else "s"}",
-                fresh.take(3).joinToString("\n") { it.subject })
-        }
+    }
+    val oldBranches = old.branches.map { it.name }.toSet() + old.defaultBranch
+    for (b in r.branches) {
+        if (b.name !in oldBranches) out += News(NewsKind.BRANCH, r.slug, "${r.name}: new branch ${b.name}", "+${b.notInMain} not on ${r.defaultBranch}")
+    }
+    val seen = old.commits.map { it.id }.toSet()
+    // Only commits newer than the newest already seen: an older one just read for the first time isn't news.
+    val newest = old.commits.maxOfOrNull { it.time } ?: 0
+    val fresh = r.commits.filter { it.id !in seen && it.time > newest && (now.name.isEmpty() || it.author != now.name) }
+    if (fresh.isNotEmpty()) {
+        out += News(NewsKind.COMMITS, r.slug, "${r.name}: ${fresh.size} new commit${if (fresh.size == 1) "" else "s"}",
+            fresh.take(3).joinToString("\n") { it.subject })
     }
     return out
 }

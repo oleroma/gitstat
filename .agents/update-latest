@@ -9,7 +9,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 slug="${GITHUB_REPOSITORY:-$(git remote get-url origin | sed -E 's#\.git$##; s#.*[:/]([^/]+/[^/]+)$#\1#')}"
-git fetch -q origin main --tags
+git fetch -q --force origin main --tags
 part_key() { sed -E 's/[0-9._-]//g' <<<"$1"; }
 # excluded <name>: true if the file matches a pattern in .agents/hooks/latest-exclude (one shell
 # glob per line, # for comments): parts that stay on the build pre-releases but never go on

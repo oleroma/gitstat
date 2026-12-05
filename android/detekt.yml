@@ -1,0 +1,11 @@
+# Complexity limits for the phone app's full checks: the same as clippy.toml sets for the Rust
+# code (docs/cleanup-plan.md). Only these two rules run; split a function that grows past them
+# rather than raising them.
+complexity:
+  active: true
+  LongMethod:
+    active: true
+    threshold: 200
+  CognitiveComplexMethod:
+    active: true
+    threshold: 30

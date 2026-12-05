@@ -17,6 +17,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Dp
+import androidx.core.graphics.createBitmap
 import com.caverock.androidsvg.SVG
 import gitstat.core.Repo
 
@@ -56,7 +57,7 @@ object RepoIcons {
         }
         svg.setDocumentWidth("100%")
         svg.setDocumentHeight("100%")
-        val bmp = Bitmap.createBitmap(px, px, Bitmap.Config.ARGB_8888)
+        val bmp = createBitmap(px, px)
         val canvas = Canvas(bmp)
         svg.renderToCanvas(canvas, RectF(0f, 0f, px.toFloat(), px.toFloat()))
         if (!spelled) canvas.drawColor(color or 0xFF000000.toInt(), PorterDuff.Mode.SRC_IN)
