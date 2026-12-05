@@ -352,7 +352,8 @@ impl Timelines {
     pub(in crate::timeline) fn zoom_about(
         &mut self,
         notches: f32,
-        (time, home): (f64, f32),
+        time: f64,
+        home: f32,
         cx: &mut Context<Self>,
     ) {
         let width = self.chrono_width;

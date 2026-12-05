@@ -562,22 +562,25 @@ impl Pointer {
             return;
         }
         // Not while the panel slides away under the mouse.
+        let win = crate::win::hwnd(window);
         let found = (self.hitbox.is_hovered(window) && !crate::panel::is_leaving(cx))
             .then(|| nearest_dot(&self.dots, e.position))
             .flatten()
-            .map(|(dot, at)| {
-                let above = at.y > window.viewport_size().height / 2.0;
-                (dot, at, above, self.dirty)
+            .map(|(dot, at)| Hover {
+                repo: self.path.clone(),
+                dot,
+                at,
+                above: at.y > window.viewport_size().height / 2.0,
+                dirty: self.dirty,
+                window: win,
+                card: !self.is_open,
             });
         // On the floating view's card, over the tree: the card holds.
         if crate::float_tip::holds_event(e.position, window, cx) {
             return;
         }
-        let win = crate::win::hwnd(window);
-        let card = !self.is_open;
-        self.entity.update(cx, |t, cx| {
-            t.hover_at(&self.path, e.position, found, win, card, cx)
-        });
+        self.entity
+            .update(cx, |t, cx| t.hover_at(&self.path, e.position, found, cx));
     }
 
     /// A left press on the strip.
@@ -768,7 +771,7 @@ impl GraphWheel {
             .iter()
             .min_by(|a, b| (a.0 - at).abs().total_cmp(&(b.0 - at).abs()));
         match near {
-            Some(&(home, time)) => t.zoom_about(notches, (time, home), cx),
+            Some(&(home, time)) => t.zoom_about(notches, time, home, cx),
             None => {
                 let width = t.chrono_width;
                 t.zoom(Axis::Panel, notches, at, width, cx);

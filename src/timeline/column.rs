@@ -8,8 +8,10 @@
 //! commits not yet pulled stay in sight above it.
 
 use super::card::CardText;
-use super::open::{At, Tall};
-use super::{Axis, Colors, Dot, Draw, Grow, STEP, Timelines, TreeBy, chrono, ink, table_ruler};
+use super::open::{At, Opens, Tall};
+use super::{
+    Axis, Colors, Dot, Draw, Grow, Hover, STEP, Timelines, TreeBy, chrono, ink, table_ruler,
+};
 use crate::git::RepoStatus;
 use crate::graph::{self, Class, Seg};
 use crate::history::{self, Ref};
@@ -104,18 +106,10 @@ impl Timelines {
     }
 
     /// Scrolls a column `rows` rows down (negative: up), loading more
-    /// history near the end. With `together`, every column moves to the
-    /// same row, as far as it has rows.
-    /// `glide`, it glides there; else it is there at once, as under a
-    /// dragging mouse.
-    fn scroll_column(
-        &mut self,
-        path: &Path,
-        rows: f32,
-        together: bool,
-        glide: bool,
-        cx: &mut Context<Self>,
-    ) {
+    /// history near the end. With the columns scrolled together, every
+    /// column moves to the same row, as far as it has rows.
+    fn scroll_column(&mut self, path: &Path, rows: f32, by: ScrollBy, cx: &mut Context<Self>) {
+        let together = self.state.read(cx).config.scroll_together;
         let Some(own) = self.slots.get(path).and_then(|s| {
             let g = s.graph.as_ref()?;
             Some((s.top, last_top(g)))
@@ -154,11 +148,12 @@ impl Timelines {
             if !g.end && (g.commits.len() as f32 - top) * STEP < super::PRELOAD {
                 more.push(p.clone());
             }
-            if glide {
-                slot.glide_top_to(top, now);
-            } else {
-                slot.top = top;
-                slot.top_glide = None;
+            match by {
+                ScrollBy::Wheel => slot.glide_top_to(top, now),
+                ScrollBy::Drag => {
+                    slot.top = top;
+                    slot.top_glide = None;
+                }
             }
         }
         for p in more {
@@ -170,14 +165,7 @@ impl Timelines {
 
     /// Scrolls a column `dy` px down (negative: up), through its open rows
     /// as they are tall.
-    fn scroll_column_px(
-        &mut self,
-        path: &Path,
-        dy: f32,
-        together: bool,
-        glide: bool,
-        cx: &mut Context<Self>,
-    ) {
+    fn scroll_column_px(&mut self, path: &Path, dy: f32, by: ScrollBy, cx: &mut Context<Self>) {
         let Some((g, top)) = self
             .slots
             .get(path)
@@ -188,25 +176,19 @@ impl Timelines {
         let dirty = self.dirty_of(path, cx);
         let geo = self.geometry(path, &g, dirty, top, Instant::now());
         let rows = geo.pos_at(geo.start(top) + dy) - top;
-        self.scroll_column(path, rows, together, glide, cx);
+        self.scroll_column(path, rows, by, cx);
     }
 
     /// A press on `path`'s column, on commit `row` if any: it opens the
     /// row when let go where it was, or grabs the table when it moves.
-    fn press(
-        &mut self,
-        path: &Path,
-        row: Option<usize>,
-        (ctrl, clicks): (bool, usize),
-        at: Point<Pixels>,
-    ) {
+    fn press(&mut self, path: &Path, row: Option<usize>, e: &MouseDownEvent) {
         self.press = Some(Press {
             path: path.to_path_buf(),
             row,
-            ctrl,
-            clicks,
-            start: at,
-            last: at,
+            ctrl: e.modifiers.control,
+            clicks: e.click_count,
+            start: e.position,
+            last: e.position,
             dragging: false,
         });
     }
@@ -232,8 +214,7 @@ impl Timelines {
             if self.table_on() {
                 self.table_drag(dy, cx);
             } else {
-                let together = self.state.read(cx).config.scroll_together;
-                self.scroll_column_px(&path, -dy, together, false, cx);
+                self.scroll_column_px(&path, -dy, ScrollBy::Drag, cx);
             }
         }
         Some(dx)
@@ -257,11 +238,14 @@ impl Timelines {
             return;
         }
         if let Some(row) = p.row {
-            let together = self.state.read(cx).config.scroll_together;
             // In time a row can't open across the table, whose rows no
             // longer line up: the commit opens alone, as with Ctrl.
-            let ctrl = p.ctrl || self.table_on();
-            self.toggle_open(&p.path, row, ctrl, together, cx);
+            let opens = if p.ctrl || self.table_on() {
+                Opens::Commit
+            } else {
+                Opens::Row
+            };
+            self.toggle_open(&p.path, row, opens, cx);
         }
     }
 
@@ -534,11 +518,10 @@ impl Timelines {
         .into_canvas(this.clone(), faces);
         let ends = column_ends(span, first_top, p.surface);
 
-        let shown = (this.clone(), path.clone());
         let body = if only_health {
-            column_health_body(index, shown, health_view)
+            column_health_body(index, this.clone(), path.clone(), health_view)
         } else {
-            let wheel = column_wheel(this.clone(), path.clone(), together);
+            let wheel = column_wheel(this.clone(), path.clone());
             div()
                 .id(("column-body", index))
                 .relative()
@@ -954,6 +937,15 @@ impl Timelines {
             )
             .into_any_element()
     }
+}
+
+/// How a scroll moves a column.
+#[derive(Clone, Copy)]
+enum ScrollBy {
+    /// It glides there.
+    Wheel,
+    /// It is there at once, as under a dragging mouse.
+    Drag,
 }
 
 /// Px a press may move and still be a click.

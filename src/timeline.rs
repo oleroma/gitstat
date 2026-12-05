@@ -1034,15 +1034,13 @@ impl Timelines {
         }
     }
 
-    /// The mouse moved to `pos` over `path`'s strip, onto a dot or off them;
-    /// `card`, the dot's card shows once the mouse settles.
+    /// The mouse moved to `pos` over `path`'s strip, onto a dot (`hit`) or
+    /// off them.
     fn hover_at(
         &mut self,
         path: &Path,
         pos: Point<Pixels>,
-        hit: Option<(Dot, Point<Pixels>, bool, bool)>,
-        window: Option<isize>,
-        card: bool,
+        hit: Option<Hover>,
         cx: &mut Context<Self>,
     ) {
         // Dragging the table, no dot is hovered.
@@ -1054,15 +1052,7 @@ impl Timelines {
             return;
         }
         let new = match hit {
-            Some((dot, at, above, dirty)) => Some(Hover {
-                repo: path.to_path_buf(),
-                dot,
-                at,
-                above,
-                dirty,
-                window,
-                card,
-            }),
+            hit @ Some(_) => hit,
             // Another strip's hover is not ours to clear.
             None if self.hover.as_ref().is_some_and(|h| h.repo != path) => return,
             // A card snapped over its dot, in a short window, hides the dot
