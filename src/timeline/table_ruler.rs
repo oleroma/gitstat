@@ -290,7 +290,6 @@ impl Timelines {
     pub fn table_ruler(
         this: &Entity<Timelines>,
         p: &Palette,
-        dark: bool,
         cx: &App,
     ) -> (f32, Option<AnyElement>) {
         let t = this.read(cx);
@@ -307,7 +306,7 @@ impl Timelines {
         });
         let moving = moving || turning || pivot.is_some();
         let times = t.table_times();
-        let colors = Colors::new(dark, p);
+        let colors = Colors::new(p);
         let lit = t.table_lit;
         let hot = t.table_hot;
         let len = t.length(Axis::Table);

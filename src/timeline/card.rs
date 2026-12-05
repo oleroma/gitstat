@@ -60,14 +60,8 @@ pub(super) fn wip_card(g: &RepoGraph, colors: &Colors, p: &Palette) -> Vec<AnyEl
 impl Timelines {
     /// The card for the dot under the mouse, drawn above everything once
     /// the mouse has settled, beside the dot rather than over it.
-    pub fn hover_card(
-        &self,
-        p: &Palette,
-        dark: bool,
-        window: Option<isize>,
-        cx: &App,
-    ) -> Option<AnyElement> {
-        let (card, h) = self.card_for(p, dark, window, cx)?;
+    pub fn hover_card(&self, p: &Palette, window: Option<isize>, cx: &App) -> Option<AnyElement> {
+        let (card, h) = self.card_for(p, window, cx)?;
         let gap = px(DOT_HOVER + CARD_GAP);
         let x = h.at.x - px(12.);
         let (corner, y) = if h.above {
@@ -106,7 +100,6 @@ impl Timelines {
     pub fn card_for(
         &self,
         p: &Palette,
-        dark: bool,
         window: Option<isize>,
         cx: &App,
     ) -> Option<(AnyElement, Hover)> {
@@ -126,7 +119,7 @@ impl Timelines {
             return None;
         }
         let g = self.slots.get(&h.repo)?.graph.as_ref()?;
-        let colors = Colors::new(dark, p);
+        let colors = Colors::new(p);
         let card = match h.dot {
             Dot::Commit(row) => self.commit_card(g, row, &h.repo, &colors, p, false)?,
             Dot::Wip => wip_card(g, &colors, p),

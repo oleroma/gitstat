@@ -575,12 +575,7 @@ impl Timelines {
     /// row is open into its chronology: how tall it is now, logical px,
     /// and the element that draws it. The wheel on it zooms the time
     /// under the mouse in or out.
-    pub fn ruler_bar(
-        this: &Entity<Timelines>,
-        p: &Palette,
-        dark: bool,
-        cx: &App,
-    ) -> (f32, Option<AnyElement>) {
+    pub fn ruler_bar(this: &Entity<Timelines>, p: &Palette, cx: &App) -> (f32, Option<AnyElement>) {
         let t = this.read(cx);
         let now = Instant::now();
         let open = t
@@ -678,7 +673,7 @@ impl Timelines {
                     .flex()
                     .children(ends),
             );
-        let colors = Colors::new(dark, p);
+        let colors = Colors::new(p);
         let (hover, wheel, placed, click) =
             (this.clone(), this.clone(), this.clone(), this.clone());
         let painter = canvas(

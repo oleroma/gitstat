@@ -34,8 +34,8 @@ use gpui::{
     AnyElement, App, Bounds, ContentMask, Context, DispatchPhase, Element, ElementId,
     GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId, IntoElement, LayoutId,
     MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, ParentElement,
-    Pixels, ScrollHandle, ScrollWheelEvent, SharedString, Style, Styled, Window, WindowAppearance,
-    WindowControlArea, div, point, prelude::*, px, relative,
+    Pixels, ScrollHandle, ScrollWheelEvent, SharedString, Style, Styled, Window, WindowControlArea,
+    div, point, prelude::*, px, relative,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -104,7 +104,6 @@ struct ColumnPart {
 /// drawn in the flip's window where its own window is on the screen.
 pub(super) struct WindowScene {
     p: Palette,
-    dark: bool,
     maximized: bool,
     font: &'static str,
     headline: SharedString,
@@ -307,7 +306,7 @@ impl WindowScene {
                 frame: sh(whole.outset(rim_px)),
                 radius,
                 rim: rim_px,
-                rim_color: rim(self.dark),
+                rim_color: rim(self.p.dark),
                 bg: p.bg,
                 shadow: if shaped { 1.0 } else { 0.0 },
             }),
@@ -330,7 +329,7 @@ impl WindowScene {
         let own = Key::Own;
         let sh = |r: Rect| Rect::new(r.left + at.0, r.top + at.1, r.right + at.0, r.bottom + at.1);
         parts.push(
-            Part::fill(Key::Caption, sh(cap.rect), title_bar(self.dark))
+            Part::fill(Key::Caption, sh(cap.rect), title_bar(self.p.dark))
                 .radii([inner, inner, 0.0, 0.0]),
         );
         let glyphs = [
@@ -346,7 +345,7 @@ impl WindowScene {
         for (i, (glyph, r)) in glyphs.into_iter().zip(cap.buttons).enumerate() {
             let mut color = p.text;
             if hovered == Some(i) {
-                let wash: Hsla = match (i, self.dark) {
+                let wash: Hsla = match (i, self.p.dark) {
                     (2, _) => {
                         color = gpui::white();
                         gpui::rgb(CLOSE_HOVER).into()
@@ -976,10 +975,6 @@ impl StatusView {
         cx: &mut Context<Self>,
     ) -> WindowScene {
         let p = Palette::for_appearance(window.appearance());
-        let dark = matches!(
-            window.appearance(),
-            WindowAppearance::Dark | WindowAppearance::VibrantDark
-        );
         let s = window.scale_factor();
         let timelines = self.timelines.clone();
         // A strip's label asked for its repo's column: the window's own
@@ -1022,7 +1017,7 @@ impl StatusView {
                 .into_any_element()
         });
         let ruler = match &timelines {
-            Some(t) if live => Timelines::table_ruler(t, &p, dark, cx),
+            Some(t) if live => Timelines::table_ruler(t, &p, cx),
             _ => (0.0, None),
         };
         let lighter = gpui::white().opacity(0.1);
@@ -1094,7 +1089,7 @@ impl StatusView {
                             )
                         }
                         Cell::Repo(repo) => CellPart::Column(seen.then(|| {
-                            let c = Timelines::column(t, i, repo, &p, dark, live, window, cx);
+                            let c = Timelines::column(t, i, repo, &p, live, window, cx);
                             Box::new(ColumnPart {
                                 repo: Arc::new(repo.clone()),
                                 color: status_color(repo, &p),
@@ -1151,7 +1146,6 @@ impl StatusView {
 
         WindowScene {
             p,
-            dark,
             maximized: match staged {
                 Some((_, maximized)) => maximized,
                 None => window.is_maximized(),
@@ -1190,10 +1184,6 @@ impl StatusView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = Palette::for_appearance(window.appearance());
-        let dark = matches!(
-            window.appearance(),
-            WindowAppearance::Dark | WindowAppearance::VibrantDark
-        );
         let filter_state = self.state.clone();
         let esc_timelines = self.timelines.clone();
         let scene = self.window_scene(None, window, cx);
@@ -1229,10 +1219,11 @@ impl StatusView {
             .size_full()
             .text_color(p.text)
             .child(scene)
-            .children(self.timelines.as_ref().and_then(|t| {
-                t.read(cx)
-                    .hover_card(&p, dark, crate::win::hwnd(window), cx)
-            }))
+            .children(
+                self.timelines
+                    .as_ref()
+                    .and_then(|t| t.read(cx).hover_card(&p, crate::win::hwnd(window), cx)),
+            )
             .into_any_element()
     }
 }

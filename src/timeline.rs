@@ -1268,9 +1268,9 @@ struct Colors {
 }
 
 impl Colors {
-    fn new(dark: bool, p: &Palette) -> Self {
+    fn new(p: &Palette) -> Self {
         let c = |v: u32| -> Hsla { rgb(v).into() };
-        if dark {
+        if p.dark {
             Self {
                 merged: c(0xa371f7),
                 unpushed: c(0xd29922),

@@ -375,7 +375,6 @@ impl Timelines {
         index: usize,
         status: &RepoStatus,
         p: &Palette,
-        dark: bool,
         tree: bool,
         window: &Window,
         cx: &App,
@@ -425,7 +424,7 @@ impl Timelines {
             .as_ref()
             .filter(|(p, _)| *p == path)
             .map(|&(_, row)| row);
-        let colors = Colors::new(dark, p);
+        let colors = Colors::new(p);
         let tall: Vec<Tall> = graph
             .as_ref()
             .map(|g| t.tall_cells(&path, g, dirty, now))

@@ -36,7 +36,6 @@ impl Timelines {
         index: usize,
         status: &RepoStatus,
         p: &Palette,
-        dark: bool,
         tree: bool,
         float: bool,
         cx: &App,
@@ -74,7 +73,7 @@ impl Timelines {
         // Side by side, each card is a deck, taller than a card in time.
         let below = open_t * chrono::below(scale.slotted());
         let width = t.chrono_width;
-        let colors = Colors::new(dark, p);
+        let colors = Colors::new(p);
         let cards_top = ruler + STRIP_BAND + chrono::STEM;
         let groups: Arc<Vec<Group>> = Arc::new(match &graph {
             Some(g) if open_t > 0.0 => t.strip_groups(g, &scale, width),
