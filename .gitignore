@@ -7,5 +7,6 @@ __pycache__/
 
 # The phone app's Gradle files, should a tool make them outside build/
 /android/.gradle/
+/android/build/
 /android/.kotlin/
 /android/local.properties
