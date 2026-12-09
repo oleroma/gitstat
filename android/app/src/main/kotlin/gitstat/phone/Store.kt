@@ -39,11 +39,11 @@ class Store(context: Context) {
         get() = prefs.getBoolean(KEY_NOTIFY, true)
         set(value) = prefs.edit { putBoolean(KEY_NOTIFY, value) }
 
-    /** Which kinds of news ([gitstat.core.NewsKind] names) are told, as the PC's notification switches. */
-    var newsOn: Set<String>
-        get() = prefs.getStringSet(KEY_NEWS, null)?.toSet()
-            ?: gitstat.core.NewsKind.entries.filter { it.onByDefault }.map { it.name }.toSet()
-        set(value) = prefs.edit { putStringSet(KEY_NEWS, value) }
+    /** Which kinds of news are told, as the PC's notification switches; kept by name. */
+    var newsOn: Set<gitstat.core.NewsKind>
+        get() = prefs.getStringSet(KEY_NEWS, null)?.let { named(it, gitstat.core.NewsKind.entries) }
+            ?: gitstat.core.NewsKind.entries.filter { it.onByDefault }.toSet()
+        set(value) = prefs.edit { putStringSet(KEY_NEWS, value.map { it.name }.toSet()) }
 
     /** Repos hidden from every view, by slug, as the PC's "Hide this repo" adds them to `ignore`. */
     var hidden: Set<String>
@@ -55,10 +55,10 @@ class Store(context: Context) {
         get() = prefs.getBoolean(KEY_ROWS, false)
         set(value) = prefs.edit { putBoolean(KEY_ROWS, value) }
 
-    /** The to-do kinds ([TodoKind] names) unticked in the to-do list's filter. */
-    var todoHidden: Set<String>
-        get() = prefs.getStringSet(KEY_TODO_HIDDEN, null)?.toSet() ?: emptySet()
-        set(value) = prefs.edit { putStringSet(KEY_TODO_HIDDEN, value) }
+    /** The to-do kinds unticked in the to-do list's filter; kept by name. */
+    var todoHidden: Set<TodoKind>
+        get() = prefs.getStringSet(KEY_TODO_HIDDEN, null)?.let { named(it, TodoKind.entries) } ?: emptySet()
+        set(value) = prefs.edit { putStringSet(KEY_TODO_HIDDEN, value.map { it.name }.toSet()) }
 
     /** The folder whose repos the phone watches, as the PC's `path`. */
     var localRoot: String
@@ -114,6 +114,9 @@ class Store(context: Context) {
         val LOCAL_JSON = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
     }
 }
+
+/** The entries of [all] named in [names]; a name none has any more is dropped. */
+private fun <E : Enum<E>> named(names: Set<String>, all: List<E>): Set<E> = all.filter { it.name in names }.toSet()
 
 /** AES-GCM with a key kept in the Android Keystore. */
 private object Vault {

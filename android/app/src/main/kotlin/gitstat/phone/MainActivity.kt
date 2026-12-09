@@ -490,7 +490,7 @@ private fun TodoSheet(snap: Snapshot, problem: String?) {
     val context = LocalContext.current
     val all = remember(snap, c) { todos(snap, c) }
     var hidden by remember { mutableStateOf(Store(context).todoHidden) }
-    val items = all.filter { it.kind.name !in hidden }
+    val items = all.filter { it.kind !in hidden }
     Column(Modifier.verticalScroll(rememberScrollState()).padding(start = 16.dp, end = 16.dp, bottom = 24.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(
@@ -521,7 +521,7 @@ private fun TodoSheet(snap: Snapshot, problem: String?) {
 
 /** The to-do list's filter: tick the kinds to show; [onHidden] gets the kinds left out. */
 @Composable
-private fun TodoFilter(all: List<Todo>, hidden: Set<String>, onHidden: (Set<String>) -> Unit) {
+private fun TodoFilter(all: List<Todo>, hidden: Set<TodoKind>, onHidden: (Set<TodoKind>) -> Unit) {
     var filter by remember { mutableStateOf(false) }
     Box {
         TextButton(onClick = { filter = true }) {
@@ -529,7 +529,7 @@ private fun TodoFilter(all: List<Todo>, hidden: Set<String>, onHidden: (Set<Stri
         }
         DropdownMenu(expanded = filter, onDismissRequest = { filter = false }) {
             for (k in TodoKind.entries) {
-                val on = k.name !in hidden
+                val on = k !in hidden
                 DropdownMenuItem(
                     leadingIcon = { Checkbox(checked = on, onCheckedChange = null) },
                     text = {
@@ -539,7 +539,7 @@ private fun TodoFilter(all: List<Todo>, hidden: Set<String>, onHidden: (Set<Stri
                             Text("${k.label} (${all.count { it.kind == k }})")
                         }
                     },
-                    onClick = { onHidden(if (on) hidden + k.name else hidden - k.name) },
+                    onClick = { onHidden(if (on) hidden + k else hidden - k) },
                 )
             }
         }

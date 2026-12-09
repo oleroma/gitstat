@@ -172,6 +172,15 @@ impl Open {
     }
 }
 
+/// What a click on a commit opens or closes.
+#[derive(Clone, Copy)]
+pub(super) enum Opens {
+    /// Its row.
+    Row,
+    /// The commit alone and whole, or whole in its open row (a Ctrl+click).
+    Commit,
+}
+
 /// An open row's cell as a column draws it: its position, its height
 /// now, and which cell it is when it shows a card.
 pub(super) struct Tall {
@@ -231,17 +240,21 @@ impl Timelines {
         self.open.iter().find(|o| o.id == id)
     }
 
-    /// A click on `path`'s commit `row`: opens or closes its row; with
-    /// `ctrl`, the commit alone and whole, or whole in its open row. With
-    /// `together`, the columns line up, so a row opens across the table.
+    /// A click on `path`'s commit `row`: opens or closes what `opens`
+    /// says. With the columns scrolled together, they line up, so a row
+    /// opens across the table.
     pub(super) fn toggle_open(
         &mut self,
         path: &Path,
         row: usize,
-        ctrl: bool,
-        together: bool,
+        opens: Opens,
         cx: &mut Context<Self>,
     ) {
+        let together = self.state.read(cx).config.scroll_together;
+        let ctrl = match opens {
+            Opens::Row => false,
+            Opens::Commit => true,
+        };
         let Some(id) = self.commit_id(path, row) else {
             return;
         };

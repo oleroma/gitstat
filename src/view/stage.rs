@@ -32,7 +32,6 @@ pub(super) struct Stage {
     pub window: Option<WindowScene>,
     pub pose: Pose,
     pub p: Palette,
-    pub dark: bool,
     pub timelines: Option<Entity<Timelines>>,
     /// How long this frame's layout took, for the flip's log.
     pub laid_in: std::time::Duration,
@@ -183,7 +182,7 @@ impl Element for Stage {
         laid.picture.paint_under(window, cx);
         let body = paint::bounds(laid.picture.body, (0, 0), s);
         window.with_content_mask(Some(ContentMask { bounds: body }), |window| {
-            paint_turning(&laid.trees, self.pose.turn, self.dark, &self.p, window);
+            paint_turning(&laid.trees, self.pose.turn, &self.p, window);
         });
         if let Some(slots) = &mut laid.panel {
             PanelScene::paint_slots(slots, None, window, cx);

@@ -43,8 +43,8 @@ pub struct Turning {
 /// at their newest commits with nothing hovered (less the fade at their
 /// tail and their tag and stash marks, which are the panel's own), 1 the
 /// columns, as the big window does.
-pub fn paint_turning(trees: &[Turning], e: f32, dark: bool, p: &Palette, window: &mut Window) {
-    let colors = Colors::new(dark, p);
+pub fn paint_turning(trees: &[Turning], e: f32, p: &Palette, window: &mut Window) {
+    let colors = Colors::new(p);
     if e <= 0.0 {
         for t in trees {
             super::paint_strip_tree(t.strip, &t.graph, t.dirty, &colors, window);

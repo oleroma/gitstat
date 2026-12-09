@@ -2,23 +2,65 @@
 
 use super::*;
 
+/// What of a strip's tree is painted.
+#[derive(Clone, Copy)]
+pub(super) enum Ink {
+    /// All of it.
+    Whole,
+    /// Its tag and stash marks alone: what the flip fades with the panel
+    /// while it draws the tree itself.
+    Marks,
+    /// All but those marks: the flip's own copy of the tree.
+    Tree,
+}
+
+impl Ink {
+    fn tree(self) -> bool {
+        match self {
+            Ink::Whole | Ink::Tree => true,
+            Ink::Marks => false,
+        }
+    }
+
+    fn marks(self) -> bool {
+        match self {
+            Ink::Whole | Ink::Marks => true,
+            Ink::Tree => false,
+        }
+    }
+}
+
+/// A strip's tree as it is painted: scrolled `scroll` px, its dots grown
+/// under the mouse, the one whose id was just copied, with uncommitted
+/// changes or not, what of it, and laid out in time how far.
+#[derive(Clone, Copy)]
+pub(super) struct StripPose<'a> {
+    pub scroll: f32,
+    pub grow: Grow,
+    pub copied: Option<usize>,
+    pub dirty: bool,
+    pub ink: Ink,
+    pub time: Option<(&'a chrono::Scale, f32)>,
+}
+
 /// Paints the visible part of a strip; returns where each painted dot is
-/// and what it is, for hit-testing. Without `tree`, only its tag and
-/// stash marks (when `marks`): what the flip fades with the panel while it
-/// draws the tree itself.
-#[allow(clippy::too_many_arguments)]
+/// and what it is, for hit-testing.
 pub(super) fn paint_strip(
     bounds: Bounds<Pixels>,
     g: &RepoGraph,
-    scroll: f32,
-    grow: Grow,
-    copied: Option<usize>,
-    dirty: bool,
-    (tree, marks): (bool, bool),
-    time: Option<(&chrono::Scale, f32)>,
+    pose: StripPose,
     colors: &Colors,
     window: &mut Window,
 ) -> Vec<(Point<Pixels>, Dot)> {
+    let StripPose {
+        scroll,
+        grow,
+        copied,
+        dirty,
+        ink,
+        time,
+    } = pose;
+    let (tree, marks) = (ink.tree(), ink.marks());
     let rows = g.layout.nodes.len();
     let left = f32::from(bounds.left());
     let right = f32::from(bounds.right());
@@ -297,18 +339,15 @@ pub(super) fn paint_strip_tree(
         size(bounds.size.width, bounds.size.height + px(2.0 * BLEED)),
     );
     window.with_content_mask(Some(ContentMask { bounds: mask }), |window| {
-        paint_strip(
-            bounds,
-            g,
-            0.0,
-            Grow::default(),
-            None,
+        let pose = StripPose {
+            scroll: 0.0,
+            grow: Grow::default(),
+            copied: None,
             dirty,
-            (true, false),
-            None,
-            colors,
-            window,
-        );
+            ink: Ink::Tree,
+            time: None,
+        };
+        paint_strip(bounds, g, pose, colors, window);
     });
 }
 

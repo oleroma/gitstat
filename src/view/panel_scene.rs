@@ -25,13 +25,13 @@ use crate::scene::panel::{self as place, HEADLINE, MARK, SMALL, TINY, line_heigh
 use crate::scene::parts::{Key, Part, Picture, Sheet, What};
 use crate::scene::text::{self, Look, text};
 use crate::state::AppState;
-use crate::timeline::Timelines;
+use crate::timeline::{StripIn, Timelines, TreeBy};
 use crate::win;
 use gpui::{
     AnyElement, App, AvailableSpace, Bounds, ContentMask, Context, DispatchPhase, Element,
     ElementId, GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId, IntoElement,
     LayoutId, ParentElement, Pixels, ScrollHandle, ScrollWheelEvent, SharedString, Style, Styled,
-    Window, WindowAppearance, div, point, prelude::*, px, relative, size,
+    Window, div, point, prelude::*, px, relative, size,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -76,7 +76,6 @@ struct RowPart {
 /// in that window it is to be.
 pub(super) struct PanelScene {
     p: Palette,
-    dark: bool,
     headline: SharedString,
     headline_color: Hsla,
     subline: SharedString,
@@ -329,7 +328,7 @@ impl PanelScene {
             Part::fill(
                 Key::Caption,
                 sh(Rect::new(0, 0, l.size.0, 0)),
-                title_bar(self.dark),
+                title_bar(self.p.dark),
             )
             .radii([inner, inner, 0.0, 0.0]),
         );
@@ -488,7 +487,7 @@ impl PanelScene {
                 frame: sh(sheet.outset(rim_px)),
                 radius: win::PANEL_RADIUS,
                 rim: rim_px,
-                rim_color: rim(self.dark),
+                rim_color: rim(self.p.dark),
                 bg: p.bg,
                 shadow: 1.0,
             }),
@@ -807,10 +806,6 @@ impl StatusView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = Palette::for_appearance(window.appearance());
-        let dark = matches!(
-            window.appearance(),
-            WindowAppearance::Dark | WindowAppearance::VibrantDark
-        );
         let filter_state = self.state.clone();
         let esc_timelines = self.timelines.clone();
         let timelines = self.timelines.clone();
@@ -828,12 +823,13 @@ impl StatusView {
         let health = (state.has_result && !state.statuses.is_empty())
             .then(|| (tone_counts(&state.statuses), sweeping));
 
-        let sections = panel_sections(state, timelines.as_ref(), &p, dark, staged, cx);
+        // In a flip, the flip draws the trees.
+        let tree = if staged { TreeBy::Flip } else { TreeBy::Itself };
+        let sections = panel_sections(state, timelines.as_ref(), &p, tree, cx);
         let tail = panel_tail(state, &p, cx);
 
         let scene = PanelScene {
             p,
-            dark,
             headline,
             headline_color,
             subline: subline.into(),
@@ -850,7 +846,7 @@ impl StatusView {
                 )
             }),
             ruler: match &timelines {
-                Some(t) if !staged => Timelines::ruler_bar(t, &p, dark, cx),
+                Some(t) if !staged => Timelines::ruler_bar(t, &p, cx),
                 _ => (0.0, None),
             },
             split: (!staged).then(|| grip("panel-split", panel::begin_split)),
@@ -907,16 +903,14 @@ impl StatusView {
                         .map(|target| self.window_scene(Some(target), window, cx)),
                     pose,
                     p,
-                    dark,
                     timelines: self.timelines.clone(),
                     laid_in: std::time::Duration::ZERO,
                 }),
-                None => root
-                    .child(scene)
-                    .children(self.timelines.as_ref().and_then(|t| {
-                        t.read(cx)
-                            .hover_card(&p, dark, crate::win::hwnd(window), cx)
-                    })),
+                None => root.child(scene).children(
+                    self.timelines
+                        .as_ref()
+                        .and_then(|t| t.read(cx).hover_card(&p, crate::win::hwnd(window), cx)),
+                ),
             })
             .into_any_element()
     }
@@ -981,8 +975,7 @@ fn panel_sections(
     state: &AppState,
     timelines: Option<&gpui::Entity<Timelines>>,
     p: &Palette,
-    dark: bool,
-    staged: bool,
+    tree: TreeBy,
     cx: &App,
 ) -> Vec<SectionPart> {
     let sorted = state.sorted_for_panel();
@@ -1024,7 +1017,7 @@ fn panel_sections(
             repos
                 .iter()
                 .enumerate()
-                .map(|(i, s)| row_part(s, index + i, timelines, p, dark, staged, cx))
+                .map(|(i, s)| row_part(s, index + i, timelines, p, tree, cx))
                 .collect()
         } else {
             Vec::new()
@@ -1050,14 +1043,13 @@ fn row_part(
     index: usize,
     timelines: Option<&gpui::Entity<Timelines>>,
     p: &Palette,
-    dark: bool,
-    staged: bool,
+    tree: TreeBy,
     cx: &App,
 ) -> RowPart {
     let color = status_color(s, p);
     match timelines {
         Some(t) => {
-            let strip = Timelines::strip(t, index, s, p, dark, !staged, false, cx);
+            let strip = Timelines::strip(t, index, s, p, tree, StripIn::Panel, cx);
             RowPart {
                 repo: Arc::new(s.clone()),
                 color,

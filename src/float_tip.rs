@@ -65,10 +65,6 @@ pub struct TipView {
 impl Render for TipView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::for_appearance(window.appearance());
-        let dark = matches!(
-            window.appearance(),
-            gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
-        );
         let s = window.scale_factor();
         let slot = cx.default_global::<TipSlot>();
         let (shows, area) = (slot.shows.clone(), slot.area);
@@ -120,7 +116,7 @@ impl Render for TipView {
             Some(Shows::Card(at)) => {
                 let float = crate::overlay::hwnd(cx);
                 self.timelines.as_ref().and_then(|t| {
-                    let (card, _) = t.read(cx).card_for(&p, dark, float, cx)?;
+                    let (card, _) = t.read(cx).card_for(&p, float, cx)?;
                     let dot = local(*at);
                     let (ox, oy) = Timelines::CARD_OFFSET;
                     let x = dot.x - px(ox);

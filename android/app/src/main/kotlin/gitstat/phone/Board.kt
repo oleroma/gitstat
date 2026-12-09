@@ -899,8 +899,7 @@ private fun OpenCard(repo: Repo, tree: Tree, row: Int, inks: TreeInks, o: OpenRo
             }
             CommitBody(
                 pick(repo, tree, row, inks),
-                subject = false,
-                message = false,
+                BodyLook.DETAILS,
                 modifier = Modifier.align(androidx.compose.ui.Alignment.BottomStart).onSizeChanged { o.details = it.height },
             )
         }

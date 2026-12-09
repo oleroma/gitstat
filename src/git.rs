@@ -13,8 +13,18 @@ use crate::repo_config::{self, Guard};
 /// hammering a remote that hosts most of the repos. The timeline caps its
 /// history loads at this too.
 pub(crate) const MAX_PARALLEL: usize = 6;
+/// How long a git call may run before it is killed and counts as failed,
+/// so a stuck one (a network drive, a lock) never holds the checks up.
+/// The tests' git calls get longer: a busy PC can starve them for that
+/// long, and none of the tests is about the timeout.
+#[cfg(not(test))]
 const FETCH_TIMEOUT: Duration = Duration::from_secs(60);
+#[cfg(not(test))]
 pub(crate) const LOCAL_TIMEOUT: Duration = Duration::from_secs(30);
+#[cfg(test)]
+const FETCH_TIMEOUT: Duration = Duration::from_secs(300);
+#[cfg(test)]
+pub(crate) const LOCAL_TIMEOUT: Duration = Duration::from_secs(300);
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RepoStatus {

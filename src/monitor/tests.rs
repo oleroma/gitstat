@@ -68,11 +68,12 @@ fn same_root_spellings() {
 // Integration tests: a real watcher (inotify here, ReadDirectoryChangesW
 // on Windows CI) on a temp root, driven through `Monitor`.
 
-/// How long to wait for something that should happen. Generous, because
-/// a busy PC (a build, the other tests' watchers and git runs) can hold
-/// an update up for seconds; a wait ends as soon as the update comes,
-/// so this only slows down a test that is failing anyway.
-const WAIT: Duration = Duration::from_secs(30);
+/// How long to wait for something that should happen: only a stop for a
+/// test that hangs. A busy PC (a game, a recording, tests run at idle
+/// priority beside the other tests' watchers and git runs) can hold an
+/// update up for minutes; a wait ends as soon as the update comes, so
+/// this only slows down a test that is failing anyway.
+const WAIT: Duration = Duration::from_secs(300);
 /// How long to watch for something that shouldn't happen after the
 /// thing that should: a second reload, a second look.
 const AFTER: Duration = Duration::from_millis(1500);

@@ -25,7 +25,7 @@ import gitstat.core.NewsKind
  * all of them, and one per kind of news.
  */
 @Composable
-fun NewsDialog(on: Boolean, kinds: Set<String>, onAll: (Boolean) -> Unit, onKinds: (Set<String>) -> Unit, onClose: () -> Unit) {
+fun NewsDialog(on: Boolean, kinds: Set<NewsKind>, onAll: (Boolean) -> Unit, onKinds: (Set<NewsKind>) -> Unit, onClose: () -> Unit) {
     val c = LocalColors.current
     AlertDialog(
         onDismissRequest = onClose,
@@ -41,8 +41,8 @@ fun NewsDialog(on: Boolean, kinds: Set<String>, onAll: (Boolean) -> Unit, onKind
                     Switch(checked = on, onCheckedChange = onAll)
                 }
                 for (k in NewsKind.entries) {
-                    val checked = k.name in kinds
-                    val flip = { onKinds(if (checked) kinds - k.name else kinds + k.name) }
+                    val checked = k in kinds
+                    val flip = { onKinds(if (checked) kinds - k else kinds + k) }
                     Row(
                         Modifier.fillMaxWidth().clickable(enabled = on, onClick = flip),
                         verticalAlignment = Alignment.CenterVertically,

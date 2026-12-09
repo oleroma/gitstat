@@ -6,7 +6,8 @@ use super::*;
 /// changes, for the health's branches and activity.
 pub(super) fn column_health_body(
     index: usize,
-    (shown, shown_path): (Entity<Timelines>, PathBuf),
+    shown: Entity<Timelines>,
+    shown_path: PathBuf,
     health_view: Option<impl IntoElement>,
 ) -> gpui::Stateful<gpui::Div> {
     div()
@@ -107,7 +108,6 @@ pub(super) fn column_ends(span: Option<(f32, bool)>, first_top: f32, surface: Hs
 pub(super) fn column_wheel(
     entity: Entity<Timelines>,
     path: PathBuf,
-    together: bool,
 ) -> impl Fn(&ScrollWheelEvent, &mut Window, &mut App) + 'static {
     move |e: &ScrollWheelEvent, _: &mut Window, cx: &mut App| {
         let d = e.delta.pixel_delta(px(ROW));
@@ -118,7 +118,7 @@ pub(super) fn column_wheel(
         cx.stop_propagation();
         entity.update(cx, |t, cx| {
             if !t.table_on() {
-                t.scroll_column_px(&path, -y, together, true, cx)
+                t.scroll_column_px(&path, -y, ScrollBy::Wheel, cx)
             } else if e.modifiers.control && t.layout(Axis::Table).is_some() {
                 t.flip_stack(&path, e.position.y, y, cx)
             } else if e.modifiers.control {
@@ -156,7 +156,7 @@ pub(super) fn commit_at(dots: &[RowHit], pos: Point<Pixels>) -> Option<usize> {
 pub(super) struct ColumnPaint {
     pub(super) graph: Option<Arc<RepoGraph>>,
     pub(super) moving: bool,
-    pub(super) tree: bool,
+    pub(super) tree: TreeBy,
     pub(super) guides: Arc<Vec<(f32, f32)>>,
     pub(super) time_e: f32,
     pub(super) colors: Colors,
@@ -209,7 +209,7 @@ impl ColumnPaint {
         if self.moving {
             window.request_animation_frame();
         }
-        if !self.tree {
+        if self.tree == TreeBy::Flip {
             return;
         }
         let dots = window.with_content_mask(Some(ContentMask { bounds }), |window| {
@@ -300,14 +300,17 @@ impl ColumnPointer {
                 Dot::Commit(row) => !self.quiet.contains(&(self.geo.pos(row) as usize)),
                 Dot::Wip => true,
             })
-            .map(|(at, dot)| {
-                let above = at.y > window.viewport_size().height / 2.0;
-                (dot, at, above, self.dirty)
+            .map(|(at, dot)| Hover {
+                repo: self.path.clone(),
+                dot,
+                at,
+                above: at.y > window.viewport_size().height / 2.0,
+                dirty: self.dirty,
+                window: crate::win::hwnd(window),
+                card: false,
             });
-        let win = crate::win::hwnd(window);
-        self.entity.update(cx, |t, cx| {
-            t.hover_at(&self.path, e.position, found, win, false, cx)
-        });
+        self.entity
+            .update(cx, |t, cx| t.hover_at(&self.path, e.position, found, cx));
     }
 
     /// A click opens or closes the row (with Ctrl, the one commit, whole)
@@ -318,10 +321,7 @@ impl ColumnPointer {
             return;
         }
         let row = commit_at(&self.dots, e.position);
-        let (ctrl, clicks) = (e.modifiers.control, e.click_count);
-        self.entity.update(cx, |t, _| {
-            t.press(&self.path, row, (ctrl, clicks), e.position)
-        });
+        self.entity.update(cx, |t, _| t.press(&self.path, row, e));
     }
 }
 
