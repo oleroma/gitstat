@@ -1,30 +1,4 @@
 #!/usr/bin/env bash
 # Step 2: commit all changes with the agent's message and push.
-# Usage: .agents/agent-commit [--other] "<message>"
-#   --other: work unrelated to the feature; the message gets "Other: " in front, and release notes
-#   list it under "Other features".
-source "$(dirname "$0")/lib.sh"
-cd "$WORKTREE"
-require_feature_branch
-
-other=0
-if [ "${1:-}" = --other ]; then other=1; shift; fi
-message="${1:-}"
-[ -n "$message" ] || die "Usage: agent-commit [--other] \"<message>\""
-if [ "$other" = 1 ]; then message="Other: ${message#Other: }"; fi
-
-stage_all
-staged="$(git diff --cached --name-only)"
-# New files show in the status line, so a stray note or one-off script is seen before it stays.
-added="$(git diff --cached --name-only --diff-filter=A | paste -sd ',' - | sed 's/,/, /g')"
-
-if [ -z "$staged" ]; then
-  committed="Nothing new to commit."
-else
-  git commit -m "$message"
-  committed="Committed $(git rev-parse --short HEAD)."
-fi
-git push origin "$BRANCH"
-if [ -n "$staged" ]; then status "✏️ ${message%%$'\n'*}${added:+ · new: $added}"; fi
-
-finish done "$committed Pushed $BRANCH."
+# The pipeline is Python: .agents/py/branch.py.
+exec bash "$(dirname "$0")/python" commit "$@"

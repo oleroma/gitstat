@@ -1,33 +1,4 @@
 #!/usr/bin/env bash
-# Publishes a PC build's files as a pre-release on its build/<n> tag. agent-build pc runs it in
-# the background once the build is installed, so neither the build nor the agent waits for the
-# upload; when the build wasn't installed, it waits for it, since the phone then gets the build
-# from the pre-release. Its log is build/logs/upload-build-*.log. In the background, a failed
-# upload is also posted on the feature's PR.
-# Usage: .agents/upload-build <sha> <n> <version> <release notes> <file>...
-# All of it is one function, read whole before it runs, so the next build checking out another
-# commit can't change it halfway.
-main() {
-  source "$(dirname "$0")/lib.sh"
-  SHA="$1"
-  local n="$2" version="$3" notes="$4"
-  shift 4
-  if [ -n "${UPLOAD_BACKGROUND:-}" ]; then
-    report() {
-      case "$1" in
-        "result: done"*) ;;
-        *) report_pr "Background upload of build $n" "$1" ;;
-      esac
-    }
-  fi
-  gh release create "build/$n" "$@" -R "$SLUG" --verify-tag --prerelease --title "$version" --notes "$notes" >/dev/null ||
-    die "Publishing build $n failed: gh release create didn't finish."
-  # A private repo (one with cloud-setup) runs prune.yml only by hand, to spend no CI minutes, so
-  # each PC build refreshes the latest release and deletes old builds here. A failure here keeps them.
-  if [ -f "$WORKTREE/.agents/hooks/cloud-setup" ]; then
-    bash "$AGENTS_DIR/update-latest" >/dev/null 2>&1 || true
-    bash "$AGENTS_DIR/prune-releases" >/dev/null 2>&1 || true
-  fi
-  finish done "Published build $n: https://github.com/$SLUG/releases/tag/build/$n"
-}
-main "$@"
+# Publishes a PC build's files as its pre-release.
+# The pipeline is Python: .agents/py/releases.py.
+exec bash "$(dirname "$0")/python" upload-build "$@"
