@@ -3,21 +3,28 @@ main itself; AGENTS.md allows that one file). Always read from origin/main, so a
 before a change still follows it.
 
 pipe.json:
-  {"build": "pc" | "ci" | "pc-or-ci",       where agent-build auto builds (default pc)
+  {"build": "pc" | "ci" | "pc-or-ci",       where agent-build auto builds
    "checks": "pc" | "ci" | "pc-or-ci",      where agent-check auto runs the full checks
    "publish": "pc" | "ci" | "pc-or-ci",     where agent-publish auto builds main
+   "follow": {"build": ..., ...},           the same three, as set for every repo in Pipe's ⚙️ Settings
    "targets": {"oryx-win.exe": {"install": false}, ...},
    "profiles": {"normal": {...}, "light": {...}}}
 "profiles" overrides single values of the PC build profiles for this repo (settings.py has the
 keys); everything else follows the PC's profiles from Pipe's ⚙️ Settings.
+"build", "checks" and "publish" are this repo's own choice (its Build settings page in Pipe); a kind
+without one follows "follow", which Pipe writes into every repo's pipe.json when the setting for
+every repo changes (each repo, in CI or a cloud session, can read only its own files); then the PC.
 A target is a build file by its name without the version. "install": false keeps it out of
 agent-install (it's still built and published).
 
 Build speed settings (rust-lld, Gradle's configuration cache) live in each repo's own Cargo and
 Gradle config, so every build has them, on the PC and in CI.
 
-Commands, for Pipe: repo-settings get   prints {"settings", "targets", "sha"} as JSON
-                    repo-settings set   reads the new settings as JSON on stdin, commits them
+Commands, for Pipe: repo-settings get      prints {"settings", "targets", "sha"} as JSON
+                    repo-settings set      reads the repo's own settings as JSON on stdin, commits them
+                                           ("follow" is kept as it is)
+                    repo-settings follow   reads {"build": ..., ...} for every repo on stdin, commits
+                                           it as "follow" when it changed
 """
 
 import base64
@@ -49,8 +56,11 @@ def clean(data):
     if not isinstance(data, dict):
         return out
     for k in KINDS:
-        if data.get(k) in WHERE and data[k] != "pc":
+        if data.get(k) in WHERE:
             out[k] = data[k]
+    follow = clean_follow(data.get("follow"))
+    if follow:
+        out["follow"] = follow
     targets = {}
     for name, t in (data.get("targets") or {}).items():
         if isinstance(name, str) and isinstance(t, dict) and t.get("install") is False:
@@ -63,6 +73,13 @@ def clean(data):
     return out
 
 
+def clean_follow(data):
+    """The setting for every repo, without the PC values (the PC is what an unset kind means)."""
+    if not isinstance(data, dict):
+        return {}
+    return {k: data[k] for k in KINDS if data.get(k) in WHERE and data[k] != "pc"}
+
+
 def read(git):
     """The settings on origin/main; git is a function running git and returning its output."""
     text = git("show", f"origin/main:{PATH}", check=False)
@@ -73,7 +90,8 @@ def read(git):
 
 
 def where(settings, kind):
-    return settings.get(kind, "pc")
+    """The repo's own choice, else the one for every repo, else the PC."""
+    return settings.get(kind) or (settings.get("follow") or {}).get(kind) or "pc"
 
 
 def installs(settings, filename):
@@ -83,8 +101,10 @@ def installs(settings, filename):
 def _describe(old, new):
     parts = []
     for k in KINDS:
-        if where(old, k) != where(new, k):
-            parts.append(f"{k} on {where(new, k)}")
+        if old.get(k) != new.get(k):
+            parts.append(f"{k} on {new[k]}" if k in new else f"{k} follows every repo's setting")
+        elif k not in new and where(old, k) != where(new, k):
+            parts.append(f"{k} on {where(new, k)} (every repo's setting)")
     for name in ("normal", "light"):
         a, b = (old.get("profiles") or {}).get(name, {}), (new.get("profiles") or {}).get(name, {})
         for k in pc_settings.KEYS:
@@ -119,12 +139,16 @@ def main(args):
         rc, _ = releases.sh("git", "cat-file", "-e", f"origin/main:.agents/py/{Path(__file__).name}", quiet=True)
         print(json.dumps({"settings": old, "targets": names, "sha": sha, "applies": rc == 0}))
         return 0
-    if cmd == "set":
+    if cmd in ("set", "follow"):
         try:
-            new = clean(json.loads(sys.stdin.read()))
+            given = json.loads(sys.stdin.read())
         except ValueError:
             print("result: failed\nThe settings weren't valid JSON.")
             return 1
+        if cmd == "set":
+            new = clean({**(given if isinstance(given, dict) else {}), "follow": old.get("follow")})
+        else:
+            new = clean({**old, "follow": given})
         if new == old:
             print("result: done\nNo change.")
             return 0
@@ -139,5 +163,5 @@ def main(args):
             return 1
         print(f"result: done\nCommitted to main: {fields['message']}.")
         return 0
-    print("Usage: repo-settings get | set (JSON on stdin)", file=sys.stderr)
+    print("Usage: repo-settings get | set | follow (JSON on stdin)", file=sys.stderr)
     return 2

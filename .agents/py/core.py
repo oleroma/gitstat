@@ -21,7 +21,7 @@ import threading
 import time
 import traceback
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePath
 
 WINDOWS = os.name == "nt"
 CREATE_NEW_CONSOLE = 0x00000010
@@ -62,6 +62,12 @@ NEXT_STEPS = {
     ("*", "pc-offline"): "Tell Olex the PC is offline and wait for it. Run it with ci or cloud instead only when he says so.",
 }
 
+
+
+def hook_args(args):
+    """Arguments for a bash hook: paths with forward slashes, as the hooks match them (*/x.exe).
+    On Windows str(Path) gives backslashes, and a hook's patterns then match nothing."""
+    return [a.as_posix() if isinstance(a, PurePath) else str(a) for a in args]
 
 class Finish(Exception):
     """Ends the command with a result word and summary lines."""
@@ -487,7 +493,7 @@ class Ctx:
             self.step(step)
         out_file = Path(out_file)
         out_file.parent.mkdir(parents=True, exist_ok=True)
-        cmd = [self.bash, str(self.hooks / name), *[str(a) for a in args]]
+        cmd = [self.bash, *hook_args([self.hooks / name, *args])]
         self.log("+ " + shlex.join(cmd))
         full_env = dict(os.environ)
         full_env.update(env or {})
@@ -912,8 +918,8 @@ class Ctx:
         return self._repo_settings
 
     def pick_mode(self, branch, pc_state, kind="build"):
-        """For "auto" (AGENTS.md step 3): where the repo's build settings say (repo_settings.py; the
-        PC when unset). Returns "ci" when this run goes on in CI; otherwise ends the run."""
+        """For "auto" (AGENTS.md step 3): where the repo's build settings say (repo_settings.py: the
+        repo's own choice, else the one for every repo, else the PC). Returns "ci" when this run goes on in CI; otherwise ends the run."""
         import repo_settings
         where = repo_settings.where(self.repo_settings(), kind)
         if where == "ci" or (where == "pc-or-ci" and pc_state == "--pc-offline"):
