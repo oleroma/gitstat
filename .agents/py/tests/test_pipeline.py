@@ -355,6 +355,32 @@ class MergeUnbuilt(RepoCase):
     def test_a_code_branch_is(self):
         self.assertTrue(self.merge("app.txt"))
 
+    def built(self, *args, checked=False):
+        self.git("switch", "-q", "-c", "feature")
+        self.commit("app.txt", "new")
+        hook = self.repo / ".agents" / "hooks" / "build"
+        hook.parent.mkdir(parents=True, exist_ok=True)
+        hook.write_text("")
+        c = self.ctx("agent-merge")
+        c.published_build = lambda sha: True
+        c.checked = lambda sha: checked
+        m = branch.Merge(c, list(args))
+        m.merge_into_main = lambda: core.die("reached the merge")
+        return m
+
+    def test_a_built_branch_without_checks_stops(self):
+        self.ends("needs-checks", self.built().run)
+
+    def test_a_built_branch_can_skip_its_checks_and_isnt_listed(self):
+        m = self.built("--unbuilt")
+        self.ends("failed", m.run)
+        self.assertEqual((m.unbuilt, m.unchecked), (False, True))
+
+    def test_a_checked_branch_isnt_called_unchecked(self):
+        m = self.built("--unbuilt", checked=True)
+        self.ends("failed", m.run)
+        self.assertEqual((m.unbuilt, m.unchecked), (False, False))
+
 
 class OncePerRun(RepoCase):
     def test_the_merge_asks_for_the_build_tags_once(self):
