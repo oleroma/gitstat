@@ -2,7 +2,7 @@
 # The parts a build of this branch builds, one per line: "exe" (the Windows tray app) and
 # "apk" (the phone app in android/). A branch builds the parts its changes since main touch;
 # main itself, or a checkout where main can't be found, builds both. Files no build uses
-# (lib.sh pipeline_file) belong to neither.
+# (PIPELINE_PATTERNS in .agents/py/core.py) belong to neither.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
