@@ -31,6 +31,16 @@ Each repo's own steps are its hooks in `.agents/hooks/`: `quick-test`, `build`, 
 ## Run records
 Every PC build, check and install writes its record to `D:\dev\.pipe\runs\<id>.json` (its steps, status lines, result and log path; the last 100 are kept), which Pipe shows. Making `<id>.cancel` next to it cancels the run.
 
+## Progress inside a step
+A hook whose step takes long can show how far it is. It prints these lines, flushed as they happen:
+- `progress: STL export 0/24` for each part at the start, so Pipe shows them all; then `progress: STL export 7/24 clip.stl` with how many are done and, after the count, what it's working on now; `progress: STL export skipped` for a part this build doesn't need.
+- `progress-note: <text>` while it waits for something, also posted as a status line; an empty one clears it.
+
+Pipe shows a bar for each part under the step, and works out the time left from the last builds' parts.
+
+## Blender
+A hook starts Blender with `bash .agents/python blender <Blender arguments>` (`BLENDER` names the program when it isn't on the `PATH`). That applies the run's Blender settings from Pipe: threads, how much RAM must be free before it starts, the RAM above which it's stopped, and for Cycles renders the device (CPU, GPU or both) and tile size. EEVEE always renders on the GPU. It also puts Blender's memory in the run record. Blender can't be made to use less RAM: with a hard limit it crashes. Priority and cores apply to it as to everything a run starts.
+
 ## Git Bash traps
 - Git Bash turns arguments that look like Unix paths into Windows paths. Set `MSYS_NO_PATHCONV=1` for adb paths such as `/sdcard`, and write `cmd //c` instead of `cmd /c`.
 - Use relative paths for tools' variables (the Rust repos set `CARGO_TARGET_DIR=build/target`), and `cygpath -w` where a Windows tool needs a full path.

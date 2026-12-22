@@ -2,8 +2,8 @@
 .agents/ (agent-build and so on), which find Python on any machine.
 
 Commands: start, commit, build, check, install, merge, publish, light (the agent-* scripts), and
-build-number, release-notes, update-latest, prune-releases, upload-build, watch, info and
-repo-settings (their helpers, and what Pipe asks).
+build-number, release-notes, update-latest, prune-releases, upload-build, watch, info,
+repo-settings and blender (their helpers, what Pipe asks, and what a hook starts Blender with).
 """
 
 import sys
@@ -17,6 +17,7 @@ for stream in (sys.stdout, sys.stderr):
         stream.reconfigure(encoding="utf-8", errors="replace")
 
 # Every module is read now, before a run checks out another commit under it.
+import blender  # noqa: E402
 import branch  # noqa: E402
 import build  # noqa: E402
 import check  # noqa: E402
@@ -46,6 +47,7 @@ COMMANDS = {
     "watch": watch.main,
     "info": info.main,
     "repo-settings": repo_settings.main,
+    "blender": blender.main,
 }
 
 

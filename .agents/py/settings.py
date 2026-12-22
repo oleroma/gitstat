@@ -13,6 +13,12 @@ A profile:
   gradle_heap   Gradle daemon heap in MB, 0 = the repo's own setting
   kotlin_heap   Kotlin daemon heap in MB, 0 = the repo's own setting
   keep_daemons  false = the build daemons this run started stop when it ends
+  blender_threads   how many threads Blender uses, 0 = as many as cores
+  blender_free_ram  Blender starts once this many MB of RAM are free, 0 = right away
+  blender_max_ram   Blender is stopped, and the build fails, above this many MB, 0 = no limit
+  blender_device    what Cycles renders on: "file" (as the .blend file says) | "cpu" | "gpu" | "gpu+cpu"
+  blender_tile      Cycles' tile size in pixels (smaller needs less graphics memory), 0 = the file's
+The blender_ ones apply to a hook that starts Blender with blender.py.
 """
 
 import json
@@ -21,14 +27,20 @@ from pathlib import Path
 
 PRIORITIES = {"normal": 0x00000020, "below-normal": 0x00004000, "idle": 0x00000040}
 PRIORITY_NAMES = {"normal": "Normal", "below-normal": "BelowNormal", "idle": "Idle"}
-KEYS = ("priority", "cores", "gradle_heap", "kotlin_heap", "keep_daemons")
+COUNTS = ("cores", "gradle_heap", "kotlin_heap", "blender_threads", "blender_free_ram", "blender_max_ram",
+          "blender_tile")
+KEYS = ("priority", *COUNTS, "blender_device", "keep_daemons")
+BLENDER_DEVICES = ("file", "cpu", "gpu", "gpu+cpu")
+BLENDER_FREE_RAM_MB = 8192
 
 
 def defaults(cores):
     half = max(1, cores // 2)
+    blender = {"blender_threads": 0, "blender_free_ram": BLENDER_FREE_RAM_MB, "blender_max_ram": 0,
+               "blender_device": "file", "blender_tile": 0}
     return {
-        "normal": {"priority": "below-normal", "cores": 0, "gradle_heap": 0, "kotlin_heap": 0, "keep_daemons": True},
-        "light": {"priority": "idle", "cores": half, "gradle_heap": 1536, "kotlin_heap": 1024, "keep_daemons": False},
+        "normal": {"priority": "below-normal", "cores": 0, "gradle_heap": 0, "kotlin_heap": 0, "keep_daemons": True, **blender},
+        "light": {"priority": "idle", "cores": half, "gradle_heap": 1536, "kotlin_heap": 1024, "keep_daemons": False, **blender},
     }
 
 
@@ -55,9 +67,11 @@ def clean_profiles(data):
         for k, v in layer.items():
             if k == "priority" and v in PRIORITIES:
                 good[k] = v
+            elif k == "blender_device" and v in BLENDER_DEVICES:
+                good[k] = v
             elif k == "keep_daemons" and isinstance(v, bool):
                 good[k] = v
-            elif k in ("cores", "gradle_heap", "kotlin_heap") and isinstance(v, int) and not isinstance(v, bool) and v >= 0:
+            elif k in COUNTS and isinstance(v, int) and not isinstance(v, bool) and v >= 0:
                 good[k] = v
         if good:
             out[name] = {k: good[k] for k in KEYS if k in good}
@@ -77,7 +91,9 @@ def profile(root, repo_profiles, light, cores=None):
             out.update({k: v for k, v in layer.items() if k in KEYS})
     if out["priority"] not in PRIORITIES:
         out["priority"] = base["priority"]
-    for k in ("cores", "gradle_heap", "kotlin_heap"):
+    if out["blender_device"] not in BLENDER_DEVICES:
+        out["blender_device"] = base["blender_device"]
+    for k in COUNTS:
         if not isinstance(out[k], int) or isinstance(out[k], bool) or out[k] < 0:
             out[k] = base[k]
     out["cores"] = min(out["cores"], cores)
@@ -98,7 +114,11 @@ def describe(p, cores):
 
 def env(p):
     """The environment a run gets for its profile."""
-    out = {}
+    out = {"PIPE_BLENDER_THREADS": str(p["blender_threads"] or p["cores"]),
+           "PIPE_BLENDER_FREE_RAM": str(p["blender_free_ram"]),
+           "PIPE_BLENDER_MAX_RAM": str(p["blender_max_ram"]),
+           "PIPE_BLENDER_DEVICE": p["blender_device"],
+           "PIPE_BLENDER_TILE": str(p["blender_tile"])}
     if p["cores"]:
         out["CARGO_BUILD_JOBS"] = str(p["cores"])
     opts = []

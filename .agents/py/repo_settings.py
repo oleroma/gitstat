@@ -137,7 +137,8 @@ def main(args):
                 break
         releases.sh("git", "fetch", "-q", "origin", "main", quiet=True)
         rc, _ = releases.sh("git", "cat-file", "-e", f"origin/main:.agents/py/{Path(__file__).name}", quiet=True)
-        print(json.dumps({"settings": old, "targets": names, "sha": sha, "applies": rc == 0}))
+        print(json.dumps({"settings": old, "targets": names, "sha": sha, "applies": rc == 0,
+                          "profile_keys": pc_settings.KEYS}))
         return 0
     if cmd in ("set", "follow"):
         try:

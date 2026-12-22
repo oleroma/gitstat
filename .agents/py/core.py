@@ -39,6 +39,10 @@ CANCEL_POLL_SECONDS = 1
 # run themselves (stop their step, write the record, post on the PR) before it stops them.
 HANDED_ON_CANCEL_SECONDS = 30
 KEPT_LOGS = 100
+# What a hook prints to show how far its step is (.agents/docs/building.md, "Progress inside a step").
+PROGRESS_LINE = re.compile(r"^progress: (?P<part>.+?) (?:(?P<done>\d+)/(?P<total>\d+)(?: (?P<item>.+))?|(?P<skipped>skipped))$")
+RAM_LINE = re.compile(r"^progress-ram: (\d+)$")
+NOTE_LINE = re.compile(r"^progress-note:\s*(.*)$")
 LOG_NAME = re.compile(r"-\d{8}-\d{6}\.(log|txt)$")
 
 # Build daemons, by their command lines: Gradle, Kotlin, the C# compiler server and MSBuild nodes.
@@ -452,6 +456,53 @@ class Ctx:
         self.record["step"] = name if state == "running" else self.record.get("step")
         self.save_record()
 
+    def progress_line(self, step, line):
+        """Puts a hook's progress line in step <step> of the record. True for a memory line, which
+        comes every second and stays out of the log."""
+        ram, note, progress = RAM_LINE.match(line), NOTE_LINE.match(line), PROGRESS_LINE.match(line)
+        entry = next((s for s in (self.record or {}).get("steps", []) if s["name"] == step), None)
+        if entry is None or not (ram or note or progress):
+            return bool(ram)
+        parts = entry.setdefault("parts", [])
+        if note:
+            entry["note"] = note[1]
+            if note[1]:
+                self.status(note[1])
+        elif ram:
+            entry["ram_mb"] = int(ram[1])
+            for part in parts:
+                if part["state"] == "running":
+                    part["peak_mb"] = max(part.get("peak_mb", 0), entry["ram_mb"])
+        else:
+            self._part_progress(parts, progress)
+        self.save_record()
+        return bool(ram)
+
+    def _part_progress(self, parts, progress):
+        part = next((p for p in parts if p["name"] == progress["part"]), None)
+        if part is None:
+            part = {"name": progress["part"], "done": 0, "total": 0, "state": "pending"}
+            parts.append(part)
+        if progress["skipped"]:
+            part.update(state="skipped", item="")
+            return
+        part.update(done=int(progress["done"]), total=int(progress["total"]), item=progress["item"] or "")
+        if part["state"] == "pending" and (part["done"] or part["item"]):
+            part.update(state="running", started=now_iso())
+        if part["state"] == "running" and part["done"] >= part["total"]:
+            part.update(state="done", ended=now_iso(), item="")
+
+    def end_parts(self, step, state):
+        """Ends what a step's hook left running, once the hook ended."""
+        for entry in (self.record or {}).get("steps", []):
+            if entry["name"] != step:
+                continue
+            entry.pop("ram_mb", None)
+            entry.pop("note", None)
+            for part in entry.get("parts", []):
+                if part["state"] == "running":
+                    part.update(state=state, ended=now_iso())
+
     def end_record(self, word, lines):
         if self.record is None:
             return
@@ -522,6 +573,8 @@ class Ctx:
                                           stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, **kwargs)
             for raw in self.child.stdout:
                 line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
+                if self.progress_line(step, line):
+                    continue
                 f.write(line + "\n")
                 f.flush()
                 self.log(line)
@@ -531,6 +584,7 @@ class Ctx:
             rc = self.child.wait()
             self.child = None
         self.tail = []
+        self.end_parts(step, "cancelled" if self.cancelled() else "failed" if rc else "done")
         self.check_cancel()
         if rc != 0:
             self.log(f"(hook {name} exit {rc})")
