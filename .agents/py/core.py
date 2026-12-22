@@ -35,6 +35,11 @@ TAIL_LINES = 30
 KEPT_RUN_RECORDS = 100
 LOCK_POLL_SECONDS = 2
 CANCEL_POLL_SECONDS = 1
+# How long a cancelled run waits for the branch's own scripts, which see the same cancel, to end the
+# run themselves (stop their step, write the record, post on the PR) before it stops them.
+HANDED_ON_CANCEL_SECONDS = 30
+KEPT_LOGS = 100
+LOG_NAME = re.compile(r"-\d{8}-\d{6}\.(log|txt)$")
 
 # Build daemons, by their command lines: Gradle, Kotlin, the C# compiler server and MSBuild nodes.
 HELPER_MATCH = "GradleDaemon|KotlinCompileDaemon|VBCSCompiler|/nodeMode:|-nodeMode:"
@@ -53,13 +58,13 @@ NEXT_STEPS = {
     ("*", "conflicts"): "Resolve them, then run {script} again.",
     ("agent-merge", "needs-testing"): "Build again (step 3); once Olex says it still works, run agent-merge again.",
     ("agent-merge", "not-built"): "Build it (step 3). If Olex said to merge without a build, run agent-merge --unbuilt instead.",
-    ("agent-merge", "needs-checks"): "Run agent-check auto <branch> --pc-online|--pc-offline (or pc, ci, cloud where Olex said so), then agent-merge again.",
+    ("agent-merge", "needs-checks"): "Run agent-check auto <branch> --pc-online|--pc-offline (or pc, ci where Olex said so), then agent-merge again.",
     ("agent-merge", "stuck"): "Show Olex the files, ask what to do, stop.",
     ("*", "stuck"): "Tell Olex what keeps failing, stop.",
     ("*", "no-build"): "Nothing to build or publish in a library repo: run the full checks (agent-check) instead.",
     ("agent-light", "done"): "Tell Olex in one line which mode the PC builds in now.",
     ("*", "use-pc"): "Hand the feature's PC session the command above (.agents/docs/pc.md).",
-    ("*", "pc-offline"): "Tell Olex the PC is offline and wait for it. Run it with ci or cloud instead only when he says so.",
+    ("*", "pc-offline"): "Tell Olex the PC is offline and wait for it. Run it with ci instead only when he says so.",
 }
 
 
@@ -158,10 +163,9 @@ class Ctx:
             sys.exit(1)
         self.repo = Path(top.stdout.strip())
         self.build_dir = self.repo / "build"
-        # Hooks (cloud-setup) use BUILD_DIR, which the bash pipeline set.
-        os.environ["BUILD_DIR"] = str(self.build_dir)
         self.hooks = self.repo / ".agents" / "hooks"
         (self.build_dir / "logs").mkdir(parents=True, exist_ok=True)
+        prune_logs(self.build_dir / "logs")
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
         self.log_file = self.build_dir / "logs" / f"{script}-{stamp}.log"
         self._log = open(self.log_file, "a", encoding="utf-8", errors="replace")
@@ -186,6 +190,9 @@ class Ctx:
         self.report = None
         self.rounds_file = None
         self.child = None
+        # The branch's own scripts, when self.child is them (hand_on).
+        self.handed_on = False
+        self._tags = None
         self.priority = 0
         self.light = False
         self.helpers_before = None
@@ -343,7 +350,8 @@ class Ctx:
         """Runs a command's body: Finish ends it with its result, anything else fails it. A command
         Pipe started (PIPE_APP) always gets a run record, so Pipe shows it, whatever it is."""
         try:
-            if os.environ.get("PIPE_APP") and not os.environ.get("PIPE_RUN_FILE"):
+            part_of_build = os.environ.get("PIPE_IN_BUILD")
+            if os.environ.get("PIPE_APP") and not os.environ.get("PIPE_RUN_FILE") and not part_of_build:
                 self.start_record(self.script.removeprefix("agent-"), ["Run"], window=False)
                 self.step("Run")
             fn()
@@ -478,6 +486,12 @@ class Ctx:
                 self.log("Cancel asked for: stopping the running step.")
                 child = self.child
                 if child is not None:
+                    if self.handed_on:
+                        try:
+                            child.wait(HANDED_ON_CANCEL_SECONDS)
+                            return
+                        except subprocess.TimeoutExpired:
+                            pass
                     kill_tree(child)
                 return
             time.sleep(CANCEL_POLL_SECONDS)
@@ -530,19 +544,6 @@ class Ctx:
 
     def hook_output(self, out_file):
         return Path(out_file).read_text(encoding="utf-8", errors="replace").splitlines()
-
-    def source_hook_env(self, name):
-        """Runs a hook meant to be sourced (cloud-setup) and takes the environment it leaves."""
-        script = f'source "{self.hooks / name}" >&2 && env -0'
-        r = self.run([self.bash, "-c", script], log_output=False)
-        self.log(r.err)
-        if not r.ok:
-            return False
-        for item in r.out.split("\0"):
-            if "=" in item:
-                k, v = item.split("=", 1)
-                os.environ[k] = v
-        return True
 
     # Light builds and priority (PC)
 
@@ -741,6 +742,12 @@ class Ctx:
                 tags.append((int(m.group(2)), m.group(1)))
         return sorted(tags, reverse=True)
 
+    def known_tags(self):
+        """build_tags, asked once per run: for questions about builds that were there when it started."""
+        if self._tags is None:
+            self._tags = self.build_tags()
+        return self._tags
+
     def newest_build_tag(self, sha):
         for n, s in self.build_tags():
             if s == sha:
@@ -752,18 +759,25 @@ class Ctx:
 
     def published_build(self, sha):
         """True if a build of <sha> was published: a build/<n> tag on it whose pre-release has files."""
-        for n, s in self.build_tags():
-            if s == sha:
-                rel = self.release(n)
-                if rel and rel.get("assets"):
-                    return True
-        return False
+        return any(s == sha and self.has_files(n) for n, s in self.known_tags())
+
+    def has_files(self, n):
+        return bool((self.release(n) or {}).get("assets"))
+
+    def published_numbers(self):
+        """The numbers of the newest builds that have files, or None when GitHub didn't answer. A build
+        that failed isn't one: it leaves only its tag, since the number is claimed before the build."""
+        rels = self.api(f"repos/{self.slug}/releases?per_page=100")
+        if not isinstance(rels, list):
+            return None
+        return {int(r["tag_name"].removeprefix("build/")) for r in rels
+                if re.match(r"^build/\d+$", r["tag_name"]) and r.get("assets")}
 
     def main_build(self):
         """The commit of the newest published build of main itself (agent-publish), or ""."""
         first = set(self.git("rev-list", "--first-parent", "-n", "200", "origin/main", check=False).split())
         seen = set()
-        for _, sha in self.build_tags():
+        for _, sha in self.known_tags():
             if sha in seen:
                 continue
             seen.add(sha)
@@ -787,11 +801,14 @@ class Ctx:
                         fields={"state": "success", "context": "full-check", "description": description}) is not None
 
     def report_pr(self, what, text):
-        """Posts a PC run's result on the open PR whose head is this commit, so the thread agent
-        watching that PR wakes up even when the Remote Control report never reaches it."""
+        """Posts a PC run's result on the branch's open PR, also when the branch got new commits
+        meanwhile, so the thread agent watching that PR wakes up even when the Remote Control report
+        never reaches it. Without a known branch, it's the PR whose head is this commit."""
         sha = self.sha or self.git("rev-parse", "HEAD", check=False)
         prs = self.api(f"repos/{self.slug}/pulls?state=open&per_page=100") or []
-        pr = next((p["number"] for p in prs if p["head"]["sha"] == sha), None)
+        pr = next((p["number"] for p in prs if self.branch and p["head"]["ref"] == self.branch), None)
+        if pr is None:
+            pr = next((p["number"] for p in prs if p["head"]["sha"] == sha), None)
         if pr is None:
             return
         body = f"{what} of {sha[:7]} finished:\n\n```\n{text}\n```\n\n_Posted by {self.script} pc._"
@@ -930,11 +947,9 @@ class Ctx:
         if pc_state == "--pc-online":
             cmd = f"bash .agents/{self.script} pc" + (f" {branch}" if branch else "")
             raise Finish("use-pc", f'This runs on the PC: hand the PC session "{cmd}".')
-        if pc_state == "--pc-offline":
-            raise Finish("pc-offline", "The PC is offline, so nothing ran.")
-        die('auto needs --pc-online or --pc-offline: the PC is online when your device list shows its folder with Remote Control state "served".')
+        raise Finish("pc-offline", "The PC is offline, so nothing ran.")
 
-    # CI and cloud builds
+    # CI builds
 
     def wait_main_cache(self):
         for i in range(60):
@@ -1049,34 +1064,6 @@ class Ctx:
                     lines.append(line)
             self.tail += [f"Last lines of failed job {j['id']}:"] + [f"  {l}" for l in lines[-31:]]
 
-    def cloud_publish(self, rid, kind, files=(), number="", version=""):
-        """Hands a cloud session's build (or passed full checks) to cloud-publish.yml, which does the
-        GitHub writes a cloud session can't. Returns (passed, url)."""
-        sha = self.git("rev-parse", "HEAD")
-        env_file = self.build_dir / "cloud-result.env"
-        env_file.write_text(f"kind={kind}\nsha={sha}\nbranch={self.branch}\nnumber={number}\nversion={version}\n")
-        idx = self.build_dir / "cloud-index"
-        idx.unlink(missing_ok=True)
-        genv = {"GIT_INDEX_FILE": str(idx)}
-        self.run(["git", "read-tree", "HEAD"], env=genv, check=True)
-
-        def add(path, name):
-            blob = self.git("hash-object", "-w", str(path))
-            self.run(["git", "update-index", "--add", "--cacheinfo", f"100644,{blob},{name}"], env=genv, check=True)
-
-        add(env_file, "build/cloud-result/result.env")
-        for f in files:
-            add(f, f"build/cloud-result/files/{Path(f).name}")
-        tree = self.run(["git", "write-tree"], env=genv, check=True).out.strip()
-        commit = self.git("commit-tree", tree, "-p", sha, "-m", f"Cloud {kind} of {sha[:7]}")
-        idx.unlink(missing_ok=True)
-        if not self.git_ok("push", "-q", "origin", f"{commit}:refs/heads/cloud-results/{rid}"):
-            die(f"Couldn't push the cloud {kind} to cloud-results/{rid}.")
-        run_id = self.find_run("cloud-publish.yml", f"cloud-results/{rid}", lambda r: r["headSha"] == commit)
-        if not run_id:
-            die(f"Pushed the cloud {kind} to cloud-results/{rid} but couldn't find its cloud-publish run.")
-        return self.wait_run(run_id, every=10), self.url(f"/actions/runs/{run_id}")
-
     # PC checkouts
 
     def checkout_branch(self, branch):
@@ -1144,10 +1131,11 @@ class Ctx:
         self.log("Handing on to the branch's own scripts: " + shlex.join(cmd))
         os.environ["PIPE_HANDED_ON"] = "1"
         # The child reports on the PR and writes the record's end; this run only passes on its result.
-        self.report = None
+        report, self.report = self.report, None
+        self.handed_on = own.is_dir()
         self.child = subprocess.Popen(cmd, cwd=str(self.repo), env=env, stdout=subprocess.PIPE,
                                       stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
-        result, lines = "failed", []
+        result, lines, ended = "failed", [], False
         for raw in self.child.stdout:
             line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
             emit(line)
@@ -1155,10 +1143,21 @@ class Ctx:
             if line.startswith("result: "):
                 result = line[len("result: "):]
                 lines = []
+                ended = True
             else:
                 lines.append(line)
         rc = self.child.wait()
         self.child = None
+        self.handed_on = False
+        if not ended:
+            # It was stopped before it could end the run: end it here, on the record as it left it.
+            os.environ.pop("PIPE_HANDED_ON", None)
+            self.report = report
+            try:
+                self.record = json.loads(self.record_file.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                pass
+            self.finish("failed", ["The branch's own scripts stopped without a result (see the log)."])
         if not own.is_dir():
             # The bash scripts don't know the run record: end it here.
             os.environ.pop("PIPE_HANDED_ON", None)
@@ -1188,6 +1187,23 @@ def kill_tree(proc):
             os.killpg(proc.pid, signal.SIGKILL)
     except (OSError, ProcessLookupError):
         pass
+
+
+def prune_logs(folder):
+    """Keeps the newest KEPT_LOGS run logs in build/logs/ (<script>-<date>-<time>.log or .txt)."""
+    logs = []
+    for f in folder.iterdir():
+        if LOG_NAME.search(f.name):
+            try:
+                logs.append((f.stat().st_mtime, f))
+            except OSError:
+                continue
+    for _, f in sorted(logs, key=lambda x: x[0])[:-KEPT_LOGS]:
+        try:
+            f.unlink()
+        except OSError:
+            # Still open in another run, or already gone.
+            continue
 
 
 def pipe_app():

@@ -1,6 +1,6 @@
 """Build numbers and releases: build-number, release-notes, update-latest, prune-releases and
 upload-build. All but upload-build use git and GitHub only, so they also run in CI (fallback.yml,
-cloud-publish.yml, prune.yml)."""
+prune.yml)."""
 
 import json
 import os
@@ -77,19 +77,17 @@ def on_main(sha):
 
 # build-number
 
-def build_number(args):
+def build_number(_args):
     """Prints the repo's next build number and claims it by pushing a build/<n> tag on HEAD, so two
     builds never get the same number. A repo's count starts at .agents/hooks/first-build-number, if
-    it has one. --cloud claims it with a cloud-results/<n> branch instead (a cloud session can't push
-    tags); cloud-publish.yml then pushes the tag and deletes the branch."""
-    ref = "refs/heads/cloud-results" if "--cloud" in args else "refs/tags/build"
+    it has one."""
     first_file = REPO / ".agents" / "hooks" / "first-build-number"
     first = int(re.sub(r"\D", "", first_file.read_text()) or 1) if first_file.exists() else 1
     for _ in range(NUMBER_TRIES):
-        _, out = sh("git", "ls-remote", "origin", "refs/tags/build/*", "refs/heads/cloud-results/*")
-        nums = [int(m.group(2)) for m in re.finditer(r"refs/(tags/build|heads/cloud-results)/([0-9]+)$", out, re.M)]
+        _, out = sh("git", "ls-remote", "origin", "refs/tags/build/*")
+        nums = [int(m.group(1)) for m in re.finditer(r"refs/tags/build/([0-9]+)$", out, re.M)]
         n = max(max(nums, default=0) + 1, first)
-        if sh("git", "push", "-q", "origin", f"HEAD:{ref}/{n}")[0] == 0:
+        if sh("git", "push", "-q", "origin", f"HEAD:refs/tags/build/{n}")[0] == 0:
             print(n)
             return 0
     print(f"Couldn't claim a build number on GitHub after {NUMBER_TRIES} tries.", file=sys.stderr)
@@ -229,8 +227,10 @@ def update_latest(_args):
 
 def prune_releases(args):
     """Deletes old builds: keeps the newest build, the newest on main and the newest of each open
-    PR's branch, and deletes the others' build/<n> tags and pre-releases. Anything it can't read
-    keeps everything."""
+    PR's branch, and deletes the others' build/<n> tags and pre-releases. Only a build with files
+    counts as one of these: a failed build leaves its tag alone, and must not push out the last good
+    one. Tags newer than the newest build with files stay too (an upload may still be running, and
+    the newest tag holds the build count). Anything it can't read keeps everything."""
     dry = "--dry-run" in args
     s = slug()
     sh("git", "fetch", "-q", "origin", "main")
@@ -243,6 +243,7 @@ def prune_releases(args):
         sh("git", "fetch", "-q", "origin", f"refs/pull/{pr['number']}/head")
         heads.append(sh("git", "rev-parse", "FETCH_HEAD")[1].strip())
     rel = {}
+    published = set()
     page = 1
     while True:
         more = api(f"repos/{s}/releases?per_page=100&page={page}")
@@ -255,6 +256,8 @@ def prune_releases(args):
             m = re.match(r"^build/(\d+)$", r["tag_name"])
             if m:
                 rel[int(m.group(1))] = r["id"]
+                if r.get("assets"):
+                    published.add(int(m.group(1)))
         page += 1
     tags = build_tags()
     if not tags:
@@ -262,10 +265,13 @@ def prune_releases(args):
     shas = sorted({sha for _, sha in tags})
     if sh("git", "fetch", "-q", "origin", *shas, quiet=True)[0] != 0:
         sh("git", "fetch", "-q", "--force", "origin", "--tags")
-    kept = {tags[0][0]}
+    newest = max((n for n, _ in tags if n in published), default=0)
+    kept = {n for n, _ in tags if n >= newest}
     main_done = False
     pr_done = set()
     for n, sha in tags:
+        if n not in published:
+            continue
         if on_main(sha):
             if not main_done:
                 kept.add(n)
@@ -301,6 +307,7 @@ def upload_build(args):
 
     c = Ctx("upload-build")
     c.sha, n, version, notes, *files = args
+    c.branch = os.environ.get("PIPE_BRANCH", "")
     background = bool(os.environ.get("UPLOAD_BACKGROUND"))
     record = Path(os.environ["PIPE_RUN_FILE"]) if os.environ.get("PIPE_RUN_FILE") else None
 
@@ -316,9 +323,9 @@ def upload_build(args):
         if not c.gh("release", "create", f"build/{n}", *files, "-R", c.slug, "--verify-tag", "--prerelease",
                     "--title", version, "--notes", notes).ok:
             die(f"Publishing build {n} failed: gh release create didn't finish.")
-        # A private repo (one with cloud-setup) runs prune.yml only by hand, to spend no CI minutes,
-        # so each PC build refreshes the latest release and deletes old builds here.
-        if (c.hooks / "cloud-setup").exists():
+        # A private repo runs prune.yml only by hand, to spend no CI minutes, so each PC build
+        # refreshes the latest release and deletes old builds here.
+        if (c.api(f"repos/{c.slug}") or {}).get("private"):
             c.run([sys.executable, "-B", str(c.agents_dir / "py"), "update-latest"])
             c.run([sys.executable, "-B", str(c.agents_dir / "py"), "prune-releases"])
         raise Finish("done", f"Published build {n}: {c.url(f'/releases/tag/build/{n}')}")

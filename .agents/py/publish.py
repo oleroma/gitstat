@@ -3,7 +3,7 @@
 agent-publish publishes main as it is now, when Olex asks: builds main's newest commit with every
 part, publishes it as a pre-release on its build/<n> tag, and puts its files on the "latest" release.
   agent-publish auto --pc-online|--pc-offline   in the cloud, with main checked out
-  agent-publish pc    on the PC, in D:\\dev\\<repo>: agent-build pc main --force, then update-latest
+  agent-publish pc    on the PC, in D:\\dev\\<repo>: agent-build pc main --force --replace, then update-latest
   agent-publish ci    in the cloud, with main checked out: builds in CI (fallback.yml), then prune.yml
 
 agent-light turns light builds on or off, for when Olex games or does other heavy work: every PC
@@ -32,11 +32,12 @@ def publish(c, args):
         c.mode = mode
     latest = c.url("/releases/tag/latest")
     if mode == "pc":
-        # agent-build's own PC build of main; its status lines show here as they come.
+        # agent-build's own PC build of main. --replace: Olex asked for main, also when another open
+        # feature has the newest build. Its status lines show here as they come.
         out = c.build_dir / "logs" / f"publish-build-{datetime.now().strftime('%Y%m%d-%H%M%S')}.txt"
         word = ""
         with open(out, "w", encoding="utf-8") as f:
-            p = subprocess.Popen([sys.executable, "-B", str(c.agents_dir / "py"), "build", "pc", "main", "--force"],
+            p = subprocess.Popen([sys.executable, "-B", str(c.agents_dir / "py"), "build", "pc", "main", "--force", "--replace"],
                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
             c.child = p
             for raw in p.stdout:

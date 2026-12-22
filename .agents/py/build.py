@@ -12,7 +12,6 @@ the branch changed only pipeline files or documentation (only Olex passes --forc
 Usage:
   agent-build pc <branch> [--replace] [--force]      on the PC, in D:\\dev\\<repo>
   agent-build ci <branch> [--replace] [--force]      in the cloud: builds <branch> in CI
-  agent-build cloud <branch> [--replace] [--force]   in the cloud session itself (repos with cloud-setup)
   agent-build auto <branch> --pc-online|--pc-offline ends "use-pc", or "pc-offline" when the PC is off
 Without <branch> it builds what's checked out where it runs.
 """
@@ -24,7 +23,7 @@ from pathlib import Path
 
 from core import Ctx, Finish, die, spawn_detached
 
-USAGE = ("Usage: agent-build pc|ci|cloud <branch> [--replace] [--force] | "
+USAGE = ("Usage: agent-build pc|ci <branch> [--replace] [--force] | "
          "agent-build auto <branch> --pc-online|--pc-offline [--replace] [--force]")
 PC_STEPS = ["Queue", "Prepare", "Quick tests", "Build number", "Build", "Install", "Publish"]
 KEPT_BUILDS = 4
@@ -67,23 +66,21 @@ class Build:
                 die(USAGE)
             self.mode = c.pick_mode(self.branch, self.pc_state, "build")
             c.mode = self.mode
-        if self.mode not in ("pc", "ci", "cloud"):
+        if self.mode not in ("pc", "ci"):
             die(USAGE)
         if self.branch:
             c.git("fetch", "origin", self.branch, msg=f"Couldn't fetch {self.branch}.")
             if self.mode == "pc":
                 c.branch = self.branch
+                c.sha = c.git("rev-parse", f"origin/{self.branch}")
+                c.report = lambda text: c.report_pr("PC build", text)
                 c.start_record("build", PC_STEPS)
                 c.checkout_branch(self.branch)
                 c.hand_on("build", "pc", *self.flags)
-            if self.mode == "ci":
-                # CI builds what's pushed: no checkout, so Pipe can start one while the PC builds another.
-                c.branch = self.branch
-                c.head = f"origin/{self.branch}"
-                self.build_ci()
-            c.git("checkout", self.branch, msg=f"Couldn't check out {self.branch}.")
-            c.git("merge", "--ff-only", f"origin/{self.branch}", msg=f"Couldn't check out {self.branch}.")
-        {"pc": self.build_pc, "ci": self.build_ci, "cloud": self.build_cloud}[self.mode]()
+            # CI builds what's pushed: no checkout, so Pipe can start one while the PC builds another.
+            c.branch = self.branch
+            c.head = f"origin/{self.branch}"
+        {"pc": self.build_pc, "ci": self.build_ci}[self.mode]()
 
     # Guards
 
@@ -96,15 +93,23 @@ class Build:
 
     def guard_other_build(self, sha):
         """Stops with other-build when the newest build is another open feature's, which Olex may
-        still be testing. When GitHub can't answer, it stops too: replacing his build by mistake
-        costs more than a build that waits."""
+        still be testing. A build that failed left nothing to test, so it doesn't count. When GitHub
+        can't answer, it stops too: replacing his build by mistake costs more than a build that waits."""
         c = self.c
         if self.replace:
             return
         tags = c.build_tags()
         if not tags:
             return
-        n, last = tags[0]
+        published = c.published_numbers()
+        if published is None:
+            raise Finish("other-build", "Couldn't read the builds on GitHub, so it isn't clear whether the newest one belongs to another open feature. Not built.",
+                         "Run agent-build again; if Olex says the newest build may be replaced, add --replace.")
+        here = self.newest_here()
+        newest = next(((n, s) for n, s in tags if n in published or s[:7] == here), None)
+        if newest is None:
+            return
+        n, last = newest
         if self.contains(last, sha) or self.contains(last, "main"):
             return
         prs = c.api(f"repos/{c.slug}/pulls?state=open&per_page=100")
@@ -120,6 +125,11 @@ class Build:
                              f"The newest build, build/{n}, {what} {pr['head']['ref']} (PR #{pr['number']}: {c.url('/pull/' + str(pr['number']))}), which is still open.",
                              "Olex may still be testing it; this build would replace it on the phone. Not built.",
                              "Ask Olex. If he says to go on, run agent-build again with --replace.")
+
+    def newest_here(self):
+        """The short commit of the newest build made on this PC, which may not be published yet."""
+        f = self.c.build_dir / "builds" / ".newest-build"
+        return f.read_text().strip().rpartition("-")[2] if f.exists() else ""
 
     def guard_workflow_change(self):
         if self.force:
@@ -309,7 +319,7 @@ class Build:
                             f"A failed upload is posted on the PR; its log is {c.build_dir}/logs/upload-build-*.log."]
                 c.status(f"{emoji}📦 Build {number} installed, publishing: [build {number}]({rel_url})")
                 c.set_record(background="Publish")
-            elif c.run(up, env={"PIPE_RUN_FILE": ""}).ok:
+            elif c.run(up, env={"PIPE_RUN_FILE": "", "PIPE_IN_BUILD": "1"}).ok:
                 summary.append(f"Published: {rel_url}")
                 c.status(f"📦 Build {number} published, not installed: [build {number}]({rel_url})")
                 c.step("Publish", "done")
@@ -361,51 +371,6 @@ class Build:
         if not n:
             die(f"The fallback run passed but no build/<n> tag is on this commit: {url}")
         raise Finish("done", f"Built in CI: {url}", "Full checks: before the merge (agent-check).", *c.release_lines(n))
-
-    def build_cloud(self):
-        """Builds in this cloud session instead of CI, to save CI minutes (repos with cloud-setup);
-        cloud-publish.yml publishes the files, since a cloud session can't."""
-        c = self.c
-        if not (c.hooks / "cloud-setup").exists():
-            die("This repo doesn't build in the cloud session (no .agents/hooks/cloud-setup): use agent-build ci.")
-        self.prepare_away()
-        c.count_rounds(c.branch)
-        what = c.what_emoji()
-        sha = c.git("rev-parse", "HEAD")
-        commit = sha[:7]
-        if not (c.repo / ".github" / "workflows" / "cloud-publish.yml").exists():
-            die("This branch has no .github/workflows/cloud-publish.yml: merge main into it, then build again.")
-        c.status(f"🔨⛅{what} Building in the cloud session (CI minutes saved).")
-        if not c.source_hook_env("cloud-setup"):
-            die("The cloud-setup hook failed (see the log). Not built.")
-        if (c.hooks / "quick-test").exists() and not c.run_hook("quick-test", self.out_file):
-            c.status(f"❌{what} Quick tests failed at {commit}.")
-            c.checks_failed(f"Quick tests failed at {commit}. Not built.", *c.tail)
-        r = c.run([sys.executable, "-B", str(c.agents_dir / "py"), "build-number", "--cloud"])
-        if not r.ok or not r.out.strip().isdigit():
-            die("Couldn't claim a build number on GitHub. Not built.")
-        number = r.out.strip()
-        claim = [f"cloud-results/{number}"]
-
-        def give_back():
-            # A build that ends before cloud_publish pushed its result gives its number back.
-            if claim[0]:
-                c.git("push", "-q", "origin", "--delete", claim[0], check=False)
-
-        c.cleanups.append(give_back)
-        if not c.run_hook("build", self.out_file, env={"BUILD_NUMBER": number}):
-            c.status(f"❌{what} Build failed at {commit}.")
-            c.checks_failed(f"Build failed at {commit}.", *c.tail)
-        self.read_build_files()
-        claim[0] = ""
-        ok, url = c.cloud_publish(number, "build", self.files, number, self.version)
-        if not ok:
-            c.status(f"❌ Build {number} built but not published: [publish run]({url})")
-            die(f"Built {self.version}-{commit} in the cloud, but publishing it failed: {url}")
-        rel = c.url(f"/releases/tag/build/{number}")
-        c.status(f"📦 Build {number} published: [build {number}]({rel})")
-        raise Finish("done", f"Built {self.version}-{commit} in the cloud session, published by {url}",
-                     "Full checks: before the merge (agent-check).", *c.release_lines(number))
 
 
 def os_branch():

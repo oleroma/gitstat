@@ -18,6 +18,8 @@ START_USAGE = "Usage: agent-start [--continue] <feature-name>"
 def start(c, args):
     """Makes the feature branch and opens a draft PR into main. Edits already made on main become
     the branch's first commit, with the latest main merged in. Run it again after resolving conflicts.
+    A cloud thread opens on a branch of its own or on no branch: that counts as main while it holds no
+    commits main doesn't have.
     --continue skips the check for other agents' draft PRs."""
     skip_check = bool(args) and args[0] == "--continue"
     if skip_check:
@@ -31,9 +33,7 @@ def start(c, args):
         die(f"Pick a feature name, not {name}.")
     c.git("fetch", "origin", "--prune")
     r = c.run(["git", "symbolic-ref", "--quiet", "--short", "HEAD"])
-    if not r.ok:
-        die("Not on a branch.")
-    current = r.out.strip()
+    current = r.out.strip() if r.ok else ""
 
     def publish():
         c.git("push", "-u", "origin", name)
@@ -57,8 +57,8 @@ def start(c, args):
             c.stage_all()
             c.git("commit", "--no-edit")
         publish()
-    if current != "main":
-        die(f"On {current}, another feature branch. Start a feature from main.")
+    if current != "main" and not c.git_ok("merge-base", "--is-ancestor", "HEAD", "origin/main"):
+        die(f"{f'On {current}' if current else 'Not on a branch, and on a commit'}, with work that isn't on main. Start a feature from main.")
     if not skip_check:
         drafts = [f"#{p['number']} {p['head']['ref']} {p['html_url']}"
                   for p in c.api(f"repos/{c.slug}/pulls?base=main&state=open&per_page=100") or [] if p.get("draft")]
@@ -116,7 +116,8 @@ def commit(c, args):
 
 class Merge:
     """Brings the latest main into the feature branch, then merges the branch into main.
-    --unbuilt: only when Olex says to merge without a build. The merge commit's title ends in
+    --unbuilt: only when Olex says to merge without a build. It changes nothing for a branch with only
+    files no build uses, which needs no build anyway. The merge commit's title ends in
     "(unbuilt)" and the branch is listed in .agents/unbuilt, so every build warns about it until a
     later feature's build covers it."""
 
@@ -224,7 +225,7 @@ class Merge:
             return "🔧 Not built: pipeline or docs changes only."
         b = c.newest_build_tag(sha)
         body = (c.release(b) or {}).get("body", "") or ""
-        where = "🖥️" if "PC build of" in body else "⛅" if "Cloud build of" in body else "☁️"
+        where = "🖥️" if "PC build of" in body else "☁️"
         return f"🔨{where}{c.what_emoji()} [Build {b}]({c.url(f'/releases/tag/build/{b}')}) · 📦 published"
 
     def merge_into_main(self):
@@ -289,6 +290,8 @@ class Merge:
                          "Build again (step 3). Once Olex says it still works, run agent-merge again.")
 
         only, _ = c.only_pipeline_changes()
+        if only:
+            self.unbuilt = False
         has_hook = (c.hooks / "build").exists()
         if not self.unbuilt and has_hook and not (self.built(self.has_build) or only or self.built_but_pipeline(self.has_build)):
             raise Finish("not-built", f"{c.git('rev-parse', '--short', 'HEAD')} has no published build (a PC build's upload may still be running).",
