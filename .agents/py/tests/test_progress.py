@@ -87,6 +87,14 @@ class BlenderSettings(unittest.TestCase):
 
 
 class BlenderRun(unittest.TestCase):
+    def setUp(self):
+        # Pipe's quick tests run inside a build, which sets these: the tests then waited for free RAM forever.
+        inherited = mock.patch.dict(os.environ)
+        inherited.start()
+        self.addCleanup(inherited.stop)
+        for name in [v for v in os.environ if v.startswith("PIPE_BLENDER_")]:
+            del os.environ[name]
+
     def run_blender(self, code, **env):
         """Runs Python in Blender's place."""
         out = io.StringIO()

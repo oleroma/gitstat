@@ -31,12 +31,11 @@ COUNTS = ("cores", "gradle_heap", "kotlin_heap", "blender_threads", "blender_fre
           "blender_tile")
 KEYS = ("priority", *COUNTS, "blender_device", "keep_daemons")
 BLENDER_DEVICES = ("file", "cpu", "gpu", "gpu+cpu")
-BLENDER_FREE_RAM_MB = 8192
 
 
 def defaults(cores):
     half = max(1, cores // 2)
-    blender = {"blender_threads": 0, "blender_free_ram": BLENDER_FREE_RAM_MB, "blender_max_ram": 0,
+    blender = {"blender_threads": 0, "blender_free_ram": 0, "blender_max_ram": 0,
                "blender_device": "file", "blender_tile": 0}
     return {
         "normal": {"priority": "below-normal", "cores": 0, "gradle_heap": 0, "kotlin_heap": 0, "keep_daemons": True, **blender},
