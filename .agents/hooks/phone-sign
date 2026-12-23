@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# Signs the phone's APK with its private key, once that key exists (tools/phone-key makes it):
+#   bash .agents/hooks/phone-sign <apk>
+# The key committed in android/app/ signs every build, so anyone could sign one that a phone
+# takes for an update. The lineage beside it, signed by the old key, hands over to the private
+# one: a phone (Android 9 and later) that has installed a build signed with both takes updates
+# signed with the private key alone. Without a lineage the APK stays as Gradle signed it.
+# With one, a build without the private key stops: no phone could install it.
+#   GITSTAT_PHONE_KEYSTORE           the private keystore's path, outside the repo
+#   GITSTAT_PHONE_KEYSTORE_PASSWORD  its password
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+apk="${1:?Which APK?}"
+lineage=android/app/gitstat-phone.lineage
+if [ ! -f "$lineage" ]; then exit 0; fi
+: "${GITSTAT_PHONE_KEYSTORE:?The phone app needs its private signing key: set it to the path of the keystore tools/phone-key made}"
+: "${GITSTAT_PHONE_KEYSTORE_PASSWORD:?Set it to the private keystore\'s password}"
+
+# Rotation starts at Android 9 (SDK 28), the first that knows it; left out, newer tools start at 13.
+"$(bash tools/phone-key --apksigner)" sign \
+  --ks android/app/gitstat-phone.keystore --ks-key-alias gitstat --ks-pass pass:gitstat-phone \
+  --next-signer --ks "$GITSTAT_PHONE_KEYSTORE" --ks-pass env:GITSTAT_PHONE_KEYSTORE_PASSWORD \
+  --lineage "$lineage" --rotation-min-sdk-version 28 "$apk"

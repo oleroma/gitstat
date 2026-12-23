@@ -38,5 +38,6 @@ if grep -qx apk <<<"$parts"; then
   fi
   apk=build/android/gitstat-phone.apk
   cp build/android/app/outputs/apk/release/app-release.apk "$apk"
+  bash .agents/hooks/phone-sign "$apk" >&2
   echo "build-file: $apk $version"
 fi
