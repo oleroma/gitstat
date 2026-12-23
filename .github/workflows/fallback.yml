@@ -27,7 +27,7 @@ concurrency:
 jobs:
   windows:
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     defaults:
       run:
         shell: bash
@@ -36,9 +36,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           components: clippy
+          targets: aarch64-linux-android
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: ". -> build/target"
+
+      # Builds the phone app's Rust library; the runner has the Android NDK it needs.
+      - name: cargo-ndk
+        run: cargo install cargo-ndk --version 4.1.2 --locked
 
       - name: Quick tests
         if: ${{ !inputs.checks }}
