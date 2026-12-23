@@ -334,6 +334,9 @@ pub fn files(repo: &Path, id: &str) -> Result<Vec<FileStat>, String> {
     let out = git::git(
         repo,
         &[
+            // Names as they are, not `\320\277` for every letter past ASCII.
+            "-c",
+            "core.quotePath=false",
             "show",
             "--no-color",
             "--numstat",

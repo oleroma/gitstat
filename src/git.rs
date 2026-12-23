@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::{OnceLock, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -18,11 +18,15 @@ pub(crate) const MAX_PARALLEL: usize = 6;
 /// The tests' git calls get longer: a busy PC can starve them for that
 /// long, and none of the tests is about the timeout.
 #[cfg(not(test))]
-const FETCH_TIMEOUT: Duration = Duration::from_secs(60);
-#[cfg(not(test))]
 pub(crate) const LOCAL_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a fetch may say nothing before it counts as stuck: a big one
+/// takes minutes, but reports its progress about once a second.
+#[cfg(not(test))]
+const FETCH_SILENCE: Duration = Duration::from_secs(60);
+/// The longest a fetch may take at all.
+const FETCH_TIMEOUT: Duration = Duration::from_secs(3600);
 #[cfg(test)]
-const FETCH_TIMEOUT: Duration = Duration::from_secs(300);
+const FETCH_SILENCE: Duration = Duration::from_secs(300);
 #[cfg(test)]
 pub(crate) const LOCAL_TIMEOUT: Duration = Duration::from_secs(300);
 
@@ -402,7 +406,7 @@ pub fn check_repo_detailed(root: &Path, repo: &Path, fetch: bool) -> (RepoStatus
     // Read before any other git call here, and again on every check, since
     // a change to `.git/config` triggers one.
     let guard = repo_config::guard(repo);
-    if let Guard::Blocked(_) = guard {
+    if let Guard::Blocked(_) | Guard::Unread(_) = guard {
         status.error = guard.warning();
         return (status, Vec::new());
     }
@@ -433,12 +437,19 @@ pub fn check_repo_detailed(root: &Path, repo: &Path, fetch: bool) -> (RepoStatus
                 .tips
                 .iter()
                 .any(|(r, _)| r.starts_with("refs/remotes/"));
-            if has_remotes {
-                status.unpushed_branches =
-                    unpushed_cached(repo, &status.tips, status.branch.as_deref());
-            }
+            let unpushed = if has_remotes {
+                unpushed_cached(repo, &status.tips, status.branch.as_deref())
+            } else {
+                Some(Vec::new())
+            };
             status.fetch_failed = fetch_error.is_some();
-            status.error = fetch_error;
+            // Not known to have nothing unpushed isn't synced.
+            status.error = fetch_error.or_else(|| {
+                unpushed
+                    .is_none()
+                    .then(|| "branches not readable".to_string())
+            });
+            status.unpushed_branches = unpushed.unwrap_or_default();
             // For sorting; the command-line build doesn't sort.
             #[cfg(any(windows, test))]
             {
@@ -568,32 +579,43 @@ fn ref_tips(repo: &Path) -> Vec<(String, String)> {
         .collect()
 }
 
-/// [`unpushed_branches`], read again only when a ref or the checked-out
-/// branch moved since the last check: otherwise its answer can't change,
-/// and it can cost a `rev-list` per branch.
+/// [`unpushed_branches`], read again only when a ref, the checked-out
+/// branch or the repo's config (which names each branch's upstream) changed
+/// since the last check: otherwise its answer can't change, and it can cost
+/// a `rev-list` per branch. A read that failed isn't kept, and answers as
+/// the last good one did, or `None` before the first.
 fn unpushed_cached(
     repo: &Path,
     tips: &[(String, String)],
     branch: Option<&str>,
-) -> Vec<(String, u32)> {
-    type Seen = (Vec<(String, String)>, Option<String>, Vec<(String, u32)>);
-    static CACHE: OnceLock<std::sync::Mutex<HashMap<PathBuf, Seen>>> = OnceLock::new();
+) -> Option<Vec<(String, u32)>> {
+    /// What an answer was read from: the refs, the branch and the config.
+    type From = (
+        Vec<(String, String)>,
+        Option<String>,
+        Option<repo_config::Stamp>,
+    );
+    type Seen = (From, Vec<(String, u32)>);
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Seen>>> = OnceLock::new();
     let cache = CACHE.get_or_init(Default::default);
-    if let Ok(c) = cache.lock()
-        && let Some((t, b, found)) = c.get(repo)
-        && t == tips
-        && b.as_deref() == branch
+    let from = (
+        tips.to_vec(),
+        branch.map(str::to_string),
+        repo_config::stamp(repo),
+    );
+    let last = cache.lock().ok().and_then(|c| c.get(repo).cloned());
+    if let Some((seen, found)) = &last
+        && *seen == from
     {
-        return found.clone();
+        return Some(found.clone());
     }
-    let found = unpushed_branches(repo);
+    let Some(found) = unpushed_branches(repo) else {
+        return last.map(|(_, found)| found);
+    };
     if let Ok(mut c) = cache.lock() {
-        c.insert(
-            repo.to_path_buf(),
-            (tips.to_vec(), branch.map(str::to_string), found.clone()),
-        );
+        c.insert(repo.to_path_buf(), (from, found.clone()));
     }
-    found
+    Some(found)
 }
 
 /// At most this many never-pushed branches get a `rev-list` each.
@@ -603,23 +625,21 @@ const MAX_LOCAL_ONLY_CHECKS: usize = 30;
 /// of their upstream, or with no upstream and commits on no remote branch.
 /// A branch whose upstream is gone (deleted after a merge) is left out, and
 /// a repo with no remote branches at all isn't asked, as it already shows
-/// as having no upstream.
-fn unpushed_branches(repo: &Path) -> Vec<(String, u32)> {
+/// as having no upstream. `None` when git couldn't say.
+fn unpushed_branches(repo: &Path) -> Option<Vec<(String, u32)>> {
     let text = |args: &[&str]| -> Option<String> {
         let out = git(repo, args, LOCAL_TIMEOUT).ok()?;
         out.status
             .success()
             .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
     };
-    let Some(heads) = text(&[
+    let heads = text(&[
         "for-each-ref",
         // The full refname: `refname:short` gives `heads/x` when a tag is
         // also called x.
         "--format=%(HEAD)%1f%(refname)%1f%(upstream)%1f%(upstream:track)",
         "refs/heads",
-    ]) else {
-        return Vec::new();
-    };
+    ])?;
     let mut found = Vec::new();
     let mut checks = 0;
     for line in heads.lines() {
@@ -631,9 +651,10 @@ fn unpushed_branches(repo: &Path) -> Vec<(String, u32)> {
             HeadLine::NoUpstream(name) if checks < MAX_LOCAL_ONLY_CHECKS => {
                 checks += 1;
                 let tip = format!("refs/heads/{name}");
-                let count = text(&["rev-list", "--count", &tip, "--not", "--remotes", "--"])
-                    .and_then(|t| t.trim().parse().ok())
-                    .unwrap_or(0);
+                let count = text(&["rev-list", "--count", &tip, "--not", "--remotes", "--"])?
+                    .trim()
+                    .parse()
+                    .ok()?;
                 if count > 0 {
                     found.push((name, count));
                 }
@@ -641,7 +662,7 @@ fn unpushed_branches(repo: &Path) -> Vec<(String, u32)> {
             HeadLine::NoUpstream(_) => {}
         }
     }
-    found
+    Some(found)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -699,9 +720,10 @@ fn fetch_repo(repo: &Path) -> Result<(), String> {
     // gc in the user's repo, both of which the watcher would see.
     // No submodules: a fetch that recurses runs git inside each submodule,
     // under that submodule's own config, which the guard never reads.
+    // Progress even with no terminal: it shows a long fetch isn't stuck.
     let mut args = vec![
         "fetch",
-        "--quiet",
+        "--progress",
         "--all",
         "--prune",
         "--no-recurse-submodules",
@@ -716,17 +738,27 @@ fn fetch_repo(repo: &Path) -> Result<(), String> {
         std::env::temp_dir().join("gitstat-no-hooks").display()
     );
     let args = [&["-c", no_hooks.as_str()][..], &args].concat();
-    let out = git(repo, &args, FETCH_TIMEOUT)?;
+    let limit = Limit {
+        total: FETCH_TIMEOUT,
+        silence: FETCH_SILENCE,
+    };
+    let out = git_within(repo, &args, limit)?;
     if out.status.success() {
         return Ok(());
     }
-    let stderr = String::from_utf8_lossy(&out.stderr);
+    Err(fetch_error(&String::from_utf8_lossy(&out.stderr)))
+}
+
+/// Why a fetch failed, from what it printed: its progress and the refs it
+/// did update are left out.
+fn fetch_error(stderr: &str) -> String {
     let lines: Vec<&str> = stderr
         .lines()
+        .filter(|l| !l.contains('\r') && !l.starts_with("From ") && !l.contains(" -> "))
         .map(str::trim)
         .filter(|l| !l.is_empty())
         .collect();
-    Err(match lines.last() {
+    match lines.last() {
         // The last line in the label, the few before it for the tooltip.
         Some(last) => {
             let mut text = format!("fetch failed ({last})");
@@ -737,7 +769,7 @@ fn fetch_repo(repo: &Path) -> Result<(), String> {
             text
         }
         None => "fetch failed".to_string(),
-    })
+    }
 }
 
 fn local_status(repo: &Path, v2: bool) -> Result<Parsed, String> {
@@ -1008,7 +1040,7 @@ fn git_version() -> Option<(u32, u32)> {
     if let Some(v) = VERSION.get() {
         return Some(*v);
     }
-    let out = run_git(None, &["--version"], LOCAL_TIMEOUT).ok()?;
+    let out = run_git(None, &["--version"], &[], Limit::total(LOCAL_TIMEOUT)).ok()?;
     if !out.status.success() {
         return None;
     }
@@ -1026,20 +1058,41 @@ fn parse_version(text: &str) -> Option<(u32, u32)> {
 /// Runs git in `repo`; see [`run_git`]. Checks the repo's config first:
 /// see [`repo_config::guard`].
 pub(crate) fn git(repo: &Path, args: &[&str], timeout: Duration) -> Result<Output, String> {
+    git_within(repo, args, Limit::total(timeout))
+}
+
+fn git_within(repo: &Path, args: &[&str], limit: Limit) -> Result<Output, String> {
     let guard = repo_config::guard(repo);
     match guard {
-        Guard::Safe => run_git(Some(repo), args, timeout),
+        Guard::Safe => run_git(Some(repo), args, &[], limit),
         Guard::Risky(_) => {
             let args = [&repo_config::SAFE_ARGS[..], args].concat();
-            run_git(Some(repo), &args, timeout)
+            run_git(Some(repo), &args, &repo_config::OFFLINE_ENV, limit)
         }
-        Guard::Blocked(_) => Err(guard.warning().unwrap_or_default()),
+        Guard::Blocked(_) | Guard::Unread(_) => Err(guard.warning().unwrap_or_default()),
     }
 }
 
 /// Runs git in `repo` without checking its config, for reading the config.
 pub(crate) fn git_unguarded(repo: &Path, args: &[&str]) -> Result<Output, String> {
-    run_git(Some(repo), args, LOCAL_TIMEOUT)
+    run_git(Some(repo), args, &[], Limit::total(LOCAL_TIMEOUT))
+}
+
+/// The sections of the config the installed git reads, lowercased, from its
+/// own list of settings. `None` when it can't list them (before 2.18).
+pub(crate) fn config_sections() -> Option<HashSet<String>> {
+    let out = run_git(
+        None,
+        &["help", "--config"],
+        &[],
+        Limit::total(LOCAL_TIMEOUT),
+    )
+    .ok()?;
+    let sections: HashSet<String> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| Some(line.trim().split_once('.')?.0.to_ascii_lowercase()))
+        .collect();
+    (out.status.success() && sections.contains("core")).then_some(sections)
 }
 
 /// `config --show-scope` arrived in 2.26.
@@ -1048,12 +1101,17 @@ pub(crate) fn supports_show_scope() -> bool {
 }
 
 /// Runs git (in `repo` when given) with no console window, no credential
-/// prompts and no optional locks, killing it if it runs past `timeout`.
+/// prompts and no optional locks, killing it if it runs past `limit`.
 ///
 /// `GIT_OPTIONAL_LOCKS=0` stops `status` and `diff` from refreshing
 /// `.git/index`: that write would wake the watcher and loop forever, and it
 /// could collide with the user's own `index.lock`.
-fn run_git(repo: Option<&Path>, args: &[&str], timeout: Duration) -> Result<Output, String> {
+fn run_git(
+    repo: Option<&Path>,
+    args: &[&str],
+    env: &[(&str, &str)],
+    limit: Limit,
+) -> Result<Output, String> {
     let mut command = Command::new("git");
     if let Some(repo) = repo {
         command.arg("-C").arg(repo);
@@ -1065,13 +1123,35 @@ fn run_git(repo: Option<&Path>, args: &[&str], timeout: Duration) -> Result<Outp
         .args(args)
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GCM_INTERACTIVE", "never");
-    run_quiet(command, timeout)
+        .env("GCM_INTERACTIVE", "never")
+        .envs(env.iter().copied());
+    run_within(command, limit)
+}
+
+/// How long a program may run before it counts as stuck and is killed.
+#[derive(Clone, Copy)]
+struct Limit {
+    total: Duration,
+    /// And how long it may print nothing.
+    silence: Duration,
+}
+
+impl Limit {
+    fn total(total: Duration) -> Self {
+        Limit {
+            total,
+            silence: total,
+        }
+    }
 }
 
 /// Runs `command` with no console window and no stdin, killing it and
 /// everything it started if it runs past `timeout`. Also runs `gh`.
-pub(crate) fn run_quiet(mut command: Command, timeout: Duration) -> Result<Output, String> {
+pub(crate) fn run_quiet(command: Command, timeout: Duration) -> Result<Output, String> {
+    run_within(command, Limit::total(timeout))
+}
+
+fn run_within(mut command: Command, limit: Limit) -> Result<Output, String> {
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1092,17 +1172,21 @@ pub(crate) fn run_quiet(mut command: Command, timeout: Duration) -> Result<Outpu
     let job = job::Job::assign(&child);
 
     // Drain the pipes on helper threads so a chatty git can't block on a full pipe.
-    let stdout = spawn_reader(child.stdout.take());
-    let stderr = spawn_reader(child.stderr.take());
-
-    let deadline = Instant::now() + timeout;
+    let start = Instant::now();
+    let heard = Arc::new(Mutex::new(start));
+    let stdout = spawn_reader(child.stdout.take(), heard.clone());
+    let stderr = spawn_reader(child.stderr.take(), heard.clone());
+    let stuck = || {
+        let heard = heard.lock().map_or(start, |t| *t);
+        start.elapsed() >= limit.total || heard.elapsed() >= limit.silence
+    };
     // Most git calls take a few milliseconds, so poll fast at first and back
     // off to 50 ms: a fixed 50 ms sleep made every call take at least that.
     let mut pause = Duration::from_millis(1);
     let exit = loop {
         match child.try_wait() {
             Ok(Some(exit)) => break exit,
-            Ok(None) if Instant::now() >= deadline => {
+            Ok(None) if stuck() => {
                 // The whole tree: Git for Windows' `cmd\git.exe` is a
                 // launcher, and `fetch --all` starts a fetch per remote.
                 #[cfg(windows)]
@@ -1170,14 +1254,30 @@ mod job {
     }
 }
 
-fn spawn_reader(pipe: Option<impl std::io::Read + Send + 'static>) -> mpsc::Receiver<Vec<u8>> {
+/// Reads all of `pipe` on a thread of its own, noting in `heard` each time
+/// something came.
+fn spawn_reader(
+    pipe: Option<impl std::io::Read + Send + 'static>,
+    heard: Arc<Mutex<Instant>>,
+) -> mpsc::Receiver<Vec<u8>> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
-        let mut buf = Vec::new();
+        let mut all = Vec::new();
+        let mut chunk = [0; 8192];
         if let Some(mut pipe) = pipe {
-            let _ = pipe.read_to_end(&mut buf);
+            loop {
+                match pipe.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => all.extend_from_slice(&chunk[..n]),
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+                if let Ok(mut heard) = heard.lock() {
+                    *heard = Instant::now();
+                }
+            }
         }
-        let _ = tx.send(buf);
+        let _ = tx.send(all);
     });
     rx
 }

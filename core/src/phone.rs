@@ -204,6 +204,36 @@ pub fn news_json(input: &str) -> Result<String, String> {
     Ok(Value::Array(out).to_string())
 }
 
+/// What may run in a clone, from its own config ([`crate::repo_config`]): input `[[key, value or
+/// null], ...]`, output `{"read", "fetch", "warning"}`: whether its state may be read, whether
+/// it may be fetched, and what to show when not both. The phone's git library reads none of the
+/// settings the core doesn't list, so those pass.
+pub fn guard_json(input: &str) -> Result<String, String> {
+    use crate::repo_config::{Entry, Guard, classify};
+    let v: Value = serde_json::from_str(input).map_err(|e| e.to_string())?;
+    let entries = v
+        .as_array()
+        .ok_or("no entries")?
+        .iter()
+        .map(|e| {
+            let key = e[0].as_str().ok_or("bad entry")?.to_ascii_lowercase();
+            Ok((key, e[1].as_str().map(str::to_string)))
+        })
+        .collect::<Result<Vec<Entry>, &str>>()?;
+    let guard = classify(&entries, &|_| false);
+    Ok(json!({
+        "read": matches!(guard, Guard::Safe | Guard::Risky(_)),
+        "fetch": guard == Guard::Safe,
+        "warning": guard.warning(),
+    })
+    .to_string())
+}
+
+/// `owner/name` of a remote's address on GitHub, or an empty string for any other address.
+pub fn slug(url: &str) -> Result<String, String> {
+    Ok(crate::github::slug_of_url(url).unwrap_or_default())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -253,6 +283,23 @@ mod tests {
         assert_eq!(
             v["words"],
             "1 commit in 30 days, on 1 day (of the commits read so far)"
+        );
+    }
+
+    #[test]
+    fn guards_a_clone_from_its_config() {
+        let guard = |entries: &str| guard_json(entries).unwrap();
+        assert_eq!(
+            guard(r#"[["core.fileMode","false"],["sometool.x",null]]"#),
+            r#"{"fetch":true,"read":true,"warning":null}"#
+        );
+        assert_eq!(
+            guard(r#"[["http.proxy","http://x"]]"#),
+            r#"{"fetch":false,"read":true,"warning":"unsafe .git/config (http.proxy): not fetched"}"#
+        );
+        assert_eq!(
+            guard(r#"[["filter.x.clean","sh"]]"#),
+            r#"{"fetch":false,"read":false,"warning":"unsafe .git/config (filter.x.clean): not checked"}"#
         );
     }
 

@@ -222,6 +222,135 @@ fn other_branches_unpushed_work() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// Setting a branch's upstream moves no ref, but can leave it ahead.
+#[test]
+fn a_new_upstream_is_noticed() {
+    let root = temp_root("new-upstream");
+    let origin = root.join("origin");
+    init_repo(&origin);
+    let repo = root.join("clone");
+    run(&root, &["clone", "-q", origin.to_str().unwrap(), "clone"]);
+    let main = output(&repo, &["symbolic-ref", "--short", "HEAD"]);
+    let main = main.trim();
+    run(&repo, &["checkout", "-q", "-b", "wip"]);
+    commit(&repo, "wip");
+    run(&repo, &["push", "-q", "origin", "wip"]);
+    run(&repo, &["checkout", "-q", main]);
+    let check = || check_repo(&root, &repo, false);
+    assert!(check().is_synced(), "{:?}", check());
+    let upstream = format!("--set-upstream-to=origin/{main}");
+    run(&repo, &["branch", "-q", &upstream, "wip"]);
+    let s = check();
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(s.unpushed_branches, [("wip".to_string(), 1)]);
+}
+
+/// A failed read of the other branches isn't kept as "nothing unpushed".
+#[test]
+fn unreadable_branches_arent_synced() {
+    let root = temp_root("unreadable-branches");
+    let origin = root.join("origin");
+    init_repo(&origin);
+    let repo = root.join("clone");
+    run(&root, &["clone", "-q", origin.to_str().unwrap(), "clone"]);
+    // A branch at a commit that isn't there: `rev-list` fails on it.
+    let missing = repo.join(".git/refs/heads/broken");
+    std::fs::write(&missing, format!("{}\n", "1".repeat(40))).unwrap();
+    let broken = check_repo(&root, &repo, false);
+    std::fs::remove_file(&missing).unwrap();
+    let fixed = check_repo(&root, &repo, false);
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(!broken.is_synced(), "{broken:?}");
+    assert!(fixed.is_synced(), "{fixed:?}");
+}
+
+/// A partial clone with a file missing downloads it on a plain read: not
+/// in a repo whose config isn't trusted.
+#[test]
+fn an_untrusted_partial_clone_stays_offline() {
+    let root = temp_root("untrusted-partial");
+    let origin = root.join("origin");
+    init_repo(&origin);
+    std::fs::write(origin.join("a.txt"), "a\n").unwrap();
+    run(&origin, &["add", "."]);
+    commit(&origin, "a");
+    run(&origin, &["config", "uploadpack.allowFilter", "true"]);
+    let url = format!("file://{}", origin.to_string_lossy().replace('\\', "/"));
+    run(
+        &root,
+        &[
+            "clone",
+            "-q",
+            "--no-checkout",
+            "--filter=blob:none",
+            &url,
+            "clone",
+        ],
+    );
+    let repo = root.join("clone");
+    let id = output(&repo, &["rev-parse", "HEAD"]);
+    let missing = || {
+        !output(&repo, &["rev-list", "--objects", "--missing=print", "HEAD"])
+            .lines()
+            .filter(|l| l.starts_with('?'))
+            .collect::<Vec<_>>()
+            .is_empty()
+    };
+    assert!(missing(), "control: the clone lacks a file");
+    run(&repo, &["config", "http.proxy", "http://example.invalid"]);
+    let _ = check_repo(&root, &repo, true);
+    let stat = crate::history::stat(&repo, id.trim());
+    let still = missing();
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(stat.is_err(), "{stat:?}");
+    assert!(still, "gitstat downloaded the missing file");
+}
+
+/// Any setting git reads that isn't known to be harmless is a risk; other
+/// tools' own settings aren't.
+#[test]
+fn only_known_settings_are_trusted() {
+    let root = temp_root("known-settings");
+    let repo = root.join("r");
+    init_repo(&repo);
+    run(&repo, &["config", "sometool.setting", "x"]);
+    assert_eq!(repo_config::guard(&repo), Guard::Safe);
+    run(&repo, &["config", "trace2.eventTarget", "x"]);
+    let guard = repo_config::guard(&repo);
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(guard, Guard::Risky("trace2.eventtarget".to_string()));
+}
+
+#[test]
+fn a_fetch_error_leaves_its_progress_out() {
+    let stderr = "remote: Counting objects:  50% (1/2)\rremote: Counting objects: 100% (2/2)\r\n\
+From https://github.com/a/b\n * [new branch]      x          -> origin/x\n\
+fatal: unable to access 'https://x/': no route\nerror: could not fetch y\n";
+    assert_eq!(
+        fetch_error(stderr),
+        "fetch failed (error: could not fetch y)\nfatal: unable to access 'https://x/': no route"
+    );
+    assert_eq!(fetch_error(""), "fetch failed");
+}
+
+/// A program that keeps printing runs on past the silence it's allowed.
+#[cfg(unix)]
+#[test]
+fn only_a_silent_program_is_stuck() {
+    let within = |script: &str| {
+        let mut sh = Command::new("sh");
+        sh.args(["-c", script]);
+        let limit = Limit {
+            total: Duration::from_secs(60),
+            silence: Duration::from_secs(1),
+        };
+        run_within(sh, limit)
+    };
+    let talks = within("for i in 1 2 3 4 5 6 7 8; do echo $i >&2; sleep 0.2; done");
+    assert!(talks.is_ok_and(|out| out.status.success()));
+    assert_eq!(within("sleep 5").unwrap_err(), "timed out");
+}
+
 #[test]
 fn parses_status_v2() {
     let upstream = "# branch.upstream origin/main";

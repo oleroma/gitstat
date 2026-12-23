@@ -1,8 +1,13 @@
 package gitstat.core
 
+import com.sun.net.httpserver.HttpServer
 import org.eclipse.jgit.api.Git
+import org.eclipse.jgit.transport.CredentialItem
+import org.eclipse.jgit.transport.URIish
 import java.io.File
+import java.net.InetSocketAddress
 import java.nio.file.Files
+import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -79,6 +84,104 @@ class LocalTest {
         assertEquals("olex/gitstat", Local.slugOf("git@github.com:olex/gitstat.git"))
         assertEquals("olex/my.repo", Local.slugOf("https://github.com/olex/my.repo"))
         assertNull(Local.slugOf("https://gitlab.com/olex/gitstat"))
+    }
+
+    @Test
+    fun tellsGitHubFromSitesNamedLikeIt() {
+        assertNull(Local.slugOf("https://notgithub.com/olex/gitstat"))
+        assertNull(Local.slugOf("https://github.com.example/olex/gitstat"))
+        assertNull(Local.slugOf(null))
+        assertEquals("olex/gitstat", Local.slugOf("https://olex@github.com/olex/gitstat"))
+    }
+
+    /** The token given to a server at [uri] that asks for a login, or null. */
+    private fun tokenFor(uri: String): String? {
+        val user = CredentialItem.Username()
+        val password = CredentialItem.Password()
+        val given = Local.GitHubCredentials("secret").get(URIish(uri), user, password)
+        return if (given) password.value.concatToString() else null
+    }
+
+    @Test
+    fun onlyGitHubGetsTheToken() {
+        assertEquals("secret", tokenFor("https://github.com/olex/gitstat.git"))
+        assertNull(tokenFor("http://github.com/olex/gitstat.git"))
+        assertNull(tokenFor("https://gitlab.com/olex/gitstat.git"))
+        assertNull(tokenFor("https://github.com.example/olex/gitstat.git"))
+    }
+
+    @Test
+    fun anotherServerThatAsksForALoginGetsNothing() {
+        val (_, clone) = cloned()
+        val logins = CopyOnWriteArrayList<String>()
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/") { call ->
+            call.requestHeaders.getFirst("Authorization")?.let { logins += it }
+            call.responseHeaders.add("WWW-Authenticate", "Basic realm=\"x\"")
+            call.sendResponseHeaders(401, -1)
+            call.close()
+        }
+        server.start()
+        try {
+            setConfig(clone, "remote", "origin", "url", "http://127.0.0.1:${server.address.port}/a/b.git")
+            val s = Local.check(File(root, "dev"), clone.repository.workTree, token = "secret")
+            assertTrue(s.fetchFailed, s.label)
+            assertEquals(emptyList(), logins)
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    private fun setConfig(git: Git, section: String, sub: String?, name: String, value: String) {
+        git.repository.config.apply { setString(section, sub, name, value); save() }
+    }
+
+    @Test
+    fun aConfigThatCouldRunAProgramIsRefused() {
+        val (_, clone) = cloned()
+        val marker = File(root, "ran")
+        commit(clone, ".gitattributes", "*.txt filter=x\n", "Attributes")
+        setConfig(clone, "filter", "x", "clean", "touch '${marker.path}'; cat")
+        File(clone.repository.workTree, "a.txt").writeText("2")
+        val s = Local.check(File(root, "dev"), clone.repository.workTree, token = null)
+        assertEquals("unsafe .git/config (filter.x.clean): not checked", s.error)
+        assertFalse(marker.exists())
+    }
+
+    @Test
+    fun aConfigThatRedirectsAFetchIsReadButNotFetched() {
+        val (remote, clone) = cloned()
+        commit(remote, "c.txt", "3", "Remote work")
+        setConfig(clone, "http", null, "proxy", "http://127.0.0.1:1")
+        val s = Local.check(File(root, "dev"), clone.repository.workTree, token = null, fetch = true)
+        assertEquals("⚠ unsafe .git/config (http.proxy): not fetched", s.label)
+        assertTrue(s.fetchFailed)
+        assertEquals(0, s.behind)
+    }
+
+    @Test
+    fun aBranchDeletedOnTheRemoteGoesHereToo() {
+        val (remote, clone) = cloned()
+        remote.branchCreate().setName("wip").call()
+        val dev = File(root, "dev")
+        Local.check(dev, clone.repository.workTree, token = null, fetch = true)
+        clone.checkout().setName("wip").setCreateBranch(true).setStartPoint("origin/wip").call()
+        assertEquals("✓ current", Local.check(dev, clone.repository.workTree, token = null, fetch = true).label)
+        remote.branchDelete().setBranchNames("wip").setForce(true).call()
+        val s = Local.check(dev, clone.repository.workTree, token = null, fetch = true)
+        assertNull(clone.repository.exactRef("refs/remotes/origin/wip"))
+        assertEquals("no upstream", s.label)
+    }
+
+    @Test
+    fun aRepoWithNoRemoteOrNoCommitsReadsAsOnThePc() {
+        val git = Git.init().setDirectory(File(root, "dev/new")).setInitialBranch("main").call()
+        val dev = File(root, "dev")
+        File(git.repository.workTree, "a.txt").writeText("1")
+        assertEquals("no upstream dirty", Local.check(dev, git.repository.workTree, token = null).label)
+        commit(git, "a.txt", "1", "First")
+        git.branchCreate().setName("wip").call()
+        assertEquals("no upstream", Local.check(dev, git.repository.workTree, token = null).label)
     }
 
     @Test

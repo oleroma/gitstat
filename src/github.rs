@@ -17,6 +17,7 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 
 use crate::git;
+use crate::repo_config::Stamp;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -133,9 +134,7 @@ impl Drop for Poller {
 
 fn run(rx: mpsc::Receiver<Cmd>, sink: impl Fn(Report)) {
     let mut repos: Vec<PathBuf> = Vec::new();
-    // Each repo's slug, `None` for no GitHub origin: a remote URL almost
-    // never changes, so only new repos and a refresh ask git again.
-    let mut slugs: HashMap<PathBuf, Option<String>> = HashMap::new();
+    let mut slugs = Slugs::new();
     let mut wants = Wants::default();
     let mut every = Duration::from_secs(5 * 60);
     let mut next: Option<Instant> = None;
@@ -188,25 +187,34 @@ fn slug(repo: &Path) -> Result<Option<String>, String> {
     Ok(web.and_then(|w| w.strip_prefix("https://github.com/").map(str::to_string)))
 }
 
-fn poll(repos: &[PathBuf], wants: Wants, slugs: &mut HashMap<PathBuf, Option<String>>) -> Report {
+/// Each repo's slug (`None` for no GitHub origin) and the config it was
+/// read from: git is asked again only when that changed, or on a refresh.
+type Slugs = HashMap<PathBuf, (Option<Stamp>, Option<String>)>;
+
+/// [`slug`], from `slugs` when the repo's config hasn't changed since.
+fn slug_cached(repo: &Path, slugs: &mut Slugs) -> Result<Option<String>, String> {
+    let stamp = crate::repo_config::stamp(repo);
+    if let Some((seen, found)) = slugs.get(repo)
+        && stamp.is_some()
+        && *seen == stamp
+    {
+        return Ok(found.clone());
+    }
+    let found = slug(repo)?;
+    slugs.insert(repo.to_path_buf(), (stamp, found.clone()));
+    Ok(found)
+}
+
+fn poll(repos: &[PathBuf], wants: Wants, slugs: &mut Slugs) -> Report {
     // A repo git couldn't be asked about isn't known not to be cloned.
     let mut unknown = false;
     let targets: Vec<(PathBuf, String)> = repos
         .iter()
         .filter_map(|r| {
-            let found = match slugs.get(r) {
-                Some(found) => found.clone(),
-                None => match slug(r) {
-                    Ok(found) => {
-                        slugs.insert(r.clone(), found.clone());
-                        found
-                    }
-                    Err(_) => {
-                        unknown = true;
-                        None
-                    }
-                },
-            };
+            let found = slug_cached(r, slugs).unwrap_or_else(|_| {
+                unknown = true;
+                None
+            });
             found.map(|s| (r.clone(), s))
         })
         .collect();

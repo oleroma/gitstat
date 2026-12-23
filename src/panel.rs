@@ -830,7 +830,11 @@ pub fn then_window(anchor: Anchor, cx: &mut App) {
         if leaving {
             close(cx);
         }
-        let arrive = if leaving { Arrive::AtOnce } else { Arrive::Slide };
+        let arrive = if leaving {
+            Arrive::AtOnce
+        } else {
+            Arrive::Slide
+        };
         open(anchor, arrive, cx);
         wait = cx
             .try_global::<PanelSlot>()
