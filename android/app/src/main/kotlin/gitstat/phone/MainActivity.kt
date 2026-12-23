@@ -459,7 +459,7 @@ private fun todos(snap: Snapshot, c: Colors): List<Todo> = buildList {
             add(Todo(TodoKind.BRANCH, repo, b.name, parts.joinToString(" · "), c.red, b.url, b.committedAt))
         }
         for (pr in repo.openPrs) {
-            val branch = repo.branches.firstOrNull { it.pr?.number == pr.number }
+            val branch = repo.branches.firstOrNull { it.pr?.number == pr.number || (!pr.fork && it.name == pr.headBranch) }
             val since = branch?.committedAt.orEmpty()
             val parts = listOfNotNull(
                 pr.from,

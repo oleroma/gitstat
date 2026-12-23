@@ -288,18 +288,21 @@ mod tests {
 
     #[test]
     fn guards_a_clone_from_its_config() {
-        let guard = |entries: &str| guard_json(entries).unwrap();
+        // Compared as values: on Windows another crate has serde_json keep the keys' own order.
+        let guard = |entries: &str| -> Value {
+            serde_json::from_str(&guard_json(entries).unwrap()).unwrap()
+        };
         assert_eq!(
             guard(r#"[["core.fileMode","false"],["sometool.x",null]]"#),
-            r#"{"fetch":true,"read":true,"warning":null}"#
+            json!({"fetch":true,"read":true,"warning":null})
         );
         assert_eq!(
             guard(r#"[["http.proxy","http://x"]]"#),
-            r#"{"fetch":false,"read":true,"warning":"unsafe .git/config (http.proxy): not fetched"}"#
+            json!({"fetch":false,"read":true,"warning":"unsafe .git/config (http.proxy): not fetched"})
         );
         assert_eq!(
             guard(r#"[["filter.x.clean","sh"]]"#),
-            r#"{"fetch":false,"read":false,"warning":"unsafe .git/config (filter.x.clean): not checked"}"#
+            json!({"fetch":false,"read":false,"warning":"unsafe .git/config (filter.x.clean): not checked"})
         );
     }
 
