@@ -467,3 +467,104 @@ fn data_dir_prefers_local_app_data() {
     );
     assert_eq!(data_dir_in(None), std::env::temp_dir().join("gitstat"));
 }
+
+#[test]
+fn folders_with_the_same_name_start_names_higher_up() {
+    let config = Config {
+        path: "/home/dev".into(),
+        more_paths: vec!["/old/dev".into(), "/work".into()],
+        ..Default::default()
+    };
+    let name = |root: &str, repo: &str| {
+        crate::git::repo_name(&config.name_base(Path::new(root)), Path::new(repo))
+            .replace(std::path::MAIN_SEPARATOR, "/")
+    };
+    assert_eq!(name("/home/dev", "/home/dev/api"), "home/dev/api");
+    assert_eq!(name("/old/dev", "/old/dev/api"), "old/dev/api");
+    assert_eq!(name("/work", "/work/api"), "work/api");
+}
+
+/// Two drives' folders of one name: only the whole path tells them apart.
+#[cfg(windows)]
+#[test]
+fn same_folders_on_two_drives_are_named_whole() {
+    let config = Config {
+        path: "C:/dev".into(),
+        more_paths: vec!["D:/dev".into()],
+        ..Default::default()
+    };
+    let base = config.name_base(Path::new("D:/dev"));
+    assert_eq!(
+        crate::git::repo_name(&base, Path::new(r"D:\dev\api")),
+        r"D:\dev\api"
+    );
+}
+
+#[test]
+fn a_second_folder_keeps_hidden_and_pinned_repos() {
+    let sep = std::path::MAIN_SEPARATOR;
+    let mut c = Config {
+        path: "/dev".into(),
+        ignore: vec!["old".into(), "*-tmp".into()],
+        ..Default::default()
+    };
+    c.float.pinned = vec!["api".into()];
+    c.float.taken_out.insert("web".into(), 5);
+    let before = c.clone();
+    c.set_folders("/dev".into(), vec!["/work".into()]);
+    assert_eq!(c.ignore, [format!("dev{sep}old"), "*-tmp".into()]);
+    assert_eq!(c.float.pinned, [format!("dev{sep}api")]);
+    assert_eq!(c.float.taken_out.get(&format!("dev{sep}web")), Some(&5));
+    // A repo of the folder that goes keeps its name; the others' go back.
+    c.float.pinned.push(format!("work{sep}x"));
+    c.set_folders("/dev".into(), Vec::new());
+    assert_eq!(c.ignore, before.ignore);
+    assert_eq!(c.float.taken_out, before.float.taken_out);
+    assert_eq!(c.float.pinned, ["api".to_string(), format!("work{sep}x")]);
+}
+
+#[test]
+fn a_folder_around_a_watched_one_is_told_apart() {
+    let config = Config {
+        path: "/dev/a".into(),
+        more_paths: vec!["/dev".into(), "/dev/a/b".into()],
+        ..Default::default()
+    };
+    let a = PathBuf::from("/dev/a");
+    assert_eq!(
+        config.folders(),
+        [
+            Folder::Watched(a.clone()),
+            Folder::Holds(a.clone()),
+            Folder::Covered(a)
+        ]
+    );
+}
+
+#[test]
+fn the_badge_follows_its_category() {
+    let mut c = Config {
+        badge_number: BadgeNumber::Category(0),
+        ..Default::default()
+    };
+    let mut categories = c.categories();
+    categories.swap(0, 1);
+    c.set_categories(categories.clone(), &[Some(1), Some(0)]);
+    assert_eq!(c.badge_number, BadgeNumber::Category(1));
+    c.set_categories(categories[..1].to_vec(), &[Some(0)]);
+    assert_eq!(c.badge_number, BadgeNumber::Unsynced);
+}
+
+#[test]
+fn a_byte_order_mark_is_no_error() {
+    let file = temp_dir("bom").join(FILE_NAME);
+    std::fs::write(&file, "\u{feff}{ \"path\": \"/dev\" }").unwrap();
+    let config = Config::load_or_create(&file).unwrap();
+    assert_eq!(config.path, "/dev");
+    let new = Config {
+        depth: 2,
+        ..config.clone()
+    };
+    new.save_over(&file, &config).unwrap();
+    assert_eq!(Config::load_or_create(&file).unwrap(), new);
+}

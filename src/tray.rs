@@ -82,8 +82,9 @@ pub enum TrayAction {
     /// Folds or opens a section of the repo list, in the panel and big
     /// mode both.
     Fold(crate::config::Section),
-    /// The categories, as Settings changed them.
-    SetCategories(Vec<crate::config::Category>),
+    /// The categories, as Settings changed them, and which of the ones
+    /// before each was (`None` for a new one).
+    SetCategories(Vec<crate::config::Category>, Vec<Option<usize>>),
     SetAutostart(bool),
     /// How often to fetch, in minutes.
     SetInterval(f64),

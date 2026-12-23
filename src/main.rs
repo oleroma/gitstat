@@ -275,11 +275,10 @@ fn run_once(args: &Args) -> i32 {
                 dir.display()
             );
         }
-        statuses.extend(git::check_all(
-            &config.name_base(dir),
-            &found.repos,
-            args.fetch,
-        ));
+        let base = config.name_base(dir);
+        let mut repos = found.repos;
+        repos.retain(|r| !config.is_ignored(&git::repo_name(&base, r)));
+        statuses.extend(git::check_all(&base, &repos, args.fetch));
     }
     if statuses.is_empty() {
         let dirs: Vec<String> = roots.iter().map(|d| d.display().to_string()).collect();

@@ -326,6 +326,10 @@ fn drop_linked_duplicates(found: Vec<(PathBuf, bool)>) -> Vec<PathBuf> {
 /// A repo's display name: its path below `root` with the platform's
 /// separator (`dev\gitstat`), or the root's own name when it is the root.
 pub fn repo_name(root: &Path, repo: &Path) -> String {
+    // No folder to be relative to: the whole path (`Config::name_base`).
+    if root.as_os_str().is_empty() {
+        return repo.display().to_string();
+    }
     match repo.strip_prefix(root) {
         Ok(rel) if rel.as_os_str().is_empty() => {
             let name = file_name(root);

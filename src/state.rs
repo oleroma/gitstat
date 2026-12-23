@@ -153,7 +153,10 @@ impl AppState {
 
     /// Whether `s` passes `filter`, in a category that looks back `days`.
     pub fn passes(&self, filter: Filter, s: &RepoStatus, days: f64, now: i64) -> bool {
-        let prs = || self.prs.get(&s.path).into_iter().flatten();
+        let prs = || {
+            let all = self.prs.get(&s.path).into_iter().flatten();
+            all.filter(|p| p.is_open())
+        };
         let within = (days.max(0.0) * 86_400.0) as i64;
         match filter {
             Filter::Unsynced => !s.is_synced(),
@@ -483,8 +486,7 @@ impl AppState {
             .map(|(i, _)| i)
             .collect();
         if !pinned_categories.is_empty() {
-            let sorted = self.sorted(&self.statuses);
-            let sorted = self.categorized(sorted, now);
+            let sorted = self.categorized(self.in_order(), now);
             for i in pinned_categories {
                 for s in &sorted[i] {
                     let name = Self::listed_name(s);
@@ -568,8 +570,7 @@ impl AppState {
     /// category, each in its own order, then those no category picks. The
     /// filter box is left out, so typing in it reorders nothing.
     pub fn panel_order(&self) -> Vec<PathBuf> {
-        let mut all: Vec<&RepoStatus> = self.statuses.iter().collect();
-        self.sort_by(&mut all, self.config.sort, false);
+        let all = self.in_order();
         let grouped = self.categorized(all.clone(), unix_now());
         let mut out: Vec<PathBuf> = grouped.iter().flatten().map(|s| s.path.clone()).collect();
         let picked: HashSet<&Path> = grouped.iter().flatten().map(|s| s.path.as_path()).collect();
@@ -579,6 +580,26 @@ impl AppState {
                 .map(|s| s.path.clone()),
         );
         out
+    }
+
+    /// Every cloned repo in the configured order, whatever the filter box
+    /// says: for what isn't filtered by it.
+    pub fn in_order(&self) -> Vec<&RepoStatus> {
+        let mut all: Vec<&RepoStatus> = self.statuses.iter().collect();
+        self.sort_by(&mut all, self.config.sort, false);
+        all
+    }
+
+    /// The first repo on screen, by the filter box: in the first category
+    /// `shown` says is there, else on GitHub only.
+    pub fn first_listed(&self, shown: fn(&Category) -> bool, now: i64) -> Option<&RepoStatus> {
+        let categories = self.config.categories();
+        self.categorized(self.sorted_for_panel(), now)
+            .into_iter()
+            .zip(&categories)
+            .filter(|(_, c)| shown(c))
+            .find_map(|(repos, _)| repos.first().copied())
+            .or_else(|| self.sorted(&self.remote_statuses).first().copied())
     }
 
     /// The cloned repos in the configured order; the panel splits them
@@ -921,6 +942,51 @@ mod tests {
         state.statuses = statuses;
         state.has_result = true;
         state
+    }
+
+    #[test]
+    fn the_filter_box_leaves_the_floating_view_alone() {
+        let mut s = state(vec![repo("a"), repo("b")]);
+        s.config.float.recent_days = 0.0;
+        s.config.categories = vec![Category {
+            float: true,
+            ..Default::default()
+        }];
+        s.filter = "a".into();
+        let listed = s.float_repos_of(&FloatLists::of(&s.config), 0);
+        assert_eq!(listed.len(), 2);
+    }
+
+    #[test]
+    fn enter_opens_the_first_repo_on_screen() {
+        let mut dirty = repo("z-api");
+        dirty.dirty = true;
+        let mut s = state(vec![repo("a-api"), dirty]);
+        s.filter = "api".into();
+        let first = |s: &AppState, shown| s.first_listed(shown, 0).map(|r| r.name.clone());
+        // "need you" is above "synced".
+        assert_eq!(first(&s, |c| c.panel).as_deref(), Some("z-api"));
+        let mut categories = s.config.categories();
+        categories[0].panel = false;
+        s.config.categories = categories;
+        assert_eq!(first(&s, |c| c.panel).as_deref(), Some("a-api"));
+        assert_eq!(first(&s, |c| c.window).as_deref(), Some("z-api"));
+    }
+
+    #[test]
+    fn closed_pull_requests_pass_no_filter() {
+        let mut s = state(vec![repo("a")]);
+        let mut pr = crate::github::tests_pr();
+        pr.review_requested = true;
+        pr.state = crate::github::PrState::Merged;
+        let passes = |s: &AppState, f| s.passes(f, &s.statuses[0], 1.0, 0);
+        s.prs.insert(PathBuf::from("a"), vec![pr.clone()]);
+        assert!(!passes(&s, Filter::PullRequests));
+        assert!(!passes(&s, Filter::ReviewRequests));
+        pr.state = crate::github::PrState::Open;
+        s.prs.insert(PathBuf::from("a"), vec![pr]);
+        assert!(passes(&s, Filter::PullRequests));
+        assert!(passes(&s, Filter::ReviewRequests));
     }
 
     #[test]

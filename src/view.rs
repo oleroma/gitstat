@@ -1065,10 +1065,6 @@ fn filter_key(
         return false;
     }
     let filter = state.read(cx).filter.clone();
-    let typed = k
-        .key_char
-        .as_deref()
-        .filter(|c| c.chars().all(|ch| !ch.is_control()) && !c.is_empty());
     let new = match k.key.as_str() {
         "escape" if !filter.is_empty() => String::new(),
         "backspace" if !filter.is_empty() => {
@@ -1077,13 +1073,14 @@ fn filter_key(
             f
         }
         "enter" if !filter.is_empty() => {
-            let first = {
-                let s = state.read(cx);
-                s.sorted(&s.statuses)
-                    .first()
-                    .or(s.sorted(&s.remote_statuses).first())
-                    .map(|r| r.path.clone())
+            let shown: fn(&Category) -> bool = match mode {
+                Mode::Panel => |c| c.panel,
+                Mode::Window => |c| c.window,
             };
+            let first = state
+                .read(cx)
+                .first_listed(shown, crate::state::unix_now())
+                .map(|r| r.path.clone());
             if let Some(path) = first {
                 open_repo(&path, cx);
                 if mode == Mode::Panel {
@@ -1092,7 +1089,7 @@ fn filter_key(
             }
             return true;
         }
-        _ => match typed {
+        _ => match typed(k) {
             // A space can't start a filter.
             Some(c) if !(filter.is_empty() && c.trim().is_empty()) => format!("{filter}{c}"),
             _ => return false,
@@ -1103,6 +1100,17 @@ fn filter_key(
         cx.notify();
     });
     true
+}
+
+/// The text a key press types. GPUI gives the space bar's a name but no
+/// character.
+pub(crate) fn typed(k: &gpui::Keystroke) -> Option<&str> {
+    if k.key == "space" {
+        return Some(" ");
+    }
+    k.key_char
+        .as_deref()
+        .filter(|c| !c.is_empty() && c.chars().all(|ch| !ch.is_control()))
 }
 
 /// The light rim Windows 11 draws around a window, for where gitstat

@@ -346,7 +346,7 @@ pub(super) fn tooltip_text(s: &AppState, (text, muted): (Hsla, Hsla)) -> Lines {
     }
     const SHOWN: usize = 12;
     let unsynced: Vec<_> = s
-        .sorted_for_panel()
+        .in_order()
         .into_iter()
         .filter(|r| !r.is_synced())
         .collect();

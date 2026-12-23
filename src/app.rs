@@ -275,10 +275,10 @@ fn handle_batch(batch: Vec<Input>, cx: &mut App) -> bool {
                         crate::notify::pr_changes(&s.config.notify, &names, &s.prs, &report.prs)
                     };
                     notify(&lines, cx);
-                    if !report.pushed.is_empty() {
-                        cx.global::<Shared>()
-                            .send_monitors(Command::Pushed(report.pushed.clone()));
-                    }
+                    // An empty one too: push times GitHub no longer gives
+                    // mustn't hold back the fetches.
+                    cx.global::<Shared>()
+                        .send_monitors(Command::Pushed(report.pushed.clone()));
                     // Repos a pull request was opened in: into the
                     // floating view.
                     let opened: Vec<String> = {
@@ -659,7 +659,7 @@ fn on_action(action: TrayAction, cx: &mut App) -> bool {
         TrayAction::SetPanelWidth(width) => change_setting(|c| c.panel_width = width, cx),
         TrayAction::SetPanelLabel(width) => change_setting(|c| c.panel_label = width, cx),
         TrayAction::Fold(section) => change_setting(|c| c.toggle_fold(section), cx),
-        TrayAction::SetCategories(categories) => {
+        TrayAction::SetCategories(categories, from) => {
             // A category pinned to the floating view again brings back
             // the repos in it that were taken out of the view.
             let back: Vec<String> = {
@@ -669,7 +669,10 @@ fn on_action(action: TrayAction, cx: &mut App) -> bool {
                 categories
                     .iter()
                     .enumerate()
-                    .filter(|(i, c)| c.float && !old.get(*i).is_some_and(|o| o.float))
+                    .filter(|(i, c)| {
+                        let before = from.get(*i).copied().flatten().and_then(|f| old.get(f));
+                        c.float && !before.is_some_and(|o| o.float)
+                    })
                     .flat_map(|(_, c)| {
                         s.statuses
                             .iter()
@@ -681,7 +684,7 @@ fn on_action(action: TrayAction, cx: &mut App) -> bool {
             };
             change_setting(
                 |c| {
-                    c.categories = categories;
+                    c.set_categories(categories, &from);
                     let out =
                         |name: &String| back.iter().any(|b| crate::config::same_name(b, name));
                     c.float.hidden.retain(|h| !out(h));
@@ -689,17 +692,12 @@ fn on_action(action: TrayAction, cx: &mut App) -> bool {
                 },
                 cx,
             );
+            settings::categories_moved(&from, cx);
             overlay::sync(cx);
         }
         TrayAction::SetInterval(minutes) => change_setting(|c| c.interval_minutes = minutes, cx),
         TrayAction::SetDepth(depth) => change_setting(|c| c.depth = depth, cx),
-        TrayAction::SetFolders(path, more) => change_setting(
-            |c| {
-                c.path = path;
-                c.more_paths = more;
-            },
-            cx,
-        ),
+        TrayAction::SetFolders(path, more) => change_setting(|c| c.set_folders(path, more), cx),
         TrayAction::SetAutostart(enabled) => {
             if let Err(e) = crate::autostart::set_enabled(enabled) {
                 crate::error_box(format!("Couldn't change the startup setting: {e}"));
@@ -899,6 +897,11 @@ fn apply_config(old: &Config, new: Config, cx: &mut App) {
         state.update(cx, |s, _| s.set_remote_repos(Vec::new()));
     }
     if !new.github_prs {
+        // No polls, no push times: the sweeps fetch every repo again.
+        if old.github_prs {
+            cx.global::<Shared>()
+                .send_monitors(Command::Pushed(Default::default()));
+        }
         state.update(cx, |s, _| s.prs.clear());
         sync_pr_colors(cx);
     }

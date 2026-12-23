@@ -275,9 +275,10 @@ pub enum Folder {
     Watched(PathBuf),
     /// A blank entry of `more_paths`.
     Blank,
-    /// The same as, inside, or holding this earlier folder, which already
-    /// covers it.
-    Overlaps(PathBuf),
+    /// The same as or inside this earlier folder, which already covers it.
+    Covered(PathBuf),
+    /// Around this earlier folder, which would list its repos twice.
+    Holds(PathBuf),
 }
 
 /// The panel's width, logical px, until it is dragged wider or narrower.
@@ -680,7 +681,7 @@ impl Config {
     /// config watches the folder that holds gitstat's own folder, so dropping
     /// gitstat into `D:\dev\gitstat` watches `D:\dev`.
     pub fn load_or_create(file: &Path) -> Result<Self, String> {
-        match std::fs::read_to_string(file) {
+        match read_text(file) {
             Ok(text) => serde_json::from_str(&text).map_err(|e| format!("{}: {e}", file.display())),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 let mut config = Config::default();
@@ -734,15 +735,15 @@ impl Config {
                 PathBuf::from(expand(raw.trim()))
             };
             let key = path_key(&dir);
-            let overlap = keys.iter().find(|(k, _)| {
-                k == &key || key.starts_with(&format!("{k}/")) || k.starts_with(&format!("{key}/"))
-            });
-            match overlap {
-                Some((_, earlier)) => out.push(Folder::Overlaps(earlier.clone())),
-                None => {
-                    keys.push((key, dir.clone()));
-                    out.push(Folder::Watched(dir));
-                }
+            let covered = |k: &str| k == key || key.starts_with(&format!("{k}/"));
+            let holds = |k: &str| k.starts_with(&format!("{key}/"));
+            if let Some((_, earlier)) = keys.iter().find(|(k, _)| covered(k)) {
+                out.push(Folder::Covered(earlier.clone()));
+            } else if let Some((_, earlier)) = keys.iter().find(|(k, _)| holds(k)) {
+                out.push(Folder::Holds(earlier.clone()));
+            } else {
+                keys.push((key, dir.clone()));
+                out.push(Folder::Watched(dir));
             }
         }
         out
@@ -756,15 +757,97 @@ impl Config {
 
     /// What repo names under `root` are relative to: `root` itself when it
     /// is the only folder, else the folder above it, so names start with
-    /// their folder (`dev\gitstat`, `work\api`) and can't clash.
+    /// their folder (`dev\gitstat`, `work\api`). Folders whose names are
+    /// the same start higher up, at the first folder that tells them apart
+    /// (`home\dev\api`), or with the whole path when none does.
     pub fn name_base(&self, root: &Path) -> PathBuf {
-        if self.roots().len() > 1
-            && let Some(parent) = root.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            return parent.to_path_buf();
+        let key = path_key(root);
+        let others: Vec<PathBuf> = self
+            .roots()
+            .into_iter()
+            .filter(|r| path_key(r) != key)
+            .collect();
+        let has_parent = root.parent().is_some_and(|p| !p.as_os_str().is_empty());
+        if others.is_empty() || !has_parent {
+            return root.to_path_buf();
         }
-        root.to_path_buf()
+        let clash = |n: usize| others.iter().any(|o| tail(o, n) == tail(root, n));
+        root.ancestors()
+            .enumerate()
+            .skip(1)
+            .find(|&(n, dir)| !dir.as_os_str().is_empty() && !clash(n))
+            .map_or_else(PathBuf::new, |(_, dir)| dir.to_path_buf())
+    }
+
+    /// The watched folders, and what names in each start with.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn named_roots(&self) -> Vec<NamedRoot> {
+        self.roots()
+            .into_iter()
+            .map(|root| {
+                let base = self.name_base(&root);
+                let prefix = if base == root {
+                    String::new()
+                } else {
+                    crate::git::repo_name(&base, &root)
+                };
+                NamedRoot { root, prefix }
+            })
+            .collect()
+    }
+
+    /// Watches `path` and `more` instead. Names start with their folder
+    /// only while there are several, so what is kept by name (the ignored
+    /// repos, the floating view's) is renamed with its repos.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn set_folders(&mut self, path: String, more: Vec<String>) {
+        let old = self.named_roots();
+        self.path = path;
+        self.more_paths = more;
+        let new = self.named_roots();
+        let rename = |name: &String| match is_github_name(name) {
+            true => name.clone(),
+            false => renamed(name, &old, &new).unwrap_or_else(|| name.clone()),
+        };
+        let float = &mut self.float;
+        for list in [&mut float.pinned, &mut float.hidden, &mut float.order] {
+            *list = list.iter().map(rename).collect();
+        }
+        float.taken_out = float
+            .taken_out
+            .iter()
+            .map(|(k, t)| (rename(k), *t))
+            .collect();
+        float.events = float.events.iter().map(|(k, e)| (rename(k), *e)).collect();
+        let mut ignore: Vec<String> = Vec::new();
+        for pattern in &self.ignore {
+            // One that starts with `*` picks the same names in any folder,
+            // and `a/b` may be a repo on GitHub, a clone, or both.
+            let same = pattern.trim_start().starts_with('*');
+            let both = same || is_github_name(pattern);
+            let new_name = (!same).then(|| renamed(pattern, &old, &new)).flatten();
+            let kept = (both || new_name.is_none()).then(|| pattern.clone());
+            for p in kept.into_iter().chain(new_name) {
+                if !ignore.contains(&p) {
+                    ignore.push(p);
+                }
+            }
+        }
+        self.ignore = ignore;
+    }
+
+    /// Puts `categories` in place of the ones there are; `from` says which
+    /// of those each was, `None` for a new one. The badge keeps counting
+    /// the category it counted, or the unsynced repos once that is gone.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn set_categories(&mut self, categories: Vec<Category>, from: &[Option<usize>]) {
+        self.categories = categories;
+        if let BadgeNumber::Category(old) = self.badge_number {
+            self.badge_number = from
+                .iter()
+                .position(|f| *f == Some(old as usize))
+                .map_or(BadgeNumber::Unsynced, |i| BadgeNumber::Category(i as u8));
+        }
     }
 
     /// `depth`, 1 to [`MAX_DEPTH`].
@@ -786,7 +869,7 @@ impl Config {
     /// leaves half a config. Refuses to overwrite a file that doesn't parse:
     /// that is a hand edit in progress.
     pub fn save(&self, file: &Path) -> Result<(), String> {
-        match std::fs::read_to_string(file) {
+        match read_text(file) {
             Ok(text) => {
                 if let Err(e) = serde_json::from_str::<Config>(&text) {
                     return Err(format!("{}: {e}; not overwriting it", file.display()));
@@ -829,7 +912,7 @@ impl Config {
     /// hasn't reloaded yet is never overwritten. The reload that follows
     /// brings the edit in.
     pub fn save_over(&self, file: &Path, base: &Config) -> Result<(), String> {
-        if let Ok(text) = std::fs::read_to_string(file)
+        if let Ok(text) = read_text(file)
             && let Ok(on_disk) = serde_json::from_str::<Config>(&text)
             && on_disk != *base
             && on_disk != *self
@@ -864,7 +947,7 @@ impl Config {
 
     /// The copy [`remember_good`](Self::remember_good) kept for `file`.
     pub fn last_good(file: &Path) -> Option<Config> {
-        let text = std::fs::read_to_string(last_good_file(file)).ok()?;
+        let text = read_text(&last_good_file(file)).ok()?;
         serde_json::from_str(&text).ok()
     }
 
@@ -946,6 +1029,73 @@ impl Config {
         let offset = |v: Option<f32>| v.map_or(margin, |v| clamp_f32(v, 0.0, 100_000.0, margin));
         (offset(self.overlay.offset_x), offset(self.overlay.offset_y))
     }
+}
+
+/// A config file's text, without the byte order mark some editors
+/// (Notepad, PowerShell) put in front, which JSON doesn't allow.
+fn read_text(file: &Path) -> std::io::Result<String> {
+    let text = std::fs::read_to_string(file)?;
+    Ok(match text.strip_prefix('\u{feff}') {
+        Some(rest) => rest.to_string(),
+        None => text,
+    })
+}
+
+/// A watched folder and what names in it start with: nothing when it is
+/// the only one.
+#[cfg_attr(not(windows), allow(dead_code))]
+struct NamedRoot {
+    root: PathBuf,
+    prefix: String,
+}
+
+/// `name` (or an `ignore` pattern) as the repo it names under one of
+/// `old` is called now that `new` are watched; `None` when its folder is
+/// no longer one of them.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn renamed(name: &str, old: &[NamedRoot], new: &[NamedRoot]) -> Option<String> {
+    let (root, rest) = old
+        .iter()
+        .find_map(|r| Some((&r.root, under(name, &r.prefix)?)))?;
+    let key = path_key(root);
+    let to = new.iter().find(|r| path_key(&r.root) == key)?;
+    Some(match (to.prefix.is_empty(), rest.is_empty()) {
+        (true, true) => crate::git::repo_name(root, root),
+        (true, false) => rest.to_string(),
+        (false, true) => to.prefix.clone(),
+        (false, false) => format!("{}{}{rest}", to.prefix, std::path::MAIN_SEPARATOR),
+    })
+}
+
+/// What follows `prefix` and a slash in `name`, compared as names are.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn under<'a>(name: &'a str, prefix: &str) -> Option<&'a str> {
+    if prefix.is_empty() {
+        return Some(name);
+    }
+    let start = name.get(..prefix.len())?;
+    let rest = &name[prefix.len()..];
+    if !same_name(start, prefix) {
+        return None;
+    }
+    if rest.is_empty() {
+        return Some(rest);
+    }
+    rest.strip_prefix(['/', '\\'])
+}
+
+/// Whether `name` is written as GitHub's `owner/name`. A clone's name has
+/// the system's own separator, which on Windows is the other slash.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn is_github_name(name: &str) -> bool {
+    std::path::MAIN_SEPARATOR != '/' && name.contains('/')
+}
+
+/// The last `n` parts of `dir`, spelled for comparing.
+fn tail(dir: &Path, n: usize) -> String {
+    let key = path_key(dir);
+    let parts: Vec<&str> = key.split('/').collect();
+    parts[parts.len().saturating_sub(n)..].join("/")
 }
 
 /// Whether two repo names are the same repo's: case and the slash's

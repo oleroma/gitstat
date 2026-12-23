@@ -19,10 +19,11 @@ pub struct Note {
 
 /// Repos that a fetch put behind: they were known, read cleanly, not
 /// behind, and now are, on the same branch, with its remote branch moved.
-/// A failed check (which reads as not behind) or your own checkout of a
+/// A failed check (which reads as not behind), but for a fetch that failed
+/// where the repo itself was read, or your own checkout of a
 /// branch that is behind says nothing.
 pub fn behind(cfg: &NotifyConfig, old: Option<&RepoStatus>, new: &RepoStatus) -> Option<String> {
-    let old = old.filter(|o| o.error.is_none() && !o.tips.is_empty())?;
+    let old = old.filter(|o| (o.error.is_none() || o.fetch_failed) && !o.tips.is_empty())?;
     let fetched = old.branch.is_some() && old.branch == new.branch && upstream_moved(old, new);
     (cfg.behind && !new.remote_only && old.behind == 0 && new.behind > 0 && fetched)
         .then(|| format!("{} ⬇{}", new.name, new.behind))
@@ -265,6 +266,33 @@ mod tests {
         );
         assert!(remote_changes(&on, None, &new).is_empty());
         assert!(remote_changes(&NotifyConfig::default(), Some(&old), &new).is_empty());
+    }
+
+    #[test]
+    fn behind_is_told_after_a_failed_fetch() {
+        let on = NotifyConfig {
+            behind: true,
+            ..Default::default()
+        };
+        let status = |tip: &str, behind| RepoStatus {
+            name: "r".into(),
+            branch: Some("main".into()),
+            behind,
+            tips: vec![("refs/remotes/origin/main".into(), tip.into())],
+            ..Default::default()
+        };
+        let offline = RepoStatus {
+            error: Some("no network".into()),
+            fetch_failed: true,
+            ..status("a", 0)
+        };
+        let new = status("b", 2);
+        assert_eq!(behind(&on, Some(&offline), &new).as_deref(), Some("r ⬇2"));
+        let unread = RepoStatus {
+            fetch_failed: false,
+            ..offline
+        };
+        assert_eq!(behind(&on, Some(&unread), &new), None);
     }
 
     #[test]
