@@ -46,7 +46,7 @@ object Details {
             val had = read[id]
             if (had?.isSuccess == true) return@LaunchedEffect
             reading.getOrPut(id) { Mutex() }.withLock {
-                if (read[id] === had) read[id] = Hub.commit(context, repo, id)
+                if (read[id] == had) read[id] = Hub.commit(context, repo, id)
             }
         }
         return read[id]
