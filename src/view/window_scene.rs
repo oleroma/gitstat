@@ -149,7 +149,8 @@ pub(super) struct Laid {
 pub(super) struct Slots {
     top: Vec<AnyElement>,
     cells: Vec<AnyElement>,
-    prs: Option<AnyElement>,
+    /// With the box they are cut to.
+    prs: Option<(AnyElement, Bounds<Pixels>)>,
     footer: Option<AnyElement>,
     table: Bounds<Pixels>,
 }
@@ -639,9 +640,14 @@ impl WindowScene {
                 }
             }
         });
+        // Cut to their room, which a short window has less of than they
+        // are tall: they never cover the bottom bar.
         let prs = laid.prs.take().zip(layout.prs).map(|(mut el, r)| {
-            el.prepaint_at(paint::slot_origin(r, at, s), window, cx);
-            el
+            let bounds = paint::bounds(r, at, s);
+            window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                el.prepaint_at(paint::slot_origin(r, at, s), window, cx);
+            });
+            (el, bounds)
         });
         let footer = laid.footer.take().map(|mut el| {
             el.prepaint_at(paint::slot_origin(layout.footer, at, s), window, cx);
@@ -670,8 +676,10 @@ impl WindowScene {
         for slot in &mut slots.top {
             slot.paint(window, cx);
         }
-        if let Some(prs) = &mut slots.prs {
-            prs.paint(window, cx);
+        if let Some((prs, bounds)) = &mut slots.prs {
+            window.with_content_mask(Some(ContentMask { bounds: *bounds }), |window| {
+                prs.paint(window, cx);
+            });
         }
         if let Some(footer) = &mut slots.footer {
             footer.paint(window, cx);

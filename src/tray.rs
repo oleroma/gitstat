@@ -230,6 +230,9 @@ impl Tray {
                 .iter()
                 .zip(snap.statuses)
                 .all(|((_, path, _), s)| *path == s.path);
+        if snap.has_result && snap.statuses.is_empty() {
+            set_text(&self.no_repos, "No repos found");
+        }
         if !same_repos && snap.has_result {
             for (item, _, _) in self.repos.drain(..) {
                 let _ = self.menu.remove(&item);
@@ -242,7 +245,6 @@ impl Tray {
                     .push((item, status.path.clone(), repo_text(status)));
             }
             if snap.statuses.is_empty() {
-                set_text(&self.no_repos, "No repos found");
                 let _ = self.menu.insert(&self.no_repos, FIRST_REPO);
             }
         } else {
@@ -279,6 +281,16 @@ impl Tray {
     /// else, including clicks that aren't left clicks, gives `None`.
     pub fn map(&self, input: &Input) -> Option<TrayAction> {
         match input {
+            // A click of its own starts with a press, which the end of a
+            // double click hasn't: one whose release never came is over.
+            Input::Tray(TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Down,
+                ..
+            }) => {
+                self.after_double.set(false);
+                None
+            }
             Input::Tray(TrayIconEvent::Click {
                 button: MouseButton::Left,
                 button_state: MouseButtonState::Up,

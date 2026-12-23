@@ -79,8 +79,11 @@ struct Target {
     /// Its inside on the screen, physical px.
     rect: Rect,
     maximized: bool,
-    /// How far into the flip it became known.
-    ready: Duration,
+    /// How far into the flip it became known; none while it is only where
+    /// the window is expected. Until it is known nothing travels there,
+    /// but what the window will show too is told from what only the panel
+    /// shows, which fades meanwhile.
+    ready: Option<Duration>,
 }
 
 struct Run {
@@ -198,7 +201,7 @@ pub struct Pose {
     /// How strongly what only the big window shows is drawn.
     pub window: f32,
     /// The big window's inside in the panel's window, device px, and
-    /// whether it is maximised; none until it is known.
+    /// whether it is maximised: where it is expected until it is known.
     pub target: Option<(Rect, bool)>,
     /// The view it ends in, whole: nothing more changes.
     pub done: bool,
@@ -224,10 +227,10 @@ impl Run {
             Direction::Open => {
                 let panel = 1.0 - part(at, Duration::ZERO, fade);
                 // Nothing travels before the window is there to travel to.
-                let Some(target) = self.target else {
+                let Some(ready) = self.target.and_then(|t| t.ready) else {
                     return (panel, 0.0, 0.0);
                 };
-                let from = fade.max(target.ready);
+                let from = fade.max(ready);
                 (
                     panel,
                     ease(part(at, from, turn)),
@@ -339,18 +342,17 @@ fn finish(cx: &mut App) {
         Direction::Open => {
             // The big window, drawn the same under its cloak, shows as
             // the panel's window goes: one step, between two frames.
-            if let (Some(big), Some(stage)) = (view::window_hwnd(cx), panel::hwnd(cx)) {
+            // It shows even should the panel's window be gone already.
+            if let Some(big) = view::window_hwnd(cx) {
                 win::dwm_flush();
                 win::uncloak(big);
-                win::cloak(stage);
+                if let Some(stage) = panel::hwnd(cx) {
+                    win::cloak(stage);
+                }
                 win::to_front(big);
             }
             panel::close(cx);
-            // The table the flip turned into rows lays out in time again,
-            // the way it turned: the reverse of how the flip began.
-            if let Some(t) = cx.try_global::<Ui>().map(|ui| ui.timelines.clone()) {
-                t.update(cx, |t, cx| t.resume_table(true, cx));
-            }
+            table_in_time_again(cx);
         }
         Direction::Close => {
             // It goes anyway.
@@ -364,6 +366,14 @@ fn finish(cx: &mut App) {
     set_drawn(None);
     crate::frames::finish(cx);
     run_pending(cx);
+}
+
+/// The table that turned into rows for the flip lays out in time again,
+/// the way it turned: the reverse of how the flip began.
+fn table_in_time_again(cx: &mut App) {
+    if let Some(t) = cx.try_global::<Ui>().map(|ui| ui.timelines.clone()) {
+        t.update(cx, |t, cx| t.resume_table(true, cx));
+    }
 }
 
 /// Whether a flip is drawing now, or about to.
@@ -677,12 +687,17 @@ pub fn open_window(panel: &mut Window, focus: Option<PathBuf>, cx: &mut App) {
 /// travelled to as soon as it is where it belongs and has drawn itself.
 fn start_open(cx: &mut App) {
     note("start open");
+    let expected = view::expected_place(cx);
     cx.default_global::<Slot>().run = Some(Run {
         direction: Direction::Open,
         len: length(cx),
         clock: None,
         held: false,
-        target: None,
+        target: Some(Target {
+            rect: expected.0,
+            maximized: expected.1,
+            ready: None,
+        }),
         frames: 0,
         landed: None,
         since: Instant::now(),
@@ -762,7 +777,7 @@ fn start_open(cx: &mut App) {
                     run.target = Some(Target {
                         rect,
                         maximized,
-                        ready: run.clock.map_or(Duration::ZERO, |c| c.elapsed()),
+                        ready: Some(run.clock.map_or(Duration::ZERO, |c| c.elapsed())),
                     });
                     redraw_stage(cx);
                 }
@@ -775,6 +790,7 @@ fn start_open(cx: &mut App) {
                         win::to_front(h);
                     }
                     panel::close(cx);
+                    table_in_time_again(cx);
                     crate::frames::finish(cx);
                     run_pending(cx);
                 }
@@ -876,7 +892,7 @@ fn start_close(direction: Direction, cx: &mut App) -> bool {
         target: Some(Target {
             rect,
             maximized,
-            ready: Duration::ZERO,
+            ready: Some(Duration::ZERO),
         }),
         frames: 0,
         landed: None,
@@ -1004,12 +1020,20 @@ mod tests {
             target: target.then_some(Target {
                 rect: Rect::new(0, 0, 100, 100),
                 maximized: false,
-                ready: Duration::ZERO,
+                ready: Some(Duration::ZERO),
             }),
             frames: 0,
             landed: None,
             since: Instant::now(),
         }
+    }
+
+    #[test]
+    fn nothing_travels_to_where_the_window_is_only_expected() {
+        let mut r = run(Direction::Open, true);
+        r.target.as_mut().unwrap().ready = None;
+        // What only the panel shows fades meanwhile.
+        assert_eq!(r.at(Duration::from_millis(1000)), (0.0, 0.0, 0.0));
     }
 
     #[test]
@@ -1050,7 +1074,7 @@ mod tests {
         r.target = Some(Target {
             rect: Rect::new(0, 0, 100, 100),
             maximized: false,
-            ready: Duration::from_millis(600),
+            ready: Some(Duration::from_millis(600)),
         });
         assert_eq!(r.at(Duration::from_millis(600)), (0.0, 0.0, 0.0));
         let (_, turn, _) = r.at(Duration::from_millis(900));

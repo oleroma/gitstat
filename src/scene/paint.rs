@@ -97,10 +97,10 @@ thread_local! {
 }
 
 thread_local! {
-    /// Pictures at part strength, by the picture and the strength in
-    /// 32nds: made as a part fades, let go when the fading is over.
+    /// Pictures at part strength, by the picture's own id and the strength
+    /// in 32nds: made as a part fades, let go when the fading is over.
     static FADED: std::cell::RefCell<
-        std::collections::HashMap<(usize, u8), std::sync::Arc<gpui::RenderImage>>,
+        std::collections::HashMap<(gpui::ImageId, u8), std::sync::Arc<gpui::RenderImage>>,
     > = std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
@@ -119,7 +119,7 @@ pub fn image(
     let shown = if step >= 32 {
         Some(image)
     } else {
-        let key = (std::sync::Arc::as_ptr(&image) as usize, step);
+        let key = (image.id, step);
         FADED.with(|faded| {
             if let Some(kept) = faded.borrow().get(&key) {
                 return Some(kept.clone());

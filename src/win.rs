@@ -874,6 +874,58 @@ pub unsafe fn harden_keepalive(h: isize) {
     }
 }
 
+/// The window's place when it is neither maximised nor minimised, as
+/// Windows keeps it, and whether it is maximised, or was before it was
+/// minimised.
+pub fn normal_place(h: isize) -> Option<(Rect, bool)> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, WPF_RESTORETOMAXIMIZED,
+    };
+    let place = placement(live(h)?)?;
+    let maximized = match place.showCmd as i32 {
+        SW_SHOWMAXIMIZED => true,
+        SW_SHOWMINIMIZED => place.flags & WPF_RESTORETOMAXIMIZED != 0,
+        _ => false,
+    };
+    Some((rect(place.rcNormalPosition), maximized))
+}
+
+/// Puts the window where [`normal_place`] had it, maximised or not. Twice:
+/// moved to a monitor of another scale, it is resized for that one first.
+///
+/// # Safety
+/// Call only from a spawned task outside `update`.
+pub unsafe fn restore_place(h: isize, r: Rect, maximized: bool) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SW_SHOWMAXIMIZED, SW_SHOWNORMAL, SetWindowPlacement,
+    };
+    for _ in 0..2 {
+        let Some(hwnd) = live(h) else { return };
+        let Some(mut place) = placement(hwnd) else {
+            return;
+        };
+        place.showCmd = if maximized {
+            SW_SHOWMAXIMIZED
+        } else {
+            SW_SHOWNORMAL
+        } as u32;
+        place.rcNormalPosition = RECT {
+            left: r.left,
+            top: r.top,
+            right: r.right,
+            bottom: r.bottom,
+        };
+        unsafe { SetWindowPlacement(hwnd, &place) };
+    }
+}
+
+fn placement(hwnd: HWND) -> Option<windows_sys::Win32::UI::WindowsAndMessaging::WINDOWPLACEMENT> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowPlacement, WINDOWPLACEMENT};
+    let mut place: WINDOWPLACEMENT = unsafe { std::mem::zeroed() };
+    place.length = size_of::<WINDOWPLACEMENT>() as u32;
+    (unsafe { GetWindowPlacement(hwnd, &mut place) } != 0).then_some(place)
+}
+
 /// Whether the window is maximised.
 pub fn is_zoomed(h: isize) -> bool {
     live(h).is_some_and(|hwnd| unsafe { IsZoomed(hwnd) } != 0)
@@ -923,22 +975,36 @@ pub fn confirm_box(text: String) -> std::thread::JoinHandle<bool> {
 /// The window the wheel goes to whenever the mouse is over it, focused or
 /// not; 0 for none.
 static WHEEL_TO: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
-static WHEEL_HOOK: std::sync::Once = std::sync::Once::new();
+/// The hook that hears the wheel, while there is a window for it; 0 for
+/// none.
+static WHEEL_HOOK: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 
 /// Sends the wheel to `h` whenever the mouse is over it, though another
 /// window has the focus: with "Scroll inactive windows when I hover over
 /// them" off, Windows sends it to the focused window, and the floating
 /// view, which never takes the focus, would never hear of it. `None`
-/// stops it. Call on the thread that runs the windows: the hook is heard
+/// stops it, and takes the hook away: every move of the mouse waits for a
+/// hook's thread, so none stays that isn't needed. Call on the thread that runs the windows: the hook is heard
 /// through its message loop.
 pub fn wheel_to(h: Option<isize>) {
     use std::sync::atomic::Ordering;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SetWindowsHookExW, UnhookWindowsHookEx, WH_MOUSE_LL,
+    };
     WHEEL_TO.store(h.unwrap_or(0), Ordering::Relaxed);
-    if h.is_some() {
-        WHEEL_HOOK.call_once(|| unsafe {
-            use windows_sys::Win32::UI::WindowsAndMessaging::{SetWindowsHookExW, WH_MOUSE_LL};
-            SetWindowsHookExW(WH_MOUSE_LL, Some(wheel_hook), std::ptr::null_mut(), 0);
-        });
+    let hook = WHEEL_HOOK.load(Ordering::Relaxed);
+    match h {
+        Some(_) if hook == 0 => {
+            let made = unsafe {
+                SetWindowsHookExW(WH_MOUSE_LL, Some(wheel_hook), std::ptr::null_mut(), 0)
+            };
+            WHEEL_HOOK.store(made as isize, Ordering::Relaxed);
+        }
+        None if hook != 0 => {
+            unsafe { UnhookWindowsHookEx(hook as _) };
+            WHEEL_HOOK.store(0, Ordering::Relaxed);
+        }
+        _ => {}
     }
 }
 

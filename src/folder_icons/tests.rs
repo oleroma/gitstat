@@ -10,6 +10,7 @@ struct Fake {
     foreign: HashSet<PathBuf>,
     missing: HashSet<PathBuf>,
     no_ini: HashSet<PathBuf>,
+    git_fails: HashSet<PathBuf>,
     svgs: HashMap<PathBuf, String>,
     calls: RefCell<Vec<&'static str>>,
 }
@@ -19,9 +20,9 @@ impl Probe for Fake {
         self.calls.borrow_mut().push("eligible");
         !self.ineligible.contains(p)
     }
-    fn ini_tracked(&self, p: &Path) -> bool {
+    fn ini_tracked(&self, p: &Path) -> Option<bool> {
         self.calls.borrow_mut().push("tracked");
-        self.tracked.contains(p)
+        (!self.git_fails.contains(p)).then(|| self.tracked.contains(p))
     }
     fn foreign_ini(&self, p: &Path) -> bool {
         self.calls.borrow_mut().push("foreign");
@@ -195,7 +196,7 @@ impl Probe for Reads<'_> {
     fn eligible(&self, p: &Path) -> bool {
         self.0.eligible(p)
     }
-    fn ini_tracked(&self, p: &Path) -> bool {
+    fn ini_tracked(&self, p: &Path) -> Option<bool> {
         self.0.ini_tracked(p)
     }
     fn foreign_ini(&self, p: &Path) -> bool {
@@ -643,6 +644,23 @@ fn fetch_errors_do_not_flap() {
             ..
         }]
     ));
+}
+
+#[test]
+fn a_failed_git_call_forgets_nothing() {
+    let a = repo("a");
+    let ledger = ledger_of(std::slice::from_ref(&a));
+    let fake = Fake {
+        git_fails: HashSet::from([a.path.clone()]),
+        ..Default::default()
+    };
+    let mut changed = a.clone();
+    changed.dirty = true;
+    // Its icon can still be undone, or brought up to date, later.
+    assert_eq!(
+        plan(&ledger, &[changed], true, Status, &fake),
+        vec![Op::Skip(a.path.clone(), SKIP_UNKNOWN)]
+    );
 }
 
 #[test]

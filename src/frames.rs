@@ -14,6 +14,10 @@ use std::time::{Duration, Instant};
 const AFTER: Duration = Duration::from_millis(250);
 const AFTER_EVERY: Duration = Duration::from_millis(16);
 
+/// How many captured frames wait to be written, at most: each is a whole
+/// screen, some 15 MB at 2560x1440.
+const MAX_WAITING: usize = 16;
+
 struct Recorder {
     start: Instant,
     n: u32,
@@ -100,7 +104,7 @@ fn start_named(rect: Rect, name: &str, cx: &gpui::App) {
     // One thread captures each frame as soon as it's asked for; another
     // writes them, however long that takes.
     let (tx, rx) = mpsc::channel::<String>();
-    let (save, saved) = mpsc::channel::<(String, u32, u32, Vec<u8>)>();
+    let (save, saved) = mpsc::sync_channel::<(String, u32, u32, Vec<u8>)>(MAX_WAITING);
     std::thread::spawn(move || {
         while let Ok(mut name) = rx.recv() {
             // Behind: only the newest frame asked for, so each picture is
@@ -108,6 +112,8 @@ fn start_named(rect: Rect, name: &str, cx: &gpui::App) {
             while let Ok(newer) = rx.try_recv() {
                 name = newer;
             }
+            // Waits while the writer is far behind: frames asked for
+            // meanwhile are left out rather than kept in memory.
             if let Some((w, h, pixels)) = crate::win::capture(rect) {
                 let _ = save.send((name, w, h, pixels));
             }

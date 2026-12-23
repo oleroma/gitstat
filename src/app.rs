@@ -714,6 +714,7 @@ fn on_action(action: TrayAction, cx: &mut App) -> bool {
 }
 
 fn quit(cx: &mut App) {
+    crate::view::remember_open_place(cx);
     let shared = cx.global::<Shared>();
     shared.send_monitors(Command::Shutdown);
     shared.tray.hide();

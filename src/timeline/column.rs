@@ -34,6 +34,7 @@ use paint::{
 };
 mod geometry;
 pub(in crate::timeline) use geometry::ColumnGeo;
+pub(super) use geometry::bend_start;
 use geometry::{Geometry, Times};
 mod glance;
 pub(in crate::timeline) use glance::Glance;
@@ -1206,6 +1207,15 @@ mod tests {
             ..Geometry::default()
         }
         .with_tall(tall)
+    }
+
+    #[test]
+    fn a_bend_across_a_tall_gap_comes_last() {
+        // Plain rows: all the way.
+        assert_eq!(bend_start(1.0, (10.0, 0.0), (30.0, ROW)), (10.0, 0.0));
+        // The uncommitted changes' dot in between: a plain row's height.
+        let lower = (30.0, 2.0 * ROW);
+        assert_eq!(bend_start(1.0, (10.0, 0.0), lower), (10.0, ROW));
     }
 
     #[test]

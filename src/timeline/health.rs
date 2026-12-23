@@ -344,7 +344,7 @@ fn sync(status: &RepoStatus, g: Option<&RepoGraph>, p: &Palette, colors: &Colors
         );
     }
     if let Some(g) = g {
-        for w in g.info.worktrees.iter().skip(1) {
+        for w in &g.others {
             let at = match &w.branch {
                 Some(b) => format!("on {b}"),
                 None => "detached".to_string(),

@@ -145,12 +145,15 @@ pub fn sync(cx: &mut App) {
         badge
     };
     // The undo plate, beside the view at rest, until it has faded.
+    // With it goes what it would have undone.
     if slot.plate_gone() {
         slot.plate = None;
+        slot.undo.clear();
     }
     let grown_still = big && g >= 1.0 && slot.anim.is_none() && !sizing;
     if !grown_still && slot.anim.is_some() {
         slot.plate = None;
+        slot.undo.clear();
     }
     let plate = slot
         .plate
@@ -196,6 +199,10 @@ pub fn sync(cx: &mut App) {
         shape,
     };
     let Some(refresh) = place_window(state, to, hide, panel, cx) else {
+        // Hidden: so is what it says, and the wheel is no longer its.
+        sync_tooltip(Vec::new(), cx);
+        crate::float_tip::sync(cx);
+        win::wheel_to(None);
         return;
     };
     if refresh {

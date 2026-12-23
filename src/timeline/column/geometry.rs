@@ -226,6 +226,20 @@ impl Geometry {
     }
 }
 
+/// Where the bend from the dot at `upper` down to the one at `lower`
+/// starts: across a gap taller than a plain row (an open row, the
+/// uncommitted changes' dot), it keeps a plain row's height and comes
+/// last, next to the lower dot, a straight run on the upper lane leading
+/// to it. `s` is the window's scale.
+pub(in crate::timeline) fn bend_start(s: f32, upper: (f32, f32), lower: (f32, f32)) -> (f32, f32) {
+    let bend = (ROW * s).round() / s;
+    if lower.1 - upper.1 > bend + 0.5 {
+        (upper.0, lower.1 - bend)
+    } else {
+        upper
+    }
+}
+
 /// How many of `0..n` come before the first for which `pred` fails, as
 /// `pred` holds for a run from 0 and then never again.
 pub(super) fn partition(n: usize, pred: impl Fn(usize) -> bool) -> usize {

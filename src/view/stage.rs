@@ -102,8 +102,7 @@ impl Element for Stage {
             .map(|(scene, laid)| scene.picture(laid, s, None));
         let picture = match &window_picture {
             Some(to) => Picture::between(&panel_picture, to, pose.turn, pose.panel, pose.window),
-            // Not yet known where the window is: the panel, what only it
-            // shows fading.
+            // No window to compare with: the panel, its own parts fading.
             None => Picture::between(&panel_picture, &panel_picture, 0.0, pose.panel, 0.0),
         };
         picture.want(window, cx);

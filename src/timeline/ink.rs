@@ -18,14 +18,70 @@ use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
-/// Pictures kept past this many are all let go, so an unusual run of
-/// shapes can't grow the cache for ever.
+/// Past this many pictures, or this many device px of them, the ones
+/// painted longest ago are let go, so an unusual run of shapes can't grow
+/// the cache for ever.
 const MAX_KEPT: usize = 4096;
+const MAX_KEPT_PX: usize = 4 * 1024 * 1024;
+
+/// The longest side of one picture, device px: a longer stroke is drawn as
+/// pieces.
+const MAX_SIDE: u32 = 4096;
 
 type P = (f32, f32);
 
 thread_local! {
-    static KEPT: RefCell<HashMap<u64, Arc<RenderImage>>> = RefCell::new(HashMap::new());
+    static KEPT: RefCell<Kept<Arc<RenderImage>>> = RefCell::new(Kept::new());
+}
+
+/// Pictures by shape and colour, each with its size and when it was last
+/// painted, as a count of paints.
+struct Kept<T> {
+    pictures: HashMap<u64, (T, usize, u64)>,
+    px: usize,
+    paints: u64,
+}
+
+impl<T: Clone> Kept<T> {
+    fn new() -> Self {
+        Self {
+            pictures: HashMap::new(),
+            px: 0,
+            paints: 0,
+        }
+    }
+
+    fn get(&mut self, key: u64) -> Option<T> {
+        self.paints += 1;
+        let (picture, _, last) = self.pictures.get_mut(&key)?;
+        *last = self.paints;
+        Some(picture.clone())
+    }
+
+    /// Keeps `picture`, `px` px of it. Once that is too many, the half
+    /// painted longest ago goes: what is on the screen stays.
+    fn put(&mut self, key: u64, picture: T, px: usize) {
+        if self.pictures.len() >= MAX_KEPT || self.px + px > MAX_KEPT_PX {
+            let mut oldest: Vec<(u64, u64)> = self
+                .pictures
+                .iter()
+                .map(|(key, (_, _, last))| (*last, *key))
+                .collect();
+            oldest.sort_unstable();
+            for (_, key) in oldest {
+                if self.pictures.len() <= MAX_KEPT / 2 && self.px <= MAX_KEPT_PX / 2 {
+                    break;
+                }
+                if let Some((_, px, _)) = self.pictures.remove(&key) {
+                    self.px -= px;
+                }
+            }
+        }
+        self.px += px;
+        if let Some((_, was, _)) = self.pictures.insert(key, (picture, px, self.paints)) {
+            self.px -= was;
+        }
+    }
 }
 
 /// `color`, with its alpha, laid over `bg`: the opaque colour it shows as.
@@ -123,7 +179,16 @@ fn stroke(window: &mut Window, pts: &[P], width: f32, color: Hsla, dash: Option<
         ((x1 + pad).ceil() - ox) as u32,
         ((y1 + pad).ceil() - oy) as u32,
     );
-    if iw == 0 || ih == 0 || iw > 4096 || ih > 4096 || masked(window, (ox, oy), (iw, ih)) {
+    if iw == 0 || ih == 0 || masked(window, (ox, oy), (iw, ih)) {
+        return;
+    }
+    if iw > MAX_SIDE || ih > MAX_SIDE {
+        // Too long for one picture: in halves, of which those out of
+        // sight aren't drawn.
+        if let Some([from, to]) = halves(pts) {
+            stroke(window, &from, width, color, dash);
+            stroke(window, &to, width, color, dash);
+        }
         return;
     }
     let local: Vec<P> = dev.iter().map(|&(x, y)| (x - ox, y - oy)).collect();
@@ -149,6 +214,29 @@ fn stroke(window: &mut Window, pts: &[P], width: f32, color: Hsla, dash: Option<
     paint(window, (ox, oy), (iw, ih), image);
 }
 
+/// The first and second half of a stroke through `pts`: half its cubics
+/// each, or its one cubic cut in the middle. None for what can't be halved
+/// (a point that isn't a number).
+fn halves(pts: &[P]) -> Option<[Vec<P>; 2]> {
+    if pts.iter().any(|p| !p.0.is_finite() || !p.1.is_finite()) {
+        return None;
+    }
+    let cubics = (pts.len() - 1) / 3;
+    if cubics > 1 {
+        let at = cubics / 2 * 3;
+        return Some([pts[..=at].to_vec(), pts[at..].to_vec()]);
+    }
+    let mid = |a: P, b: P| ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0);
+    let (ab, bc, cd) = (
+        mid(pts[0], pts[1]),
+        mid(pts[1], pts[2]),
+        mid(pts[2], pts[3]),
+    );
+    let (abc, bcd) = (mid(ab, bc), mid(bc, cd));
+    let middle = mid(abc, bcd);
+    Some([vec![pts[0], ab, abc, middle], vec![middle, bcd, cd, pts[3]]])
+}
+
 /// Whether a picture with its corner at device px `at` falls wholly
 /// outside what `window` draws into now: then it isn't made or kept at
 /// all. A picture painted many times under small masks (the flip's cuts)
@@ -164,17 +252,13 @@ fn masked(window: &Window, at: P, (iw, ih): (u32, u32)) -> bool {
 
 /// The picture kept under `key`, made with `make` the first time.
 fn kept(key: u64, make: impl FnOnce() -> Option<Arc<RenderImage>>) -> Option<Arc<RenderImage>> {
-    if let Some(image) = KEPT.with(|kept| kept.borrow().get(&key).cloned()) {
+    if let Some(image) = KEPT.with(|kept| kept.borrow_mut().get(key)) {
         return Some(image);
     }
     let image = make()?;
-    KEPT.with(|kept| {
-        let mut kept = kept.borrow_mut();
-        if kept.len() >= MAX_KEPT {
-            kept.clear();
-        }
-        kept.insert(key, image.clone());
-    });
+    let size = image.size(0);
+    let px = (size.width.0 * size.height.0) as usize;
+    KEPT.with(|kept| kept.borrow_mut().put(key, image.clone(), px));
     Some(image)
 }
 
@@ -323,6 +407,35 @@ mod tests {
         assert_eq!(x.fract(), 0.5);
         // At least one device px, however thin.
         assert_eq!(device_width(0.2, 1.0), 1.0);
+    }
+
+    #[test]
+    fn a_long_bend_is_cut_into_pieces_that_meet() {
+        let c = [(0.0, 0.0), (6000.0, 0.0), (2000.0, 40.0), (8000.0, 40.0)];
+        let [from, to] = halves(&c).unwrap();
+        assert_eq!((from[0], to[3]), (c[0], c[3]));
+        assert_eq!(from[3], to[0]);
+        assert_eq!(from[3], (4000.0, 20.0));
+        // The run on from one into the other keeps its direction.
+        let slope = |a: P, b: P| (b.1 - a.1) / (b.0 - a.0);
+        assert!((slope(from[2], from[3]) - slope(to[0], to[1])).abs() < 1e-3);
+        assert!(halves(&[(0.0, 0.0), (f32::NAN, 0.0), (1.0, 0.0), (1.0, 1.0)]).is_none());
+    }
+
+    #[test]
+    fn the_pictures_painted_longest_ago_go_first() {
+        let mut kept = Kept::new();
+        let px = MAX_KEPT_PX / 8;
+        for key in 0..8 {
+            kept.put(key, key, px);
+        }
+        // Still on the screen.
+        assert_eq!(kept.get(0), Some(0));
+        kept.put(8, 8, px);
+        assert_eq!(kept.get(0), Some(0));
+        assert_eq!(kept.get(1), None);
+        assert_eq!(kept.get(8), Some(8));
+        assert!(kept.px <= MAX_KEPT_PX);
     }
 }
 

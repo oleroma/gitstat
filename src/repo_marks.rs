@@ -238,7 +238,7 @@ fn paint_in(
             let at = Bounds::new(origin, size(px(n), px(n)));
             crate::scene::paint::image(window, at, image, alpha);
         }
-        Look::Dot => paint_dot(bounds, side, dot.opacity(dot.a * alpha), window),
+        Look::Dot => paint_dot(bounds, side, dot.opacity(alpha), window),
         Look::Drawing => {}
     }
     if status.off_trunk() {

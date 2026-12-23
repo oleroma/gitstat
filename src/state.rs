@@ -427,7 +427,13 @@ impl AppState {
     /// mode share it, and config.json keeps it.
     #[cfg_attr(not(windows), allow(dead_code))]
     pub fn folded(&self, section: crate::config::Section) -> bool {
-        self.filter.trim().is_empty() && self.config.folded(section)
+        !self.filtering() && self.config.folded(section)
+    }
+
+    /// Whether a filter is typed.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn filtering(&self) -> bool {
+        !self.filter.trim().is_empty()
     }
 
     /// The listed repos' open pull requests, most pressing first.
@@ -745,6 +751,49 @@ impl FloatLists {
             order: float.order.clone(),
         }
     }
+
+    /// These lists with one change undone, the one that made `after` of
+    /// `before`: what else has changed since stays.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn undone(&self, before: &Self, after: &Self) -> Self {
+        let mut taken_out = self.taken_out.clone();
+        for name in before.taken_out.keys().chain(after.taken_out.keys()) {
+            let (was, became) = (before.taken_out.get(name), after.taken_out.get(name));
+            if was == became || self.taken_out.get(name) != became {
+                continue;
+            }
+            match was {
+                Some(at) => taken_out.insert(name.clone(), *at),
+                None => taken_out.remove(name),
+            };
+        }
+        Self {
+            pinned: undone_names(&self.pinned, &before.pinned, &after.pinned),
+            hidden: undone_names(&self.hidden, &before.hidden, &after.hidden),
+            taken_out,
+            order: undone_names(&self.order, &before.order, &after.order),
+        }
+    }
+}
+
+/// `now` without the names a change from `before` to `after` added, and
+/// with the ones it took away, each back near where it was.
+fn undone_names(now: &[String], before: &[String], after: &[String]) -> Vec<String> {
+    if now == after {
+        return before.to_vec();
+    }
+    let has = |list: &[String], name: &str| list.iter().any(|n| crate::config::same_name(n, name));
+    let mut names: Vec<String> = now
+        .iter()
+        .filter(|n| has(before, n) || !has(after, n))
+        .cloned()
+        .collect();
+    for (i, name) in before.iter().enumerate() {
+        if !has(after, name) && !has(&names, name) {
+            names.insert(i.min(names.len()), name.clone());
+        }
+    }
+    names
 }
 
 /// What happened in a repo, between its last status and `new`, that
@@ -829,6 +878,39 @@ pub fn unix_now() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn undoing_a_change_to_the_floating_view_keeps_what_came_after() {
+        let names = |list: &[&str]| list.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        let before = FloatLists {
+            pinned: names(&["a", "b", "c"]),
+            order: names(&["c", "b", "a"]),
+            ..Default::default()
+        };
+        // "b" is taken out.
+        let after = FloatLists {
+            pinned: names(&["a", "c"]),
+            hidden: names(&["b"]),
+            taken_out: [("b".to_string(), 5)].into(),
+            order: names(&["c", "a"]),
+        };
+        assert_eq!(after.undone(&before, &after), before);
+        // "d" is pinned from its menu, and "e" taken out, before the undo.
+        let mut now = after.clone();
+        now.pinned.push("d".into());
+        now.hidden.push("e".into());
+        now.taken_out.insert("e".into(), 9);
+        now.order.push("d".into());
+        assert_eq!(
+            now.undone(&before, &after),
+            FloatLists {
+                pinned: names(&["a", "b", "c", "d"]),
+                hidden: names(&["e"]),
+                taken_out: [("e".to_string(), 9)].into(),
+                order: names(&["c", "b", "a", "d"]),
+            }
+        );
+    }
 
     fn repo(name: &str) -> RepoStatus {
         RepoStatus {

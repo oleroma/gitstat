@@ -35,7 +35,7 @@ pub struct RepoGraph {
     pub bands: Vec<Band>,
     /// The worktrees besides this repo's folder, whose HEADs `bands` marks:
     /// this one's checkout is HEAD, which has a mark of its own.
-    others: Vec<repo_info::Worktree>,
+    pub others: Vec<repo_info::Worktree>,
 }
 
 /// Another worktree's checkout on the graph: its HEAD's row and the rows
@@ -298,6 +298,19 @@ impl RepoGraph {
         self.stashes
             .iter()
             .filter(move |s| Some(s.base.as_str()) == id)
+    }
+}
+
+/// How a line names worktree `w`: its folder, and what it is on.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn worktree_line(w: &repo_info::Worktree) -> String {
+    let name = w.path.file_name().map_or_else(
+        || w.path.display().to_string(),
+        |n| n.to_string_lossy().into(),
+    );
+    match &w.branch {
+        Some(b) => format!("{name} on {b}"),
+        None => format!("{name}, detached"),
     }
 }
 
