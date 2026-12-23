@@ -598,7 +598,9 @@ and set `$LASTEXITCODE`, or from cmd as `start /wait gitstat.exe --once`.
 `gitstat-phone.apk` (the same version number). It reads only GitHub, with a
 fine-grained token that can only read, kept encrypted on the phone; nothing
 is cloned there. A repo's dot is red while some branch has commits that
-aren't on the default branch yet, and green when everything is merged.
+aren't on the default branch yet, green when everything is merged, and grey
+while the repo, or some of its branches, couldn't be read. A repo that can't
+be read keeps showing what was read last.
 
 - **The app** shows one repo per screen with its tree filling the width:
   swipe sideways for the next repo (red ones first) and scroll down through
@@ -646,18 +648,18 @@ aren't on the default branch yet, and green when everything is merged.
   reads older history from where each branch stops, so the trees run on as
   the PC's do. A refresh keeps what was read.
 - **Local repos**: ⋮ > Local repos… picks a folder of shared storage
-  (`/storage/emulated/0/dev` at first; it needs All files access), and
+  (`/storage/emulated/0/dev` at first; it needs file access: All files access from Android 11 on), and
   gitstat reads every git repo in it as the PC reads its own folder, with
   JGit: the same status text (`⬆2 ⬇1 diverged dirty`, `✓ current`, …) in the
   same colours, under each page's header and beside each row's name. A
   refresh fetches them first. A repo's menu clones it there with its whole
   history, and a cloned repo's tree is read from the clone, every commit at
-  once; the widget keeps drawing what GitHub sent.
+  once, with the commits GitHub has that the clone doesn't yet; the widget keeps drawing what GitHub sent.
 - **Refresh**: pulling down in the vertical view reads only the repo on
   screen; in the rows view it reads them all, as ↻ at the top does.
 - **Pull requests**: under the rows, every open pull request, as at the
   bottom of the PC's panel: those asking your review first, then those with
-  failing checks, conflicts or changes asked for, drafts last. Each shows its
+  failing checks, conflicts or changes asked for, drafts last. One from a fork says so. Each shows its
   repo, number, title, branch and author, and what stands in its way; a tap
   opens it on GitHub.
 - **The widget** lists a row per repo, red ones first, each with its dot,
@@ -672,7 +674,7 @@ aren't on the default branch yet, and green when everything is merged.
   notifies, as the PC does, of what ⋮ > Notifications picks: a repo turning
   red (on by default), a pull request asking your review, one opened, one's
   checks failing, a new branch, or new commits on any branch (your own don't
-  count). The first read after signing in tells nothing.
+  count). The first read after signing in tells nothing, and hidden repos never do.
 
 ## Build from source
 

@@ -107,8 +107,8 @@ pub fn status_json(input: &str) -> Result<String, String> {
     )
 }
 
-/// A repo's health, as the PC's health view works it out: input `{"now", "complete",
-/// "times": [commit times], "branches": [{"name", "merged", "time", "pr": "open", "draft",
+/// A repo's health, as the PC's health view works it out: input `{"now", "stops_at":
+/// the newest commit time whose parents weren't read or null, "times": [commit times], "branches": [{"name", "merged", "time", "pr": "open", "draft",
 /// "merged", "closed" or null}]}`, output `{"days": [30, oldest first], "partial", "words",
 /// "merged", "in_review", "hanging": [branch names, in the order shown]}`.
 pub fn health_json(input: &str) -> Result<String, String> {
@@ -122,7 +122,7 @@ pub fn health_json(input: &str) -> Result<String, String> {
         .ok_or("no times")?
         .iter()
         .filter_map(Value::as_i64);
-    let activity = Activity::of(times, now, v["complete"].as_bool().unwrap_or(false));
+    let activity = Activity::of(times, now, v["stops_at"].as_i64());
     let mut prs = HashMap::new();
     let branches: Vec<Branch> = v["branches"]
         .as_array()
@@ -269,7 +269,7 @@ mod tests {
     #[test]
     fn sums_up_a_repos_health() {
         let out = health_json(
-            r#"{"now":864000,"complete":false,"times":[863990],
+            r#"{"now":864000,"stops_at":863990,"times":[863990],
                 "branches":[{"name":"a","merged":false,"time":5,"pr":null},
                             {"name":"b","merged":false,"time":1,"pr":null},
                             {"name":"c","merged":false,"time":3,"pr":"open"},

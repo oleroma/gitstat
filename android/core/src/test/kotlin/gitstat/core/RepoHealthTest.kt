@@ -36,6 +36,20 @@ class RepoHealthTest {
     }
 }
 
+class PartialActivityTest {
+    @Test
+    fun aBranchCutShortMakesTheCountPartial() {
+        val now = 100L * 86_400
+        val commits = listOf(
+            Commit("m2", listOf("m1"), now - 10, "main's newest"),
+            Commit("b1", listOf("b0"), now - 86_400, "a branch, its parent not read"),
+            Commit("m1", emptyList(), now - 60L * 86_400, "main's first"),
+        )
+        val repo = Repo("o/r", "", false, false, "", "main", commits = commits)
+        assertTrue(RepoHealth.of(repo, now).partial)
+    }
+}
+
 class MessageSplitTest {
     @Test
     fun longSubjectsStayWhole() {

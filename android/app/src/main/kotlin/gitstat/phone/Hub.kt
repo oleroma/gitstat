@@ -23,8 +23,10 @@ import gitstat.core.NewsKind
 import gitstat.core.news
 import gitstat.core.Repo
 import gitstat.core.Snapshot
+import gitstat.core.Tree
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -65,6 +67,8 @@ object Hub {
     val state: StateFlow<UiState> = _state.asStateFlow()
     private val lock = Mutex()
     @Volatile private var loaded = false
+    /** Counts the sign-outs: a read begun before one may neither save nor show what it brings. */
+    @Volatile private var session = 0
     /** The last refresh failed for want of a connection; the background read retries soon. */
     @Volatile var offline = false
         private set
@@ -94,18 +98,19 @@ object Hub {
     suspend fun refresh(context: Context): String? = lock.withLock {
         load(context)
         val store = Store(context)
+        val now = session
         val token = store.token ?: return@withLock "Not signed in"
         _state.update { it.copy(refreshing = true) }
         try {
             val before = saved ?: withContext(Dispatchers.IO) { store.snapshot() }
             offline = false
             val problem = try {
-                val read = withContext(Dispatchers.IO) { GitHub(GitHub.https(token)).read() }
+                val read = withContext(Dispatchers.IO) { reader(token, now).read(before = before) }
                 // History read further by scrolling stays, so a refresh doesn't cut trees short again.
                 val was = before?.repos?.associateBy { it.slug }.orEmpty()
                 val snap = read.copy(repos = read.repos.map { GitHub.keepDepth(it, was[it.slug]) })
-                publish(store, snap)
-                if (store.notify) store.newsOn.let { on -> tell(context, news(before, snap, on).filter { it.kind in on }) }
+                if (!publish(store, snap, now)) return@withLock null
+                tellNews(context, store, before, snap)
                 null
             } catch (e: GitHubException) {
                 offline = e.offline
@@ -119,7 +124,9 @@ object Hub {
             } catch (e: Exception) {
                 "Couldn't read GitHub: ${e.message ?: e.javaClass.simpleName}"
             }
-            if (!offline) readLocal(store, token, fetch = true)
+            if (now != session) return@withLock null
+            if (!offline) readLocal(context, store, token, fetch = true)
+            if (now != session) return@withLock null
             store.problem = problem
             _state.update { it.copy(problem = problem) }
             runCatching { GitstatWidget().updateAll(context) }
@@ -134,16 +141,17 @@ object Hub {
     suspend fun refreshRepo(context: Context, slug: String): String? = lock.withLock {
         load(context)
         val store = Store(context)
+        val now = session
         val token = store.token ?: return@withLock "Not signed in"
         val before = saved ?: return@withLock null
         val repo = before.repos.firstOrNull { it.slug == slug } ?: return@withLock null
         _state.update { it.copy(refreshing = true) }
         try {
             val problem = try {
-                val fresh = GitHub.keepDepth(withContext(Dispatchers.IO) { GitHub(GitHub.https(token)).readOne(repo) }, repo)
+                val fresh = GitHub.keepDepth(withContext(Dispatchers.IO) { reader(token, now).readOne(repo) }, repo)
                 val snap = before.copy(repos = before.repos.map { if (it.slug == slug) fresh else it })
-                publish(store, snap)
-                if (store.notify) store.newsOn.let { on -> tell(context, news(before, snap, on).filter { it.kind in on }) }
+                if (!publish(store, snap, now)) return@withLock null
+                tellNews(context, store, before, snap)
                 null
             } catch (e: GitHubException) {
                 if (e.offline) "Offline. ${repo.name} couldn't be read." else e.message ?: "${repo.name} couldn't be read"
@@ -152,7 +160,9 @@ object Hub {
             } catch (e: Exception) {
                 "Couldn't read ${repo.name}: ${e.message ?: e.javaClass.simpleName}"
             }
-            if (problem == null) readLocal(store, token, fetch = true, only = slug)
+            if (now != session) return@withLock null
+            if (problem == null) readLocal(context, store, token, fetch = true, only = slug)
+            if (now != session) return@withLock null
             _state.update { it.copy(problem = problem) }
             runCatching { GitstatWidget().updateAll(context) }
             problem
@@ -166,22 +176,30 @@ object Hub {
     /**
      * Reads older history for the repo [slug], as scrolling to the end of its tree asks; quiet,
      * as a page loading more is. A second ask while one runs is dropped. A cloned repo's tree
-     * already holds its whole history.
+     * already holds its whole history, unless its clone is far behind GitHub.
      */
     suspend fun more(context: Context, slug: String) {
-        if (histories.containsKey(slug.lowercase()) || !reading.add(slug)) return
+        // A clone this long is cut short on purpose.
+        if ((histories[slug.lowercase()]?.size ?: 0) >= Local.MAX_HISTORY) return
+        if (!reading.add(slug)) return
         try {
             lock.withLock {
                 val store = Store(context)
+                val now = session
                 val token = store.token ?: return@withLock
                 val before = saved ?: return@withLock
                 val repo = before.repos.firstOrNull { it.slug == slug } ?: return@withLock
-                if (GitHub.openEnds(repo.commits).isEmpty()) return@withLock
-                val fresh = runCatching {
-                    withContext(Dispatchers.IO) { GitHub(GitHub.https(token)).more(repo) }
+                val tree = withHistory(repo)
+                if (GitHub.openEnds(tree.commits).isEmpty()) return@withLock
+                val read = runCatching {
+                    withContext(Dispatchers.IO) { reader(token, now).more(tree) }
                 }.getOrNull() ?: return@withLock
-                if (fresh.commits.size == repo.commits.size) return@withLock
-                publish(store, before.copy(repos = before.repos.map { if (it.slug == slug) fresh else it }))
+                if (read.commits.size == tree.commits.size) return@withLock
+                // What was read is kept with GitHub's own commits: the clone keeps its own.
+                val had = tree.commits.mapTo(HashSet()) { it.id }
+                val older = read.commits.filter { it.id !in had }
+                val fresh = repo.copy(commits = Tree.order(repo.commits + older))
+                publish(store, before.copy(repos = before.repos.map { if (it.slug == slug) fresh else it }), now)
             }
         } finally {
             reading.remove(slug)
@@ -195,26 +213,63 @@ object Hub {
 
     private fun shown(s: Snapshot?): Snapshot? = s?.let { snap ->
         if (histories.isEmpty()) snap else snap.copy(
-            repos = snap.repos.map { r -> histories[r.slug.lowercase()]?.let { r.copy(commits = it) } ?: r },
+            repos = snap.repos.map(::withHistory),
         )
     }
 
-    private suspend fun publish(store: Store, snap: Snapshot) {
-        saved = snap
-        withContext(Dispatchers.IO) { store.save(snap) }
-        _state.update { it.copy(snapshot = shown(snap)) }
+    /** [repo] with its clone's whole history, when it has one. */
+    private fun withHistory(repo: Repo): Repo =
+        histories[repo.slug.lowercase()]?.let { GitHub.withClone(repo, it) } ?: repo
+
+    /** Reads GitHub with [token] for as long as [begun]'s session lasts: signed out, it asks nothing more. */
+    private fun reader(token: String, begun: Int): GitHub {
+        val post = GitHub.https(token)
+        return GitHub { query ->
+            if (begun != session) throw GitHubException("Signed out", fatal = true)
+            post(query)
+        }
     }
 
-    /** The phone may read the watched folder: All files access, which shared storage asks for. */
-    fun canReadFiles(): Boolean =
-        Build.VERSION.SDK_INT < Build.VERSION_CODES.R || android.os.Environment.isExternalStorageManager()
+    /** Saves and shows [snap], read in the session [begun]; false when that has been signed out of. */
+    private suspend fun publish(store: Store, snap: Snapshot, begun: Int): Boolean = withContext(Dispatchers.IO) {
+        val shown = shown(snap)
+        synchronized(this@Hub) {
+            if (begun != session) return@withContext false
+            saved = snap
+            store.save(snap)
+            _state.update { it.copy(snapshot = shown) }
+        }
+        true
+    }
+
+    /** Tells what is new in [now] since [before], of the kinds asked for; hidden repos have no news. */
+    private fun tellNews(context: Context, store: Store, before: Snapshot?, now: Snapshot) {
+        if (!store.notify) return
+        val on = store.newsOn
+        val hidden = store.hidden
+        tell(context, news(before, now, on).filter { it.kind in on && it.slug !in hidden })
+    }
+
+    /**
+     * The phone may read and write the watched folder in shared storage: with All files access
+     * from Android 11 on, with [STORAGE] before it.
+     */
+    fun canReadFiles(context: Context): Boolean =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            android.os.Environment.isExternalStorageManager()
+        } else {
+            STORAGE.all { ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED }
+        }
+
+    /** The permissions shared storage asks for before Android 11. */
+    val STORAGE = arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE, Manifest.permission.WRITE_EXTERNAL_STORAGE)
 
     /**
      * Reads the repos under the watched folder (fetching first when [fetch]), and the trees of
      * those cloned from GitHub. With [only], just the clone of that repo.
      */
-    private suspend fun readLocal(store: Store, token: String?, fetch: Boolean, only: String? = null) {
-        if (!canReadFiles()) return
+    private suspend fun readLocal(context: Context, store: Store, token: String?, fetch: Boolean, only: String? = null) {
+        if (!canReadFiles(context)) return
         val root = File(store.localRoot)
         val statuses = withContext(Dispatchers.IO) {
             val old = _state.value.local
@@ -244,7 +299,7 @@ object Hub {
     suspend fun loadLocal(context: Context) = lock.withLock {
         load(context)
         val store = Store(context)
-        readLocal(store, store.token, fetch = false)
+        readLocal(context, store, store.token, fetch = false)
     }
 
     fun setLocalRoot(context: Context, path: String) {
@@ -256,7 +311,7 @@ object Hub {
     suspend fun clone(context: Context, repo: Repo): String? = lock.withLock {
         load(context)
         val store = Store(context)
-        if (!canReadFiles()) return@withLock "Allow gitstat to read files first (⋮ > Local repos…)."
+        if (!canReadFiles(context)) return@withLock "Allow gitstat to read files first (⋮ > Local repos…)."
         val dir = File(store.localRoot, repo.name)
         if (dir.exists()) return@withLock "${dir.path} is already there."
         _state.update { it.copy(cloning = repo.slug) }
@@ -270,33 +325,63 @@ object Hub {
                     "Couldn't clone ${repo.name}: ${e.message ?: e.javaClass.simpleName}"
                 }
             }
-            readLocal(store, store.token, fetch = false)
+            readLocal(context, store, store.token, fetch = false)
             problem
         } finally {
             _state.update { it.copy(cloning = null) }
         }
     }
 
-    /** Saves [token] and reads with it; a token GitHub refuses isn't kept. */
-    suspend fun signIn(context: Context, token: String): String? {
+    /**
+     * Reads GitHub with [token], and signs in with it once that worked: a token GitHub refuses, or
+     * that couldn't be tried, isn't kept, and the sign-in screen stays. Returns the problem, or null.
+     */
+    suspend fun signIn(context: Context, token: String): String? = lock.withLock {
         load(context)
         val store = Store(context)
-        store.token = token.trim()
-        _state.update { it.copy(signedIn = true, problem = null) }
-        val problem = refresh(context)
-        if (problem != null && _state.value.snapshot == null) {
-            store.forget()
-            _state.update { it.copy(signedIn = false, problem = problem) }
+        val now = session
+        val key = token.trim()
+        val snap = try {
+            withContext(Dispatchers.IO) { reader(key, now).read() }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            return@withLock e.message ?: "GitHub couldn't be read"
         }
-        return problem
+        // The sign-in screen goes as soon as this is signed in, and what it started with it: the rest is done all the same.
+        withContext(NonCancellable) {
+            store.token = key
+            store.problem = null
+            publish(store, snap, now)
+            _state.update { it.copy(signedIn = true, problem = null) }
+            runCatching { GitstatWidget().updateAll(context) }
+        }
+        null
     }
 
-    suspend fun signOut(context: Context) {
-        Store(context).forget()
-        saved = null
-        histories.clear()
-        _state.value = Store(context).let { UiState(notify = it.notify, newsOn = it.newsOn, localRoot = it.localRoot) }
+    /**
+     * Forgets the token and all that was read with it, at once: a read still running saves and
+     * shows nothing more. The settings stay.
+     */
+    suspend fun signOut(context: Context) = withContext(NonCancellable) {
+        val store = Store(context)
+        withContext(Dispatchers.IO) {
+            synchronized(this@Hub) {
+                session++
+                store.forget()
+                saved = null
+                histories.clear()
+                _state.value = UiState(
+                    notify = store.notify,
+                    rows = store.rows,
+                    newsOn = store.newsOn,
+                    hidden = store.hidden,
+                    localRoot = store.localRoot,
+                )
+            }
+        }
         runCatching { GitstatWidget().updateAll(context) }
+        Unit
     }
 
     fun setNotify(context: Context, on: Boolean) {

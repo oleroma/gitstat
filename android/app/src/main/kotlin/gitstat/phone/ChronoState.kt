@@ -163,9 +163,15 @@ class ChronoState {
 
     private fun openRepos(): List<Repo> = rows.filter { it.value.open }.keys.mapNotNull { repos[it] }
 
-    /** The slots of the open rows' commits at [level], kept until their history changes. */
+    /**
+     * The rows the slots are laid out for, by repo: the open ones, or while the last of them
+     * closes, that one, so its commits glide home from their slots.
+     */
+    private var ruled: List<String> = emptyList()
+
+    /** The slots of the [ruled] rows' commits at [level], kept until their history changes. */
     private fun slotsFor(level: Level): Slots {
-        val open = openRepos()
+        val open = ruled.mapNotNull { repos[it] }
         val key = open.map { it.commits.size to (it.commits.firstOrNull()?.time ?: 0) }
         layouts[level]?.let { (k, s) -> if (k == key) return s }
         val offset = localOffset()
@@ -196,6 +202,7 @@ class ChronoState {
         val alone = rows.none { it.value.open }
         val from = rows[slug]?.linear(now) ?: 0f
         rows[slug] = Morph(open, from, now, MORPH_NS)
+        rows.filter { it.value.open }.keys.toList().let { if (it.isNotEmpty()) ruled = it }
         val repo = repos[slug]
         if (open && alone && repo != null) {
             // The first open row sets the ruler: its newest commits across its strip.

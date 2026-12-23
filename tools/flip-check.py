@@ -4,9 +4,12 @@
 Usage: flip-check.py <recordings folder or one recording> [--last N] [--crops DIR]
 
 For each recording it compares the frames either side of every change of
-phase (the word in a frame's name: slide, fade, turn, hold, reveal, after):
-those are the moments one drawing takes over from another, where nothing on
-screen should change. It prints how many pixels did, and where. A swap is
+phase: those are the moments one drawing takes over from another, where
+nothing on screen should change. A flip's frame is named for how far it is
+(flip-p0.88-t0.000-w0.00: how much of what only the panel shows is left, how
+far the turn is, how much of what only the big window shows is there), which
+makes it a "panel" frame (the panel's own fades), a "turn" or a "window" one;
+any other frame's phase is the word in its name. It prints how many pixels did, and where. A swap is
 clean at 0. With --crops it saves the two frames' changed areas side by
 side, enlarged, to look at.
 
@@ -24,8 +27,14 @@ BLOCK = 24  # px; changed pixels nearer than this are one area
 
 
 def phase(name):
-    m = re.match(r"\d+-\d+ms-([a-z]+)", name)
-    return m.group(1) if m else name
+    flip = re.match(r"\d+-\d+ms-flip-p([\d.]+)-t([\d.]+)-w([\d.]+)\.png$", name)
+    if flip:
+        _, turn, window = map(float, flip.groups())
+        if window > 0:
+            return "window"
+        return "turn" if turn > 0 else "panel"
+    word = re.match(r"\d+-\d+ms-([a-z]+)", name)
+    return word.group(1) if word else name
 
 
 def load(path):

@@ -85,7 +85,6 @@ private fun open(url: String) = actionStartActivity(Intent(Intent.ACTION_VIEW, u
 /** The open pull requests: a tap opens one on GitHub. */
 private fun LazyListScope.prItems(h: RepoHealth, ink: HealthInks) {
     val green = ink.green
-    val border = ink.border
     item { Heading("Pull requests") }
     if (h.prs.isEmpty()) item { Line("No open pull requests") }
     for (p in h.prs) {
@@ -95,9 +94,9 @@ private fun LazyListScope.prItems(h: RepoHealth, ink: HealthInks) {
                 val tag = listOfNotNull(
                     if (p.pr.draft) "Draft" else "Open",
                     p.ahead?.let { "+$it commit" + if (it == 1) "" else "s" },
-                    p.pr.headBranch,
+                    p.pr.from,
                 ).joinToString(" · ")
-                Text(tag, style = TextStyle(color = ColorProvider(if (p.pr.draft) border else green), fontSize = 13.sp), maxLines = 1)
+                Text(tag, style = TextStyle(color = if (p.pr.draft) muted else ColorProvider(green), fontSize = 13.sp), maxLines = 1)
             }
         }
     }
@@ -110,7 +109,7 @@ private fun LazyListScope.branchItems(repo: Repo, h: RepoHealth, tones: Map<Fate
     item { Heading("Branches") }
     val total = h.fates.values.sumOf { it.size }
     if (total == 0) {
-        item { Line("Only ${repo.defaultBranch}") }
+        item { Line(h.unreadWords() ?: "Only ${repo.defaultBranch}") }
     } else {
         item {
             val bar = fateBitmap(Fate.entries.map { (h.fates[it]?.size ?: 0) to tones.getValue(it).toArgb() }, (widthDp * density).toInt(), (8 * density).toInt(), 4 * density)

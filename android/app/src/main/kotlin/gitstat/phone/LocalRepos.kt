@@ -1,7 +1,11 @@
 package gitstat.phone
 
 import android.content.Intent
+import android.os.Build
 import android.provider.Settings
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -17,10 +21,12 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -30,6 +36,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.net.toUri
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import gitstat.core.LocalStatus
 import gitstat.core.Tone
 import kotlinx.coroutines.launch
@@ -48,6 +56,43 @@ fun toneColor(tone: Tone): Color {
 /** A clone's state as one line: its branch, then the PC's status text, in its colour. */
 fun LocalStatus.line(): String = listOfNotNull(branch?.takeIf { offTrunk }, label).joinToString(" · ")
 
+/** Runs [then] each time the screen is back in front. */
+@Composable
+private fun OnResume(then: () -> Unit) {
+    val activity = LocalContext.current as? ComponentActivity ?: return
+    val current by rememberUpdatedState(then)
+    DisposableEffect(activity) {
+        val observer = LifecycleEventObserver { _, event -> if (event == Lifecycle.Event.ON_RESUME) current() }
+        activity.lifecycle.addObserver(observer)
+        onDispose { activity.lifecycle.removeObserver(observer) }
+    }
+}
+
+/**
+ * Asks for the file access shared storage needs: on its settings page from Android 11 on,
+ * where it's All files access, and before it with Android's own question, or on the app's
+ * settings page once Android no longer asks. [onAnswer] runs after that question.
+ */
+@Composable
+private fun AllowFiles(onAnswer: () -> Unit) {
+    val context = LocalContext.current
+    fun openPage(page: String) = context.startActivity(Intent(page, "package:${context.packageName}".toUri()))
+    val ask = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { given ->
+        val asksAgain = Hub.STORAGE.any { (context as? ComponentActivity)?.shouldShowRequestPermissionRationale(it) == true }
+        if (given.values.any { !it } && !asksAgain) openPage(Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
+        onAnswer()
+    }
+    TextButton(
+        onClick = {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                openPage(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION)
+            } else {
+                ask.launch(Hub.STORAGE)
+            }
+        },
+    ) { Text("Allow file access") }
+}
+
 /**
  * The repos on the phone: the folder watched (as the PC's `path`), the file access it needs,
  * and each repo found with its state. Repos are cloned there from a repo's menu.
@@ -59,7 +104,9 @@ fun LocalReposDialog(state: UiState, onClose: () -> Unit) {
     val scope = rememberCoroutineScope()
     var folder by remember { mutableStateOf(state.localRoot) }
     var reading by remember { mutableStateOf(false) }
-    val allowed = Hub.canReadFiles()
+    var allowed by remember { mutableStateOf(Hub.canReadFiles(context)) }
+    // Allowed on a settings page: known as soon as it's back from there.
+    OnResume { allowed = Hub.canReadFiles(context) }
     AlertDialog(
         onDismissRequest = onClose,
         confirmButton = {
@@ -92,14 +139,9 @@ fun LocalReposDialog(state: UiState, onClose: () -> Unit) {
                     modifier = Modifier.fillMaxWidth(),
                 )
                 if (!allowed) {
-                    // Only Android 11 and later ask: before it, canReadFiles is always true.
                     Spacer(Modifier.height(8.dp))
-                    Text("gitstat needs All files access to read repos in shared storage.", color = c.amber, fontSize = 13.sp)
-                    TextButton(onClick = {
-                        context.startActivity(
-                            Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, "package:${context.packageName}".toUri()),
-                        )
-                    }) { Text("Allow file access") }
+                    Text("gitstat needs file access to read repos in shared storage.", color = c.amber, fontSize = 13.sp)
+                    AllowFiles { allowed = Hub.canReadFiles(context) }
                 }
                 Spacer(Modifier.height(10.dp))
                 if (state.local.isEmpty()) {

@@ -11,7 +11,7 @@ enum class Health {
     /** Every branch is merged: the default branch has everything. */
     GREEN,
 
-    /** Not read yet, or GitHub couldn't say. */
+    /** Not read, or not all of it, and what was read is merged: nothing says it's fine. */
     UNKNOWN,
 }
 
@@ -41,9 +41,14 @@ data class Pr(
     val conflicts: Boolean = false,
     /** Its head commit, so failing checks on the same commit aren't told twice. */
     val head: String = "",
+    /** It comes from a fork: [headBranch] is the fork's branch, not one of this repo's. */
+    val fork: Boolean = false,
 ) {
     val reviewState: Review get() = runCatching { Review.valueOf(review) }.getOrDefault(Review.NONE)
     val checksState: Checks get() = runCatching { Checks.valueOf(checks) }.getOrDefault(Checks.NONE)
+
+    /** Its branch as shown, a fork's said to be one. */
+    val from: String get() = if (fork) "$headBranch (fork)" else headBranch
 
     /** Whether [login] is asked to review it. */
     fun asks(login: String): Boolean = login.isNotEmpty() && login in reviewers
@@ -69,7 +74,12 @@ data class Branch(
     val mergedByPr: Boolean = false,
     /** Its tip commit's id. */
     val tip: String = "",
+    /** GitHub compared it with the default branch; when not, [notInMain] says nothing. */
+    val compared: Boolean = true,
 ) {
+    /** It is known whether the default branch has its work. */
+    val known: Boolean get() = compared || mergedByPr
+
     /** A branch counts as hanging while it holds work the default branch doesn't have. */
     val hanging: Boolean get() = notInMain > 0 && !mergedByPr
 }
@@ -104,10 +114,30 @@ data class Repo(
     val hanging: List<Branch> get() = branches.filter { it.hanging }
     val checksState: Checks get() = runCatching { Checks.valueOf(checks) }.getOrDefault(Checks.NONE)
 
+    /** How many branches weren't read or compared, so may be merged or not. */
+    val unread: Int
+        get() = (branchCount - 1 - branches.size).coerceAtLeast(0) + branches.count { !it.known }
+
+    /** Its details were read at least once, so with a [problem] it still shows the last ones. */
+    val wasRead: Boolean get() = defaultTip.isNotEmpty()
+
+    /** The open pull request of its own branch [name], if that has one. */
+    fun prOf(name: String): Pr? = openPrs.firstOrNull { !it.fork && it.headBranch == name }
+
+    /** How it stands in a few words, matching [health]. */
+    val standing: String
+        get() = when {
+            problem != null -> "couldn't read"
+            hanging.isNotEmpty() -> "${hanging.size} not merged"
+            unread > 0 -> "$unread not read"
+            else -> "all merged"
+        }
+
     val health: Health
         get() = when {
             problem != null -> Health.UNKNOWN
             hanging.isNotEmpty() -> Health.RED
+            unread > 0 -> Health.UNKNOWN
             else -> Health.GREEN
         }
 }
@@ -128,6 +158,17 @@ data class Snapshot(
     )
 
     val redCount: Int get() = repos.count { it.health == Health.RED }
+
+    /** Repos that couldn't be read, or not wholly, so may have branches not merged. */
+    val unknownCount: Int get() = repos.count { it.health == Health.UNKNOWN }
+
+    /** What the repos' dots add up to: red with any red, green only when every repo is. */
+    val health: Health
+        get() = when {
+            redCount > 0 -> Health.RED
+            unknownCount > 0 -> Health.UNKNOWN
+            else -> Health.GREEN
+        }
 
     /**
      * Every open pull request, most pressing first, as the PC's panel lists them: those asking

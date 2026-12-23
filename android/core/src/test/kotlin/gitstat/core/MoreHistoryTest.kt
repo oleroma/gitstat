@@ -31,6 +31,14 @@ class MoreHistoryTest {
     }
 
     @Test
+    fun aCloneBehindGitHubStillShowsTheNewestCommits() {
+        val github = repo.copy(commits = listOf(c("m3", 30, "m2"), c("m2", 20, "m1")))
+        val clone = listOf(c("mine", 25, "m2"), c("m2", 20, "m1"), c("m1", 10))
+        assertEquals(listOf("m3", "mine", "m2", "m1"), GitHub.withClone(github, clone).commits.map { it.id })
+        assertEquals(clone, GitHub.withClone(repo, clone).commits)
+    }
+
+    @Test
     fun aRefreshKeepsHistoryReadFurtherButDropsDeletedBranches() {
         val old = repo.copy(commits = listOf(c("gone", 40, "x"), c("m2", 20, "m1"), c("m1", 10, "m0"), c("m0", 5)))
         val fresh = repo.copy(commits = listOf(c("m3", 30, "m2"), c("m2", 20, "m1")))

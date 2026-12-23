@@ -414,7 +414,7 @@ private fun RepoSheets(state: UiState, sheet: String?, health: Boolean, onCloseM
     }
     if (snap != null && health) {
         ModalBottomSheet(onDismissRequest = onCloseHealth, containerColor = c.surface) {
-            TodoSheet(snap, state.problem)
+            TodoSheet(remember(snap, state.hidden) { snap.shown(state.hidden, "") }, state.problem)
         }
     }
 }
@@ -442,7 +442,10 @@ private class Todo(
 
 private fun todos(snap: Snapshot, c: Colors): List<Todo> = buildList {
     for (repo in snap.repos) {
-        repo.problem?.let { add(Todo(TodoKind.UNREAD, repo, "Couldn't read", it, c.amber, repo.url, "")) }
+        if (repo.problem != null || repo.unread > 0) {
+            val why = repo.problem ?: "${branchCount(repo.unread)} of ${repo.branchCount - 1}"
+            add(Todo(TodoKind.UNREAD, repo, "Couldn't read", why, c.amber, repo.url, ""))
+        }
         if (repo.checksState == Checks.FAILING) {
             add(Todo(TodoKind.CHECKS, repo, "Checks failing on ${repo.defaultBranch}", "pushed ${ago(repo.pushedAt)}", c.red, "${repo.url}/actions", repo.pushedAt))
         }
@@ -456,10 +459,10 @@ private fun todos(snap: Snapshot, c: Colors): List<Todo> = buildList {
             add(Todo(TodoKind.BRANCH, repo, b.name, parts.joinToString(" · "), c.red, b.url, b.committedAt))
         }
         for (pr in repo.openPrs) {
-            val branch = repo.branches.firstOrNull { it.name == pr.headBranch || it.pr?.number == pr.number }
+            val branch = repo.branches.firstOrNull { it.pr?.number == pr.number }
             val since = branch?.committedAt.orEmpty()
             val parts = listOfNotNull(
-                pr.headBranch,
+                pr.from,
                 branch?.takeIf { it.hanging }?.let { "+${it.notInMain} not in ${repo.defaultBranch}" },
                 ago(since).takeIf { it.isNotEmpty() },
             )
@@ -642,10 +645,14 @@ private fun Summary(snap: Snapshot?, problem: String?, refreshing: Boolean) {
             snap == null && refreshing -> Text("Reading your repos…", color = c.muted)
             snap == null -> Text("Pull down to read your repos.", color = c.muted)
             else -> {
-                val red = snap.redCount
+                val all = snap.repos.size
                 Text(
-                    if (red == 0) "All ${snap.repos.size} repos are merged" else "$red of ${snap.repos.size} repos have branches not merged",
-                    color = if (red == 0) c.green else c.red,
+                    when {
+                        snap.redCount > 0 -> "${snap.redCount} of $all repos have branches not merged"
+                        snap.unknownCount > 0 -> "${snap.unknownCount} of $all repos not read"
+                        else -> "All $all repos are merged"
+                    },
+                    color = c.of(snap.health),
                     fontWeight = FontWeight.SemiBold,
                 )
                 Text("Read ${ago(snap.readAt)}", color = c.muted, fontSize = 12.sp)
@@ -697,7 +704,7 @@ private fun RepoCard(repo: Repo, login: String, expanded: Boolean, onToggle: () 
                 Text("Not merged", color = c.muted, fontSize = 12.sp)
                 hanging.forEach { BranchRow(it, c.red) }
             }
-            val merged = repo.branches.filter { !it.hanging }
+            val merged = repo.branches.filter { it.known && !it.hanging }
             if (merged.isNotEmpty()) {
                 Spacer(Modifier.height(6.dp))
                 Text("Merged into ${repo.defaultBranch}", color = c.muted, fontSize = 12.sp)
@@ -709,9 +716,9 @@ private fun RepoCard(repo: Repo, login: String, expanded: Boolean, onToggle: () 
                 Text("Open pull requests", color = c.muted, fontSize = 12.sp)
                 loose.forEach { PrRow(it) }
             }
-            if (repo.branchCount > repo.branches.size + 1) {
+            if (repo.unread > 0) {
                 Text(
-                    "Showing the newest ${repo.branches.size} of ${repo.branchCount - 1} branches",
+                    "${branchCount(repo.unread)} of ${repo.branchCount - 1} not read",
                     color = c.muted,
                     fontSize = 12.sp,
                 )
@@ -723,12 +730,7 @@ private fun RepoCard(repo: Repo, login: String, expanded: Boolean, onToggle: () 
 
 private fun subtitle(repo: Repo): String {
     val parts = mutableListOf<String>()
-    val n = repo.hanging.size
-    parts += when {
-        repo.problem != null -> "couldn't read"
-        n > 0 -> "${branchCount(n)} not merged"
-        else -> "all merged"
-    }
+    parts += repo.standing
     if (repo.openPrs.isNotEmpty()) parts += if (repo.openPrs.size == 1) "1 PR" else "${repo.openPrs.size} PRs"
     ago(repo.pushedAt).takeIf { it.isNotEmpty() }?.let { parts += "pushed $it" }
     return parts.joinToString(" · ")

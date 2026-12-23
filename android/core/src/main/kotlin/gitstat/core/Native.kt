@@ -41,6 +41,14 @@ object Native {
     @JvmStatic
     external fun details(repos: String, response: String): String
 
+    /** The query reading more of a repo's branches, of `gitstat_core::phone_github::rest_query`. */
+    @JvmStatic
+    external fun restQuery(input: String): String
+
+    /** The branches read from GitHub's [response], of `gitstat_core::phone_github::rest_json`. */
+    @JvmStatic
+    external fun rest(input: String, response: String): String
+
     /** The query reading older history, of `gitstat_core::phone_github::more_query`. */
     @JvmStatic
     external fun moreQuery(input: String): String

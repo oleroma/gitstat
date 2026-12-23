@@ -26,19 +26,31 @@ import java.net.URL
  */
 class GitHub(private val post: (query: String) -> String) {
 
-    /** Reads everything; throws [GitHubException] when GitHub can't be read at all. */
-    fun read(now: Long = System.currentTimeMillis()): Snapshot {
+    /**
+     * Reads everything; throws [GitHubException] when GitHub can't be read at all. A batch that
+     * fails is read again a repo at a time, as one heavy repo can fail it; a repo that still
+     * can't be read keeps what [before] had of it, with why.
+     */
+    fun read(now: Long = System.currentTimeMillis(), before: Snapshot? = null): Snapshot {
         val (who, listed) = listRepos()
         val (login, name) = who
-        val repos = listed.chunked(BATCH).flatMap { batch ->
-            try {
-                details(batch)
-            } catch (e: GitHubException) {
-                if (e.fatal) throw e
-                batch.map { it.copy(problem = e.message) }
-            }
+        val was = before?.repos?.associateBy { it.slug }.orEmpty()
+        val repos = listed.chunked(BATCH).flatMap(::readBatch).map { repo ->
+            val old = was[repo.slug]?.takeIf { repo.problem != null && it.wasRead }
+            old?.copy(problem = repo.problem) ?: repo
         }
         return Snapshot(login, now, repos, name = name)
+    }
+
+    /** [batch] read, together or else one by one; a repo that can't be has its problem set. */
+    private fun readBatch(batch: List<Repo>): List<Repo> = try {
+        details(batch)
+    } catch (e: GitHubException) {
+        when {
+            e.fatal -> throw e
+            batch.size == 1 -> batch.map { it.copy(problem = e.message) }
+            else -> batch.flatMap { readBatch(listOf(it)) }
+        }
     }
 
     /** The account's login and display name, and its repos. */
@@ -80,7 +92,8 @@ class GitHub(private val post: (query: String) -> String) {
         return batch.mapIndexed { i, repo ->
             val r = reply.repos.getOrNull(i) ?: return@mapIndexed repo.copy(problem = "GitHub returned nothing for this repo")
             if (r.problem != null) return@mapIndexed repo.copy(problem = r.problem)
-            repo.copy(
+            val rest = r.branchesAfter?.let { restOfBranches(repo, it) }.orEmpty()
+            val read = repo.copy(
                 pushedAt = r.pushedAt ?: repo.pushedAt,
                 icon = r.icon,
                 defaultTip = r.defaultTip,
@@ -91,7 +104,36 @@ class GitHub(private val post: (query: String) -> String) {
                 openPrs = r.openPrs,
                 problem = null,
             )
+            read.copy(branches = read.branches + rest.map { it.copy(pr = read.prOf(it.name)) })
         }
+    }
+
+    /**
+     * [repo]'s branches from [after] on, a page at a time. One that can't be read ends them:
+     * the repo then says how many it doesn't know ([Repo.unread]).
+     */
+    private fun restOfBranches(repo: Repo, after: String): List<Branch> {
+        val branches = mutableListOf<Branch>()
+        var next: String? = after
+        for (page in 0 until MAX_BRANCH_PAGES) {
+            val from = next ?: break
+            val input = buildJsonObject {
+                put("slug", repo.slug)
+                put("url", repo.url)
+                put("default", repo.defaultBranch)
+                put("after", from)
+            }.toString()
+            val rest = try {
+                JSON.decodeFromString<Rest>(Native.rest(input, post(Native.restQuery(input))))
+            } catch (e: GitHubException) {
+                if (e.fatal) throw e
+                break
+            }
+            if (rest.error != null) break
+            branches += rest.branches
+            next = rest.after
+        }
+        return branches
     }
 
     /** Reads [repo] alone again, as a pull in its page asks; throws [GitHubException] when it can't. */
@@ -151,6 +193,8 @@ class GitHub(private val post: (query: String) -> String) {
         /** Open ends read from when scrolling asks for more. */
         const val MORE_ROOTS = 8
         const val MAX_REPO_PAGES = 10
+        /** Pages of branches read past a repo's newest, each up to 50 (`REST_BRANCHES`). */
+        const val MAX_BRANCH_PAGES = 10
         private val SLUG = Regex("^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
         private val JSON = Json { ignoreUnknownKeys = true }
 
@@ -195,6 +239,22 @@ class GitHub(private val post: (query: String) -> String) {
             val ends = LinkedHashSet<String>()
             for (c in commits.asReversed()) for (p in c.parents) if (p !in ids) ends += p
             return ends.toList()
+        }
+
+        /** The time of the newest of [commits] with a parent not read; null when all of them were. */
+        fun stopsAt(commits: List<Commit>): Long? {
+            val ids = commits.mapTo(HashSet()) { it.id }
+            return commits.filter { c -> c.parents.any { it !in ids } }.maxOfOrNull { it.time }
+        }
+
+        /**
+         * [repo] with its clone's whole [history] added to the commits GitHub gave, so commits the
+         * clone hasn't fetched yet, or can't fetch, still show.
+         */
+        fun withClone(repo: Repo, history: List<Commit>): Repo {
+            val cloned = history.mapTo(HashSet()) { it.id }
+            val newer = repo.commits.filter { it.id !in cloned }
+            return repo.copy(commits = if (newer.isEmpty()) history else Tree.order(newer + history))
         }
 
         /**
@@ -243,7 +303,8 @@ class GitHub(private val post: (query: String) -> String) {
                     in 200..299 -> text
                     401 -> throw GitHubException("GitHub didn't accept the token. Sign in again.", auth = true)
                     403 -> throw GitHubException("GitHub refused: ${messageOf(text) ?: "rate limit or missing access"}", fatal = true)
-                    else -> throw GitHubException("GitHub answered $code: ${messageOf(text) ?: "no details"}", fatal = true)
+                    // A server error is often one query too heavy for GitHub: the rest can still be read.
+                    else -> throw GitHubException("GitHub answered $code: ${messageOf(text) ?: "no details"}", fatal = code < 500)
                 }
             } catch (e: IOException) {
                 // No connection, or it dropped: the phone is offline rather than GitHub broken.
@@ -291,8 +352,13 @@ private class Read(
     val checks: String = Checks.NONE.name,
     val branches: List<Branch> = emptyList(),
     val branchCount: Int = 0,
+    val branchesAfter: String? = null,
     val openPrs: List<Pr> = emptyList(),
 )
+
+/** What the core read from a rest query's answer (`rest_json`). */
+@Serializable
+private class Rest(val error: String? = null, val branches: List<Branch> = emptyList(), val after: String? = null)
 
 /** What the core read from a more query's answer (`more_json`). */
 @Serializable

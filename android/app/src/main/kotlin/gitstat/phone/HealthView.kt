@@ -73,7 +73,7 @@ private fun PrsSection(h: RepoHealth, uri: UriHandler) {
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                 Chip(if (p.pr.draft) "Draft" else "Open", if (p.pr.draft) c.muted else c.green)
                 p.ahead?.let { Chip("+$it commit" + if (it == 1) "" else "s", c.amber) }
-                Text(p.pr.headBranch, color = c.muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(p.pr.from, color = c.muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
     }
@@ -86,7 +86,7 @@ private fun BranchesSection(repo: Repo, h: RepoHealth, uri: UriHandler) {
     val tones = mapOf(Fate.MERGED to c.purple, Fate.IN_REVIEW to c.green, Fate.HANGING to c.red)
     val total = h.fates.values.sumOf { it.size }
     if (total == 0) {
-        Text("Only ${repo.defaultBranch}", color = c.muted, fontSize = 13.sp)
+        Text(h.unreadWords() ?: "Only ${repo.defaultBranch}", color = c.muted, fontSize = 13.sp)
     } else {
         // The fates side by side in one bar, as on the PC.
         Canvas(Modifier.fillMaxWidth().height(8.dp).clip(RoundedCornerShape(4.dp))) {

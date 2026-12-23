@@ -39,7 +39,7 @@ fun RepoFacts(repo: Repo, login: String, compact: Boolean, modifier: Modifier = 
         if (!compact) FactsTitle(repo, login)
         Text(
             stateWords(repo).joinToString(" · "),
-            color = if (hanging.isNotEmpty() || repo.checksState == Checks.FAILING) c.red else c.green,
+            color = if (repo.checksState == Checks.FAILING) c.red else c.of(repo.health),
             fontSize = size,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
@@ -79,6 +79,7 @@ private fun stateWords(repo: Repo): List<String> {
         when {
             repo.problem != null -> "couldn't read"
             hanging.isNotEmpty() -> "${branchCount(hanging.size)} not merged"
+            repo.unread > 0 -> "${branchCount(repo.unread)} not read"
             else -> "all merged into ${repo.defaultBranch}"
         },
         when (repo.checksState) {

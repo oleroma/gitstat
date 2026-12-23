@@ -141,3 +141,29 @@ pub extern "system" fn Java_gitstat_core_Native_more<'a>(
         Ok(gitstat_core::phone_github::more_json(r, count))
     })
 }
+
+/// `Native.restQuery(input)`: the query reading more of a repo's branches.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_gitstat_core_Native_restQuery<'a>(
+    mut env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    input: JString<'a>,
+) -> jstring {
+    call(&mut env, input, gitstat_core::phone_github::rest_query)
+}
+
+/// `Native.rest(input, response)`: the branches read from GitHub's answer.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_gitstat_core_Native_rest<'a>(
+    mut env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    input: JString<'a>,
+    response: JString<'a>,
+) -> jstring {
+    let Ok(response) = env.get_string(&response).map(String::from) else {
+        return std::ptr::null_mut();
+    };
+    call_with(&mut env, input, |input| {
+        gitstat_core::phone_github::rest_json(input, &response)
+    })
+}

@@ -26,6 +26,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import gitstat.core.CommitDetail
 import gitstat.core.Repo
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -33,17 +35,18 @@ import java.time.format.DateTimeFormatter
 /** Commits' whole messages and sizes, read from GitHub once each, for their cards. */
 object Details {
     private val read = mutableStateMapOf<String, Result<CommitDetail>>()
-    private val asked = mutableSetOf<String>()
+    /** Held while a commit is read: another card of it waits, and reads it should the first be cancelled. */
+    private val reading = mutableMapOf<String, Mutex>()
 
     /** [id]'s detail once read: null while it is being read. */
     @Composable
     fun of(repo: Repo, id: String): Result<CommitDetail>? {
         val context = LocalContext.current
         LaunchedEffect(id) {
-            if (read[id]?.isSuccess != true && asked.add(id)) {
-                val r = Hub.commit(context, repo, id)
-                read[id] = r
-                if (r.isFailure) asked.remove(id)
+            val had = read[id]
+            if (had?.isSuccess == true) return@LaunchedEffect
+            reading.getOrPut(id) { Mutex() }.withLock {
+                if (read[id] === had) read[id] = Hub.commit(context, repo, id)
             }
         }
         return read[id]

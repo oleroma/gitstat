@@ -132,8 +132,9 @@ private fun WidgetBody(snap: Snapshot?, signedIn: Boolean, dark: Boolean, prefs:
             val summary = when {
                 !signedIn -> "Tap to sign in"
                 snap == null -> "Reading…"
-                snap.redCount == 0 -> "all merged"
-                else -> "${snap.redCount} not merged"
+                snap.redCount > 0 -> "${snap.redCount} not merged"
+                snap.unknownCount > 0 -> "${snap.unknownCount} not read"
+                else -> "all merged"
             }
             Text(summary, style = TextStyle(color = muted, fontSize = 15.sp))
         }
@@ -361,9 +362,8 @@ private fun RepoHeader(repo: Repo, dark: Boolean, back: androidx.glance.action.A
                     modifier = GlanceModifier.defaultWeight(),
                 )
                 Spacer(GlanceModifier.width(8.dp))
-                val unmerged = repo.branches.count { it.hanging }
                 Text(
-                    if (unmerged > 0) "$unmerged not merged" else "all merged",
+                    repo.standing,
                     style = TextStyle(color = muted, fontSize = 15.sp),
                     maxLines = 1,
                 )
