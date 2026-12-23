@@ -269,13 +269,14 @@ impl RepoGraph {
         self.bands.iter().filter(move |b| b.top == row)
     }
 
-    /// The row a strip rests on: HEAD's, or the newest without one.
+    /// The row a strip rests on: the newest, where the panel opens too, so
+    /// commits not pulled yet and other branches' come into view.
     pub fn home(&self) -> f32 {
-        self.head_row.unwrap_or(0) as f32
+        0.0
     }
 
     /// Where a strip that showed row `at` of `old` goes in this reload of
-    /// it, in rows: home if it was home, so it follows HEAD; else on the
+    /// it, in rows: home if it was home, so new commits show; else on the
     /// same commit, so new commits don't slide what was being looked at.
     pub fn carry_scroll(&self, old: &RepoGraph, at: f32) -> f32 {
         let last = self.commits.len().saturating_sub(1) as f32;
@@ -545,7 +546,7 @@ mod tests {
         let g = RepoGraph::load(&dir, None, 10).unwrap().unwrap();
         assert_eq!(g.commits[0].subject, "o");
         assert_eq!(g.head_row, Some(1));
-        assert_eq!(g.home(), 1.0);
+        assert_eq!(g.home(), 0.0);
 
         // Detached, HEAD is the commit checked out.
         run(&dir, &["checkout", "-q", "--detach", "main~1"]);
@@ -610,7 +611,7 @@ mod tests {
     }
 
     #[test]
-    fn scroll_holds_its_commit_or_follows_head() {
+    fn scroll_holds_its_commit_or_follows_the_newest() {
         let dir = temp_repo("repo-graph-scroll");
         let mut n = 0;
         for i in 0..6 {
@@ -619,19 +620,19 @@ mod tests {
         let g = RepoGraph::load(&dir, None, 10).unwrap().unwrap();
         commit(&dir, "c6", &mut n);
         let g2 = RepoGraph::load(&dir, Some(&g), 10).unwrap().unwrap();
-        // Home follows HEAD to the new commit.
+        // Home shows the new commit.
         assert_eq!(g2.carry_scroll(&g, 0.0), 0.0);
         // Scrolled away, the same commit stays in view, fraction and all.
         assert_eq!(g.commits[3].subject, "c2");
         assert_eq!(g2.carry_scroll(&g, 3.25), 4.25);
         assert_eq!(g2.commits[4].subject, "c2");
 
-        // A newer commit elsewhere puts HEAD below row 0; home follows it.
+        // A newer commit elsewhere puts HEAD below row 0; home shows it.
         run(&dir, &["checkout", "-q", "-b", "other"]);
         commit(&dir, "o", &mut n);
         run(&dir, &["checkout", "-q", "main"]);
         let g3 = RepoGraph::load(&dir, Some(&g2), 10).unwrap().unwrap();
-        assert_eq!(g3.carry_scroll(&g2, 0.0), 1.0);
+        assert_eq!(g3.carry_scroll(&g2, 0.0), 0.0);
         assert_eq!(g3.carry_scroll(&g2, 4.0), 5.0);
 
         // Rewritten away: the scroll stays where it was.

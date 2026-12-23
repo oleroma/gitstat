@@ -347,7 +347,8 @@ impl Timelines {
         (out, moving)
     }
 
-    /// The cards' commits' messages and line stats, asked for once.
+    /// The cards' commits' messages and line stats, asked for once. Only
+    /// for the ones on screen: each message is a git call.
     pub(in crate::timeline) fn want_cards(
         &mut self,
         path: &Path,
@@ -356,8 +357,8 @@ impl Timelines {
     ) {
         for &row in rows {
             self.request_message(path, row, cx);
-            self.request_stat(path, row, cx);
         }
+        self.want_stats(path, rows, cx);
     }
 }
 
@@ -752,7 +753,14 @@ impl Timelines {
                 )
             })
             .map_or(0.0, |id| self.focus_glow(&id, now));
-        let (wanter, want_path, want_rows) = (this.clone(), path.to_path_buf(), rows.to_vec());
+        // The picked commit's card and those a flip away; the lines around
+        // it show only their stats.
+        let near = |by: usize| {
+            let from = pick.saturating_sub(by);
+            rows[from.min(rows.len())..(pick + by + 1).min(rows.len())].to_vec()
+        };
+        let (wanted, lined) = (near(1), near(DECK_AROUND as usize + 1));
+        let (wanter, want_path) = (this.clone(), path.to_path_buf());
         let frame = card.map(|card| {
             div()
                 .id(ElementId::Name(format!("deck-frame-{lead}").into()))
@@ -789,7 +797,10 @@ impl Timelines {
             .child(
                 canvas(
                     move |_, _, cx| {
-                        wanter.update(cx, |t, cx| t.want_cards(&want_path, &want_rows, cx));
+                        wanter.update(cx, |t, cx| {
+                            t.want_cards(&want_path, &wanted, cx);
+                            t.want_stats(&want_path, &lined, cx);
+                        });
                     },
                     |_, _, _, _| {},
                 )
@@ -804,11 +815,10 @@ impl Timelines {
 /// A deck's heading: named by its slot, with how many commits it holds;
 /// one that opens says so.
 pub(super) fn deck_head(slot: Option<SlotRow>, n: usize, p: &Palette) -> gpui::Div {
-    let offset = local_offset();
     let opens = slot.filter(SlotRow::opens);
     let title = match slot {
         Some(r) => {
-            let (words, _, span) = slot_words(r.level, r.start, offset);
+            let (words, _, span) = slot_words(r.level, r.start, offset_at(r.start));
             if span.is_empty() {
                 words
             } else {

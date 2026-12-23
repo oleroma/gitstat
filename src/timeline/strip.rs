@@ -59,7 +59,7 @@ impl Timelines {
             None => 0.0,
             Some(g) => {
                 let width = t.chrono_width;
-                let max = scroll_max(g, width);
+                let max = scroll_max(g, width, dirty);
                 let at_end = slot.is_some_and(|s| s.scroll >= max - END_SLACK);
                 let first = g.commits.iter().map(|c| c.time).min();
                 let first_x = first.map(|f| scale.x(width, f as f64));
@@ -95,6 +95,8 @@ impl Timelines {
             .and_then(|g| t.strip_maxed(this, draw(g), &groups, cards_top));
         let wanted: Vec<usize> = groups
             .iter()
+            // Only the cards in view.
+            .filter(|g| g.left < width && g.left + chrono::CARD_W > 0.0)
             .filter_map(|g| g.rows.get(g.shown).copied())
             .collect();
         let picks: Picks = Arc::new(match &graph {
@@ -228,10 +230,10 @@ impl Timelines {
         let Draw { g, path, .. } = d;
         let lead = &self.maxed.as_ref().filter(|m| m.path == path)?.ids[0];
         let gr = groups.iter().find(|gr| {
+            // New commits may lead its stack since.
             gr.rows
-                .first()
-                .and_then(|&r| g.commits.get(r))
-                .is_some_and(|c| &c.id == lead)
+                .iter()
+                .any(|&r| g.commits.get(r).is_some_and(|c| &c.id == lead))
         })?;
         let view = self.maxed_view(this, d)?;
         Some(
@@ -413,6 +415,7 @@ impl StripPaint {
         path: PathBuf,
         wanted: Vec<usize>,
     ) -> AnyElement {
+        let within = self.within;
         canvas(
             // Only strips inside the list's scrolled viewport load.
             move |bounds, window, cx| {
@@ -421,7 +424,12 @@ impl StripPaint {
                         t.shown(&path, cx);
                         // The cards follow the strip as the panel's width
                         // changes; its title opens rows at that width too.
-                        t.chrono_width = f32::from(bounds.size.width);
+                        // Each window's strips are as wide as it is.
+                        let width = f32::from(bounds.size.width);
+                        match within {
+                            StripIn::Panel => t.chrono_width = width,
+                            StripIn::Float => t.float_width = width,
+                        }
                         if !wanted.is_empty() {
                             t.want_cards(&path, &wanted, cx);
                         }
@@ -697,7 +705,7 @@ fn strip_wheel(entity: Entity<Timelines>, path: PathBuf, within: StripIn) -> Whe
         };
         // The list would read a sideways delta as a vertical one.
         cx.stop_propagation();
-        entity.update(cx, |t, cx| t.scroll(&path, dx, all, cx));
+        entity.update(cx, |t, cx| t.scroll(&path, dx, all, within, cx));
     })
 }
 

@@ -2,6 +2,16 @@
 
 use super::*;
 
+/// Px into the past the ruler still counts as at its newest end.
+const HOME_SLACK: f64 = 1.0;
+
+/// What a ruler showed before the trees on it changed: its slots, and the
+/// time in the middle of its strip.
+pub(in crate::timeline) struct Before {
+    slots: Option<Arc<Slots>>,
+    mid: f64,
+}
+
 impl Timelines {
     /// How far `path`'s row is open into its chronology at `now`, and
     /// whether it is on its way.
@@ -45,12 +55,15 @@ impl Timelines {
     /// chronology, or every column of the table.
     pub(super) fn ruled(&self, a: Axis) -> Vec<(&PathBuf, &RepoGraph)> {
         let mut out: Vec<(&PathBuf, &RepoGraph)> = match a {
-            Axis::Panel => self
-                .chrono
-                .iter()
-                .filter(|(_, c)| c.open)
-                .filter_map(|(p, _)| Some((p, self.slots.get(p)?.graph.as_deref()?)))
-                .collect(),
+            Axis::Panel => {
+                // The last rows to close keep the ruler while they do.
+                let any = self.chrono.values().any(|c| c.open);
+                self.chrono
+                    .iter()
+                    .filter(|(p, c)| c.open || (!any && self.chrono_leaving.contains(p)))
+                    .filter_map(|(p, _)| Some((p, self.slots.get(p)?.graph.as_deref()?)))
+                    .collect()
+            }
             Axis::Table => self
                 .slots
                 .iter()
@@ -106,14 +119,13 @@ impl Timelines {
         {
             return s.clone();
         }
-        let offset = local_offset();
         let mut moments: Vec<f64> = rows
             .iter()
             .flat_map(|(_, g)| (0..g.commits.len()).map(|r| moment(g, r)))
             .collect();
         moments.sort_by(|a, b| b.total_cmp(a));
         let mut out = Vec::new();
-        self.stack_rows(a, level, &moments, 0, offset, &mut out);
+        self.stack_rows(a, level, &moments, 0, &mut out);
         // The rows holding commits, oldest first.
         let mut leaves: Vec<(f64, usize)> = out
             .iter()
@@ -191,8 +203,13 @@ impl Timelines {
         });
         match a {
             Axis::Panel => self.ruler_pivot = None,
-            Axis::Table => self.table_pivot = None,
+            Axis::Table => {
+                self.table_pivot = None;
+                // A commit opened in time would lie over the stacks.
+                self.close_all(MORPH, cx);
+            }
         }
+        self.maxed = None;
         self.chrono_more(a, cx);
         self.unhover();
         cx.notify();
@@ -233,12 +250,77 @@ impl Timelines {
         self.chrono.get(path).is_some_and(|c| c.open)
     }
 
-    /// The newest commit among the open rows.
-    pub(super) fn open_newest(&self) -> Option<i64> {
-        self.ruled(Axis::Panel)
+    /// The newest commit among the trees on axis `a`'s ruler.
+    fn newest_on(&self, a: Axis) -> Option<i64> {
+        self.ruled(a)
             .into_iter()
             .filter_map(|(_, g)| newest(g))
             .max()
+    }
+
+    /// What axis `a`'s ruler shows, before the trees on it change.
+    pub(in crate::timeline) fn before(&self, a: Axis) -> Before {
+        let (shown, _) = self.scale_on(a, Instant::now());
+        let right = self.length(a);
+        Before {
+            mid: shown.time(right, right / 2.0),
+            slots: shown.slots,
+        }
+    }
+
+    /// The trees on axis `a`'s ruler changed (a row opened or closed, or
+    /// new history came in): it goes on to them from what it showed
+    /// (`was`), gliding. At its newest end it follows the newest commit;
+    /// scrolled into the past, what is in the middle stays there.
+    pub(in crate::timeline) fn follow(&mut self, a: Axis, was: Before) {
+        let Some(top) = self.newest_on(a).map(|t| t as f64) else {
+            return;
+        };
+        let now = Instant::now();
+        let new = self.ruler_of(a).level.map(|l| self.slots_for(a, l));
+        let r = self.ruler_mut(a);
+        let pan = r.pan;
+        let home = r.pan <= HOME_SLACK;
+        if (top - r.anchor).abs() > 0.5 {
+            match (r.level, home) {
+                // Side by side nothing is placed by it.
+                (Some(_), _) => r.anchor = top,
+                (None, true) => {
+                    r.glide_from(now, MORPH);
+                    r.anchor = top;
+                }
+                (None, false) => r.anchor_at(top),
+            }
+        }
+        let shifting = r.shift.as_ref().is_some_and(|s| s.morph.shown(now).1);
+        if let (Some(old), Some(new)) = (was.slots, new)
+            && old != new
+            && !shifting
+        {
+            r.settle(now);
+            let from = r.pan;
+            if !home && let (Some(a), Some(b)) = (old.row_of(was.mid), new.row_of(was.mid)) {
+                r.pan += (new.place_of(b) as f64 - old.place_of(a) as f64) * r.slot as f64;
+            }
+            r.shift = Some(Shift {
+                from: Some(old),
+                pan: from,
+                morph: Chrono {
+                    open: true,
+                    from: 0.0,
+                    start: now,
+                    over: MORPH,
+                },
+            });
+        }
+        let (lo, hi) = self.pan_bounds(a);
+        let r = self.ruler_mut(a);
+        r.pan = r.pan.clamp(lo, hi);
+        let moved = r.pan - pan;
+        // A drag under way goes on from there.
+        if let (Axis::Panel, Some(press)) = (a, &mut self.chrono_press) {
+            press.pan += moved;
+        }
     }
 
     /// Opens `path`'s row into its chronology, or closes it. `width` is
@@ -251,6 +333,7 @@ impl Timelines {
     ) {
         let now = Instant::now();
         self.chrono_width = width;
+        let was = self.before(Axis::Panel);
         let was_alone = !self.chrono.values().any(|c| c.open);
         let open = !self.chrono_open(path);
         let from = self.chrono.get(path).map_or(0.0, |c| c.linear(now));
@@ -263,7 +346,14 @@ impl Timelines {
                 over: MORPH,
             },
         );
-        if open && was_alone {
+        if !open && !self.chrono.values().any(|c| c.open) {
+            self.chrono_leaving = vec![path.to_path_buf()];
+        }
+        if self.maxed.as_ref().is_some_and(|m| m.path == path) {
+            self.maxed = None;
+        }
+        // Opened again on its way shut, it goes back the way it came.
+        if open && was_alone && from <= 0.0 {
             // The first open row sets the ruler: its newest commits across
             // its strip, from its newest at the right end.
             if let Some(g) = self.slots.get(path).and_then(|s| s.graph.as_deref())
@@ -283,14 +373,14 @@ impl Timelines {
                     ..self.ruler.clone()
                 };
             }
-        } else if let Some(top) = self.open_newest() {
-            // The right end follows the newest open row's newest commit.
-            if (top as f64 - self.ruler.anchor).abs() > 0.5 {
-                self.ruler.glide_from(now, MORPH);
-                self.ruler.anchor = top as f64;
-            }
+            self.open_month(Axis::Panel, true);
+        } else {
+            self.open_month(Axis::Panel, false);
+            self.follow(Axis::Panel, was);
         }
-        self.chrono_more(Axis::Panel, cx);
+        if open {
+            self.chrono_more(Axis::Panel, cx);
+        }
         self.unhover();
         cx.notify();
     }
@@ -319,8 +409,13 @@ impl Timelines {
     pub(in crate::timeline) fn close_chrono(&mut self, over: Duration) -> bool {
         let now = Instant::now();
         let mut any = false;
+        if self.chrono.values().any(|c| c.open) {
+            self.maxed = None;
+            self.chrono_leaving.clear();
+        }
         for (p, c) in self.chrono.iter_mut().filter(|(_, c)| c.open) {
             self.chrono_parked.push(p.clone());
+            self.chrono_leaving.push(p.clone());
             c.from = c.linear(now);
             c.open = false;
             c.start = now;
@@ -587,10 +682,10 @@ impl Timelines {
         };
         for r in rows.iter().filter(|r| r.open != open) {
             let key = (r.level, r.start as i64);
-            if !stacks.remove(&key) {
+            if open {
                 stacks.insert(key);
-            }
-            if !open {
+            } else {
+                stacks.remove(&key);
                 stacks.retain(|&(l, t)| !((l as u8) < (level as u8) && holds(r, t as f64)));
             }
         }

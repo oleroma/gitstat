@@ -231,18 +231,18 @@ impl Timelines {
             })
             .chain(g.stashes_at(row).map(|s| s.name.clone()))
             .collect();
-        let stat = self.stats.get(&c.id).map_or_else(
-            || "…".to_string(),
-            |s| {
-                format!(
-                    "+{} −{} in {} file{}",
-                    s.added,
-                    s.removed,
-                    s.files,
-                    if s.files == 1 { "" } else { "s" }
-                )
-            },
-        );
+        let stat = match self.stats.get(&c.id) {
+            Some(s) => Some(format!(
+                "+{} −{} in {} file{}",
+                s.added,
+                s.removed,
+                s.files,
+                if s.files == 1 { "" } else { "s" }
+            )),
+            // No clone to read it from: it will never come.
+            None if crate::github::remote_slug(repo).is_some() => None,
+            None => Some("…".to_string()),
+        };
         let head = g.ctx.refs.is_head(&c.id);
         let what = match node.class {
             Class::Unpushed => "not pushed",
@@ -287,11 +287,11 @@ impl Timelines {
                     .child(format!("{} · {} ago", c.author, history::ago(now, c.time)))
                     .into_any_element(),
             );
-            out.push(
+            out.extend(stat.map(|stat| {
                 one(div().text_color(p.muted))
                     .child(stat)
-                    .into_any_element(),
-            );
+                    .into_any_element()
+            }));
             let mut parts = Vec::new();
             if head {
                 parts.push("HEAD".to_string());
@@ -351,7 +351,7 @@ impl Timelines {
                     .into_any_element(),
             );
         }
-        lines.extend([
+        lines.push(
             div()
                 .text_color(p.muted)
                 .child(format!(
@@ -361,8 +361,8 @@ impl Timelines {
                     history::utc(c.time)
                 ))
                 .into_any_element(),
-            div().text_color(p.muted).child(stat).into_any_element(),
-        ]);
+        );
+        lines.extend(stat.map(|stat| div().text_color(p.muted).child(stat).into_any_element()));
         if head || !what.is_empty() || !refs.is_empty() {
             let mut parts = Vec::new();
             if head {

@@ -34,13 +34,19 @@ impl Geometry {
     pub(super) fn new(g: &RepoGraph, dirty: bool, top: f32) -> Self {
         let rows = g.layout.nodes.len();
         let head = g.head_row.filter(|&r| r < rows);
+        let wip_lane = head.map_or(0, |h| g.layout.free_lane_above(h));
+        // The uncommitted changes' dot may need a lane past the tree's.
+        let lanes = match dirty {
+            true => g.layout.width.max(wip_lane + 1),
+            false => g.layout.width,
+        };
         Geometry {
             top,
             dirty,
             head,
             wip_pos: head.map_or(0.0, |h| h as f32),
-            wip_lane: head.map_or(0, |h| g.layout.free_lane_above(h)),
-            lanes: g.layout.width.clamp(1, LANES),
+            wip_lane,
+            lanes: lanes.clamp(1, LANES),
             tall: Arc::default(),
             time: None,
         }

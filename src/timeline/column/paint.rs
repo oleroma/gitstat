@@ -192,7 +192,11 @@ impl ColumnPaint {
                             Some(f) => f.iter().copied().filter(|r| rows.contains(r)).collect(),
                             None => rows.collect(),
                         };
-                        t.want_stats(&shown_path, &rows, cx);
+                        match &faces {
+                            // Their cards show their messages too.
+                            Some(_) => t.want_cards(&shown_path, &rows, cx),
+                            None => t.want_stats(&shown_path, &rows, cx),
+                        }
                     });
                 }
                 window.insert_hitbox(bounds, HitboxBehavior::Normal)

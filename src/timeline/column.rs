@@ -64,7 +64,7 @@ pub(super) const PAD: f32 = 14.0;
 /// Commits whose stats one git call reads.
 const STATS_BATCH: usize = 64;
 /// How long after a failed batch its line stats are asked for again.
-const STATS_RETRY: Duration = Duration::from_secs(10);
+pub(super) const STATS_RETRY: Duration = Duration::from_secs(10);
 
 /// A repo's column in pieces, for the scene: the words its header shows
 /// beside the name, and its elements.
@@ -175,7 +175,10 @@ impl Timelines {
         };
         let dirty = self.dirty_of(path, cx);
         let geo = self.geometry(path, &g, dirty, top, Instant::now());
-        let rows = geo.pos_at(geo.start(top) + dy) - top;
+        // Up past its own first row, for columns scrolled together: they
+        // may be further down than this one goes.
+        let y = geo.start(top) + dy;
+        let rows = geo.pos_at(y) - top + y.min(0.0) / ROW;
         self.scroll_column(path, rows, by, cx);
     }
 
@@ -295,7 +298,7 @@ impl Timelines {
     }
 
     /// Reads the line stats of the rows in view that haven't been read.
-    fn want_stats(&mut self, path: &Path, rows: &[usize], cx: &mut Context<Self>) {
+    pub(super) fn want_stats(&mut self, path: &Path, rows: &[usize], cx: &mut Context<Self>) {
         // No clone to ask git; GitHub's line counts aren't read.
         if crate::github::remote_slug(path).is_some() {
             return;

@@ -240,9 +240,11 @@ pub(super) fn paint_strip(
 
 /// How far back a strip `width` px wide scrolls: until its oldest
 /// commit is at its left end, once its whole history is read; until then
-/// on, for more to load.
-pub(super) fn scroll_max(g: &RepoGraph, width: f32) -> f32 {
-    let full = ((g.commits.len() as f32 - 1.0) * STEP).max(0.0);
+/// on, for more to load. Uncommitted changes (`dirty`) take a step of
+/// their own.
+pub(super) fn scroll_max(g: &RepoGraph, width: f32, dirty: bool) -> f32 {
+    let wip = if dirty { STEP } else { 0.0 };
+    let full = ((g.commits.len() as f32 - 1.0) * STEP + wip).max(0.0);
     if g.end {
         (full - (width - 2.0 * PAD).max(0.0)).max(0.0)
     } else {

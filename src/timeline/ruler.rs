@@ -57,6 +57,7 @@ pub(super) fn chrono_ruler(
             colors.ruler.opacity(0.10 * t),
         ));
     }
+    let (from, to) = (scale.time(strip, 0.0), scale.time(strip, strip));
     let r = RulerSpan {
         s,
         left,
@@ -66,10 +67,10 @@ pub(super) fn chrono_ruler(
         k,
         strip,
         scale,
-        offset: local_offset(),
+        offset: chrono::offset_at((from + to) / 2.0),
         unit: chrono::unit(scale.spp, 64.0),
-        from: scale.time(strip, 0.0),
-        to: scale.time(strip, strip),
+        from,
+        to,
     };
     let clip = Bounds::new(bounds.origin, size(px(strip), px(h)));
     window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
@@ -305,8 +306,7 @@ impl RulerSpan<'_> {
             colors.ruler.opacity(0.2 * t),
             None,
         );
-        let count = m.times.partition_point(|&c| (c as f64) <= self.to)
-            - m.times.partition_point(|&c| (c as f64) < self.from);
+        let count = commits_in_view(&m.times, self.scale, self.from, self.to);
         let commits = format!("{count} commit{}", if count == 1 { "" } else { "s" });
         let line = if m.side {
             commits
@@ -327,6 +327,21 @@ impl RulerSpan<'_> {
             Align::Left,
         );
     }
+}
+
+/// How many of the commits made at `times` (sorted) a ruler showing `from`
+/// to `to` holds. Side by side those are where its slots at both ends
+/// start, and the newest one's commits are in view too.
+fn commits_in_view(times: &[i64], scale: &chrono::Scale, from: f64, to: f64) -> usize {
+    let first = times.partition_point(|&c| (c as f64) < from);
+    let last = match scale.slots.as_deref() {
+        None => times.partition_point(|&c| (c as f64) <= to),
+        Some(slots) => match slots.starts.get(slots.index(to) + 1) {
+            Some(&next) => times.partition_point(|&c| (c as f64) < next),
+            None => times.len(),
+        },
+    };
+    last.saturating_sub(first)
 }
 
 /// Buttons joined into one control, `words` each and whether it is on:
@@ -387,7 +402,6 @@ impl RulerSpan<'_> {
         use crate::scene::text::{Align, Look, paint, width};
         let s = window.scale_factor();
         let dev = |v: f32| (v * s).round() as i32;
-        let offset = local_offset();
         let half = chrono::SLOT / 2.0;
         let lane = |d: f32| top + (chrono::LANE_TOP + d * chrono::LANE) * k;
         let ground = if lit {
@@ -475,9 +489,10 @@ impl RulerSpan<'_> {
                 );
             }
             // Its name at its left end, held in view while any of it is.
-            let mut text = chrono::slot_words(r.level, r.start, offset).0;
-            let top_start = slots.level.start(r.start, offset);
-            let (_, key, span) = chrono::slot_words(slots.level, top_start, offset);
+            let mut text = chrono::slot_words(r.level, r.start, chrono::offset_at(r.start)).0;
+            let top_start = chrono::start_of(slots.level, r.start);
+            let (_, key, span) =
+                chrono::slot_words(slots.level, top_start, chrono::offset_at(top_start));
             if r.depth == 0 && !r.open && !span.is_empty() && (spans.insert(key) || a < left + 4.0)
             {
                 text = format!("{text} {span}");
