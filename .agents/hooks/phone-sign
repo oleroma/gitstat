@@ -5,19 +5,27 @@
 # takes for an update. The lineage beside it, signed by the old key, hands over to the private
 # one: a phone (Android 9 and later) that has installed a build signed with both takes updates
 # signed with the private key alone. Without a lineage the APK stays as Gradle signed it.
-# With one, a build without the private key stops: no phone could install it.
-#   GITSTAT_PHONE_KEYSTORE           the private keystore's path, outside the repo
-#   GITSTAT_PHONE_KEYSTORE_PASSWORD  its password
+# With one, a build without the private key stops: no phone that has it could install it.
+# The key comes from ANDROID_KEYSTORE, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS and
+# ANDROID_KEY_PASSWORD, as in the other Android repos: set by fallback.yml from the repo's
+# secrets, or by ~/.android-keys/gitstat.env on the PC.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 apk="${1:?Which APK?}"
 lineage=android/app/gitstat-phone.lineage
 if [ ! -f "$lineage" ]; then exit 0; fi
-: "${GITSTAT_PHONE_KEYSTORE:?The phone app needs its private signing key: set it to the path of the keystore tools/phone-key made}"
-: "${GITSTAT_PHONE_KEYSTORE_PASSWORD:?Set it to the private keystore\'s password}"
+if [ -z "${ANDROID_KEYSTORE:-}" ] && [ -f "$HOME/.android-keys/gitstat.env" ]; then
+  { set +x; } 2>/dev/null
+  . "$HOME/.android-keys/gitstat.env"
+fi
+if [ -z "${ANDROID_KEYSTORE:-}" ] || [ ! -s "$ANDROID_KEYSTORE" ]; then
+  echo "No signing key: put it in ~/.android-keys/gitstat.jks and gitstat.env (made once by tools/phone-key), or in CI in the repo's ANDROID_KEY* secrets." >&2
+  exit 1
+fi
 
 # Rotation starts at Android 9 (SDK 28), the first that knows it; left out, newer tools start at 13.
 "$(bash tools/phone-key --apksigner)" sign \
   --ks android/app/gitstat-phone.keystore --ks-key-alias gitstat --ks-pass pass:gitstat-phone \
-  --next-signer --ks "$GITSTAT_PHONE_KEYSTORE" --ks-pass env:GITSTAT_PHONE_KEYSTORE_PASSWORD \
+  --next-signer --ks "$ANDROID_KEYSTORE" --ks-key-alias "$ANDROID_KEY_ALIAS" \
+  --ks-pass env:ANDROID_KEYSTORE_PASSWORD --key-pass env:ANDROID_KEY_PASSWORD \
   --lineage "$lineage" --rotation-min-sdk-version 28 "$apk"

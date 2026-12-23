@@ -51,8 +51,19 @@ jobs:
       - name: Build
         if: ${{ !inputs.checks }}
         id: build
+        env:
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -o pipefail
+          # The phone app's private signing key (.agents/hooks/phone-sign).
+          if [ -n "$ANDROID_KEYSTORE_B64" ]; then
+            export ANDROID_KEYSTORE="$RUNNER_TEMP/signing.jks"
+            printf '%s' "$ANDROID_KEYSTORE_B64" | base64 -d >"$ANDROID_KEYSTORE"
+          fi
+          unset ANDROID_KEYSTORE_B64
           bash .agents/hooks/build | tee "$RUNNER_TEMP/build.out"
           # Every build file goes on the pre-release (such as gitstat.exe and the phone APK); they share one version.
           tr -d '\r' <"$RUNNER_TEMP/build.out" | sed -n 's/^build-file: \([^ ]*\) .*/\1/p' >"$RUNNER_TEMP/build-files"
