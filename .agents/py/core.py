@@ -23,6 +23,8 @@ import traceback
 from datetime import datetime, timezone
 from pathlib import Path, PurePath
 
+import releases
+
 WINDOWS = os.name == "nt"
 CREATE_NEW_CONSOLE = 0x00000010
 CREATE_NO_WINDOW = 0x08000000
@@ -65,12 +67,15 @@ NEXT_STEPS = {
     ("agent-merge", "needs-testing"): "Ask Olex with a decision card: build and test again (recommended), or merge now. Build: step 3, and agent-merge again once he says it works. Merge now: agent-merge --unbuilt.",
     ("agent-merge", "not-built"): "Ask Olex with a decision card: build and check first (recommended), or merge now. Build: step 3. Merge now, or he already said so: agent-merge --unbuilt.",
     ("agent-merge", "needs-checks"): "Ask Olex with a decision card: run the full checks first (recommended), or merge now. Checks: agent-check auto <branch> --pc-online|--pc-offline (or pc, ci where Olex said so), then agent-merge again. Merge now, or he already said so: agent-merge --unbuilt.",
+    ("agent-merge", "not-released"): "Tell Olex it can merge once modules releases the engine, stop. --unbuilt doesn't change this.",
     ("agent-merge", "stuck"): "Show Olex the files, ask what to do, stop.",
     ("*", "stuck"): "Tell Olex what keeps failing, stop.",
     ("*", "no-build"): "Nothing to build or publish in a library repo: run the full checks (agent-check) instead.",
     ("*", "local-only"): "Nothing was published. A release is made only when Olex asks, the repo's own way.",
     ("agent-build", "step-missing"): "Tell Olex which step has to run first.",
     ("agent-light", "done"): "Tell Olex in one line which mode the PC builds in now.",
+    ("agent-on-the-go", "done"): "Tell Olex in one line whether on the go is on.",
+    ("*", "use-ci"): "Run the command above yourself, not in the PC session.",
     ("*", "use-pc"): "Hand the feature's PC session the command above (.agents/docs/pc.md).",
     ("*", "pc-offline"): "Tell Olex the PC is offline and wait for it. Run it with ci instead only when he says so.",
 }
@@ -182,6 +187,7 @@ class Ctx:
         self.root = Path(os.environ.get("PIPE_ROOT") or self.repo.parent)
         self.lock_file = self.root / ".build-lock"
         self.light_file = self.root / ".build-light"
+        self.on_the_go_file = self.root / ".on-the-go"
         self.bash = os.environ.get("PIPE_BASH") or shutil.which("bash") or "bash"
         # The id this run writes into the build lock: the bash shim's PID under Git Bash, so old
         # bash pipelines in other repos see the lock holder alive while this run lasts.
@@ -415,7 +421,8 @@ class Ctx:
             opened = True
         if not inherited or "command" not in self.record:
             # What Pipe's "Run again" runs: the script and the arguments this run started with.
-            self.record["command"] = [self.script, *sys.argv[2:]]
+            # Not --anyway: a run Olex starts in Pipe goes on without it.
+            self.record["command"] = [self.script, *(a for a in sys.argv[2:] if a != "--anyway")]
             self.record["launch"] = os.environ.get("PIPE_LAUNCH_ID", "")
         self.record.update({
             "kind": kind, "pid": os.getpid(), "state": "running", "branch": self.branch or self.record.get("branch", ""),
@@ -699,6 +706,16 @@ class Ctx:
             return self.run([self.bash, "-c", f"kill -0 {pid}"], log_output=False).ok
         return pid_alive(pid)
 
+    def drop_dead_lock(self):
+        """Removes the build lock when the run that holds it is gone. True if it removed one."""
+        owner = self.lock_owner()
+        pid = owner.split(" ")[0]
+        if not pid.isdigit() or self.lock_holder_alive(int(pid)):
+            return False
+        if self.lock_owner() == owner:
+            self.lock_file.unlink(missing_ok=True)
+        return True
+
     def take_lock(self, what):
         """Waits its turn for the build lock (D:\\dev\\.build-lock, "<PID> <repo> <branch>") and takes
         it. Waiting runs line up first come, first served: each holds a ticket in
@@ -733,12 +750,9 @@ class Ctx:
                     break
                 except FileExistsError:
                     pass
-            owner = self.lock_owner()
-            pid = owner.split(" ")[0] if owner else ""
-            if pid.isdigit() and not self.lock_holder_alive(int(pid)):
-                if self.lock_owner() == owner:
-                    self.lock_file.unlink(missing_ok=True)
+            if self.drop_dead_lock():
                 continue
+            owner = self.lock_owner()
             building = owner.split(" ", 1)[1] if " " in owner else owner
             ahead = place - 1
             now_shown = f"{building}|{ahead}"
@@ -818,7 +832,10 @@ class Ctx:
             self.gh("pr", "ready", n, "-R", self.slug)
 
     def build_tags(self):
-        """[(n, sha)] of every build/<n> tag on GitHub, newest first."""
+        """[(n, sha)] of every build/<n> tag on GitHub, newest first. A repo whose PC builds stay on the PC
+        has no tags: its CI builds are drafts."""
+        if self.local_builds():
+            return sorted(((n, d["target_commitish"]) for n, d in self.drafts().items()), reverse=True)
         out = self.git("ls-remote", "--tags", "origin", "refs/tags/build/*", check=False)
         tags = []
         for line in out.splitlines():
@@ -839,7 +856,14 @@ class Ctx:
                 return str(n)
         return ""
 
+    def drafts(self):
+        """{n: release} of the draft releases named build/<n>. GitHub shows drafts only to who can push."""
+        rels = self.api(f"repos/{self.slug}/releases?per_page=100")
+        return releases.draft_builds(rels if isinstance(rels, list) else [])
+
     def release(self, n):
+        if self.local_builds():
+            return self.drafts().get(int(n))
         return self.api(f"repos/{self.slug}/releases/tags/build/{n}")
 
     def published_build(self, sha):
@@ -870,9 +894,13 @@ class Ctx:
                 return sha
         return ""
 
+    def build_url(self, n, rel):
+        """The page of build <n>. A draft has no tag, so GitHub gives its page another address."""
+        return rel["html_url"] if rel.get("draft") else self.url(f"/releases/tag/build/{n}")
+
     def release_lines(self, n):
         rel = self.release(n) or {}
-        lines = [f"Published build {rel.get('name', n)}: {self.url(f'/releases/tag/build/{n}')}"]
+        lines = [f"Published build {rel.get('name', n)}: {self.build_url(n, rel)}"]
         for a in rel.get("assets", []):
             lines.append(f"{a['name']}: direct download link {a['browser_download_url']}")
         return lines
@@ -1025,7 +1053,7 @@ class Ctx:
 
     def local_builds(self):
         """True if the repo's PC builds stay on the PC (.agents/hooks/local-builds on origin/main): no tag
-        or pre-release, so GitHub knows nothing of such a build. Its CI builds are published."""
+        or pre-release, so GitHub knows nothing of such a build. Its CI builds are draft releases, without tags."""
         if self._local_builds is None:
             self.git("fetch", "-q", "origin", "main", check=False)
             self._local_builds = self.git_ok("cat-file", "-e", "origin/main:.agents/hooks/local-builds")
@@ -1045,6 +1073,14 @@ class Ctx:
             cmd = f"bash .agents/{self.script} pc" + (f" {branch}" if branch else "")
             raise Finish("use-pc", f'This runs on the PC: hand the PC session "{cmd}".')
         raise Finish("pc-offline", "The PC is offline, so nothing ran.")
+
+    def stop_on_the_go(self, command, *lines):
+        """Ends a PC run with use-ci while on the go is on (agent-on-the-go): the PC is on battery and only
+        installs. <command> is the same run in CI. What Olex starts himself in Pipe goes on, and so does
+        a part of a run that already started: the branch's own scripts, or the build inside a publish."""
+        started = any(os.environ.get(v) for v in ("PIPE_APP", "PIPE_LOCKED", "PIPE_PART_OF_RUN"))
+        if self.on_the_go_file.exists() and not started:
+            raise Finish("use-ci", f'On the go is on, so the PC only installs. Run it in CI: "bash .agents/{command}".', *lines)
 
     # CI builds
 
@@ -1115,7 +1151,7 @@ class Ctx:
             published[0] = True
             n = self.newest_build_tag(sha)
             if n:
-                self.status(f"📦 Build {n} published: [build {n}]({self.url(f'/releases/tag/build/{n}')})")
+                self.status(f"📦 Build {n} published: [build {n}]({self.build_url(n, self.release(n) or {})})")
                 for line in self.release_lines(n):
                     self.out(line)
 

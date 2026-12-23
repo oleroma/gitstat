@@ -19,6 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import branch  # noqa: E402
 import build  # noqa: E402
+import check  # noqa: E402
 import core  # noqa: E402
 import info  # noqa: E402
 import install  # noqa: E402
@@ -200,6 +201,29 @@ class Prune(RepoCase):
         self.assertEqual(self.deleted(builds), [5, 4])
         self.assertEqual(self.deleted(builds, unread="refs/pull/1/head"), [])
 
+    def test_the_last_3_drafts_and_real_releases_stay(self):
+        self.git("switch", "-q", "-c", "feature")
+        shas = [self.commit("app.txt", t) for t in ("a", "b", "c", "d", "e")]
+        rels = [{"tag_name": f"build/{n}", "draft": True, "id": n, "target_commitish": sha, "assets": [1]}
+                for n, sha in enumerate(shas, 1)]
+        rels += [{"tag_name": tag, "draft": draft, "id": 9, "target_commitish": "main", "assets": [1]}
+                 for tag, draft in (("gripv-v0.1.0", False), ("gripv-v0.2.0", True))]
+        gone = []
+
+        def api(path, method=None, **_):
+            if method == "DELETE":
+                gone.append(path)
+            if "/pulls" in path:
+                return [pr(1, "feature", shas[-1])]
+            return rels if path.endswith("page=1") else []
+
+        real = releases.sh
+        with mock.patch.multiple(releases, REPO=self.repo, api=api, build_tags=lambda: [],
+                                 sh=lambda *a, **k: (0, "") if a[:2] == ("git", "fetch") else real(*a, **k)), \
+                contextlib.redirect_stdout(io.StringIO()):
+            releases.prune_releases([])
+        self.assertEqual([p.rsplit("/", 1)[1] for p in gone if "/releases/" in p], ["2", "1"])
+
 
 class UpdateLatest(RepoCase):
     def test_builds_it_cant_read_leave_latest_alone(self):
@@ -298,7 +322,76 @@ class Auto(RepoCase):
         self.assertIn("agent-build pc feature --replace --force", self.ends("use-pc", b.run).lines[0])
 
 
+class OnTheGo(RepoCase):
+    """While on the go is on, the PC takes no build, check or publish from an agent."""
+
+    def setUp(self):
+        super().setUp()
+        self.commit(".agents/hooks/build", "exit 1\n")
+        self.git("push", "-q", "origin", "main")
+        self.git("push", "-q", "origin", "main:feature")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.ends("done", lambda: publish.on_the_go(self.ctx("agent-on-the-go"), ["on"]))
+
+    def build(self, *args):
+        return build.Build(self.ctx("agent-build"), ["pc", "feature", *args])
+
+    def goes_on(self, run):
+        """The run gets past the switch, to where it would check out the branch."""
+        with mock.patch.object(core.Ctx, "checkout_branch", side_effect=core.Finish("got-past")), \
+                mock.patch.object(core.Ctx, "open_window"), mock.patch.dict(os.environ):
+            self.ends("got-past", run)
+
+    def test_a_build_goes_to_ci_with_its_flags(self):
+        end = self.ends("use-ci", self.build("--replace").run)
+        self.assertIn('"bash .agents/agent-build ci feature --replace"', end.lines[0])
+        self.assertIn("agent-install", end.lines[1])
+
+    def test_a_build_with_nothing_to_install_doesnt_ask_for_it(self):
+        self.commit(".agents/hooks/local-builds", "")
+        self.commit(".agents/hooks/build-steps", "stls STLs\nzips Zips\n")
+        self.git("push", "-q", "origin", "main")
+        end = self.ends("use-ci", self.build("--step", "stls").run)
+        self.assertIn('"bash .agents/agent-build ci feature"', end.lines[0])
+        self.assertNotIn("agent-install", " ".join(end.lines))
+
+    def test_checks_and_publishing_go_to_ci(self):
+        end = self.ends("use-ci", lambda: check.run(self.ctx("agent-check"), ["pc", "feature"]))
+        self.assertIn("agent-check ci feature", end.lines[0])
+        end = self.ends("use-ci", lambda: publish.publish(self.ctx("agent-publish"), ["pc"]))
+        self.assertIn("agent-publish ci", end.lines[0])
+
+    def test_olex_can_still_run_on_the_pc(self):
+        self.goes_on(self.build("--anyway").run)
+        self.goes_on(lambda: check.run(self.ctx("agent-check"), ["pc", "feature", "--anyway"]))
+        with mock.patch.dict(os.environ, {"PIPE_APP": "1"}):
+            self.goes_on(self.build().run)
+
+    def test_a_run_that_already_started_goes_on(self):
+        for var in ("PIPE_LOCKED", "PIPE_PART_OF_RUN"):
+            with mock.patch.dict(os.environ, {var: "1"}):
+                self.goes_on(self.build().run)
+
+    def test_off_builds_on_the_pc_again(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.ends("done", lambda: publish.on_the_go(self.ctx("agent-on-the-go"), ["off"]))
+        self.goes_on(self.build().run)
+
+
 class Install(RepoCase):
+    def test_a_lock_of_a_dead_run_doesnt_keep_the_branch_from_being_checked_out(self):
+        for alive, checked_out in ((True, []), (False, ["feature"])):
+            c = self.ctx("agent-install")
+            c.api = lambda path, **_: [pr(1, "feature", state="open", base={"ref": "main"})]
+            c.lock_holder_alive = lambda pid, alive=alive: alive
+            got = []
+            c.checkout_pushed = lambda branch, got=got: got.append(branch) or True
+            c.git_ok = lambda *a, **_: True
+            c.lock_file.write_text("284 oryx main\n")
+            install.Install(c, []).show_branch("abc")
+            self.assertEqual(got, checked_out)
+            self.assertEqual(c.lock_file.exists(), alive)
+
     def test_a_target_that_isnt_installed_leaves_the_hook_out(self):
         self.commit(".agents/hooks/install", "exit 1\n")
         folder = self.repo / "build" / "builds" / "0.1.7-abc1234"
@@ -573,6 +666,14 @@ class ReportPr(RepoCase):
         self.assertEqual(posted, ["repos/olex/app/issues/7/comments"])
 
 
+class CiMain(RepoCase):
+    def test_where_ci_builds_are_published_main_goes_through_publish(self):
+        self.commit(".agents/hooks/build", "")
+        c = self.ctx("agent-build")
+        c.run_fallback = lambda: self.fail("started CI")
+        self.assertIn("agent-publish ci", self.ends("failed", build.Build(c, ["ci", "main"]).run).lines[0])
+
+
 class LocalBuilds(RepoCase):
     """A repo with .agents/hooks/local-builds on main: its PC builds put nothing on GitHub."""
 
@@ -620,8 +721,21 @@ class LocalBuilds(RepoCase):
         for name in ("0.1.9-abc1234", "0.1.12-def5678", "odd"):
             (self.repo / "build" / "builds" / name).mkdir(parents=True)
         self.assertEqual(build.Build(self.ctx("agent-build"), ["pc"]).local_number(), 13)
-        self.git("push", "-q", "origin", "HEAD:refs/tags/build/20")
-        self.assertEqual(build.Build(self.ctx("agent-build"), ["pc"]).local_number(), 21)
+        c = self.ctx("agent-build")
+        c.api = lambda path, **_: [self.draft(20)]
+        self.assertEqual(build.Build(c, ["pc"]).local_number(), 21)
+
+    def draft(self, n, name="build/{}"):
+        return {"tag_name": name.format(n), "name": f"0.1.{n}", "draft": True, "target_commitish": f"{n:040}",
+                "html_url": f"https://github.com/olex/app/releases/tag/untagged-{n}",
+                "assets": [{"name": "a.zip", "browser_download_url": "https://github.com/a.zip"}]}
+
+    def test_a_ci_build_is_found_as_a_draft(self):
+        c = self.ctx("agent-build")
+        c.api = lambda path, **_: [self.draft(4), self.draft(5), self.draft(7, "gripv-v0.{}.0")]
+        self.assertEqual(c.newest_build_tag(f"{5:040}"), "5")
+        self.assertEqual(c.newest_build_tag(f"{7:040}"), "")
+        self.assertIn("releases/tag/untagged-5", c.release_lines("5")[0])
 
     def test_it_still_stops_over_another_features_build(self):
         (self.repo / "build" / "builds").mkdir(parents=True)
@@ -644,9 +758,21 @@ class LocalBuilds(RepoCase):
         self.assertEqual(c.pick_mode("feature", "--pc-offline", "checks"), "ci")
         self.ends("local-only", lambda: publish.publish(self.ctx("agent-publish"), ["pc"]))
 
+    def test_ci_builds_main_as_it_is_on_github(self):
+        main = self.git("rev-parse", "origin/main")
+        c = self.ctx("agent-build")
+        c.api = lambda path, **_: [{**self.draft(8), "target_commitish": main}]
+        ran = []
+        c.run_fallback = lambda: ran.append((c.branch, c.git("rev-parse", c.head))) or (True, 1, "the run")
+        end = self.ends("done", build.Build(c, ["ci", "main"]).run)
+        self.assertEqual(ran, [("main", main)])
+        self.assertIn("releases/tag/untagged-8", "\n".join(end.lines))
+        self.assertNotIn("merge", "\n".join(end.lines))
+
     def merge(self, *args, checked=True):
         c = self.ctx("agent-merge")
         c.checked = lambda sha: checked
+        c.own_prs = lambda: []
         m = branch.Merge(c, list(args))
         m.merge_into_main = lambda: core.die("reached the merge")
         return m
@@ -665,7 +791,9 @@ class MergeUnbuilt(RepoCase):
     def merge(self, file):
         self.git("switch", "-q", "-c", "feature")
         self.commit(file, "new")
-        m = branch.Merge(self.ctx("agent-merge"), ["--unbuilt"])
+        c = self.ctx("agent-merge")
+        c.own_prs = lambda: []
+        m = branch.Merge(c, ["--unbuilt"])
         m.merge_into_main = lambda: core.die("reached the merge")
         self.ends("failed", m.run)
         return m.unbuilt
@@ -685,6 +813,7 @@ class MergeUnbuilt(RepoCase):
         c = self.ctx("agent-merge")
         c.published_build = lambda sha: True
         c.checked = lambda sha: checked
+        c.own_prs = lambda: []
         m = branch.Merge(c, list(args))
         m.merge_into_main = lambda: core.die("reached the merge")
         return m
@@ -711,6 +840,19 @@ class MergeUnbuilt(RepoCase):
         self.ends("failed", m.run)
         self.assertEqual((m.unbuilt, m.unchecked), (False, False))
         self.assertIn("without a build", m.build_line())
+
+    def test_an_engine_that_isnt_released_never_merges(self):
+        m = self.built("--unbuilt", checked=True)
+        m.c.repo_settings = lambda: {"merge": "free"}
+        for title in ("TEST, don't merge: engine 12", "TEST: engine", "TEST"):
+            m.c.own_prs = lambda: [pr(7, "feature", title=title)]
+            self.ends("not-released", m.run)
+        m.c.own_prs = lambda: None
+        self.assertIn("GitHub didn't answer", self.ends("failed", m.run).lines[0])
+        for prs in ([pr(7, "feature", title="Test the pad")], [pr(7, "feature", title="Testing")],
+                    [pr(7, "feature", title="TESTING")], [pr(8, "engine-test", title="TEST"), pr(7, "feature", title="Pad")]):
+            m.c.own_prs = lambda: prs
+            self.assertIn("reached the merge", self.ends("failed", m.run).lines[0])
 
     def test_the_merge_setting_is_kept_and_described(self):
         self.assertEqual(repo_settings.clean({"merge": "free"}), {"merge": "free"})
