@@ -12,7 +12,7 @@
 //! elements, the slots, laid out at the device px the layout gives them
 //! and painted between the picture's fills and its words.
 
-use super::panel_scene::{centred, count_words, hit, measure, put, width};
+use super::panel_scene::{BUTTON_RADIUS, centred, count_words, hit, measure, put, width};
 use super::{
     Cell, Mode, Palette, StatusView, cell_of, filter_key, prs_block, refresh, repo_row, rim,
     rim_width, section_color, section_text, section_tint, spine, status_color, table_cells,
@@ -21,9 +21,10 @@ use super::{
 use crate::config::Section;
 use crate::git::RepoStatus;
 use crate::layout::Rect;
+use crate::motion::{self, Glow, LitLook, Rolling, Washes};
 use crate::scene::paint;
 use crate::scene::panel::{HEADLINE as GLYPH, SMALL, TINY};
-use crate::scene::parts::{Key, Part, Picture, Sheet, What};
+use crate::scene::parts::{Key, Part, Picture, Sheet, What, lerp_color};
 use crate::scene::text::{Look, text};
 use crate::scene::window::{
     self as place, CellSpec, HEAD_ICON, HEAD_LINE, HEAD_NAME, HEADLINE, HeadSpec,
@@ -34,10 +35,12 @@ use gpui::{
     AnyElement, App, Bounds, ContentMask, Context, DispatchPhase, Element, ElementId,
     GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId, IntoElement, LayoutId,
     MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, ParentElement,
-    Pixels, ScrollHandle, ScrollWheelEvent, SharedString, Style, Styled, Window, WindowControlArea,
-    div, point, prelude::*, px, relative,
+    Pixels, ScrollWheelEvent, SharedString, Style, Styled, Window, WindowControlArea, div, point,
+    prelude::*, px, relative,
 };
+use std::cell::RefCell;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 
 /// The title bar's glyphs' size, logical px, as Windows 11 draws them.
@@ -47,6 +50,10 @@ const CAPTION_GLYPH: f32 = 10.0;
 const TOP_GRIP: f32 = 4.0;
 /// The close button under the mouse.
 const CLOSE_HOVER: u32 = 0xc42b1c;
+const CLOSE_PRESS: u32 = 0xa32317;
+
+/// The title bar's buttons with the mouse off them all.
+pub(super) const UNLIT: [(f32, f32); 3] = [(0.0, 0.0); 3];
 /// The radius Windows 11 rounds a window's corners with, logical px.
 const RADIUS: f32 = 8.0;
 
@@ -95,9 +102,20 @@ struct ColumnPart {
     lines: Option<Vec<f32>>,
     title: Option<AnyElement>,
     glance: Option<AnyElement>,
+    /// None in a flip while it doesn't show.
     body: Option<AnyElement>,
     /// How far its body is laid out in time, 0 to 1.
     time: f32,
+}
+
+/// The big window as a flip draws it, in the panel's window.
+#[derive(Clone, Copy)]
+pub(super) struct Staged {
+    /// Where its window is, device px in the panel's.
+    pub rect: Rect,
+    pub maximized: bool,
+    /// What only it shows is drawn.
+    pub shows: bool,
 }
 
 /// The big window as one element, as big as its window; or, in a flip,
@@ -126,7 +144,9 @@ pub(super) struct WindowScene {
     body: Option<AnyElement>,
     prs: Option<AnyElement>,
     footer: Option<AnyElement>,
-    scroll: ScrollHandle,
+    /// How lit each of the title bar's buttons is.
+    caption: [Rc<RefCell<Glow>>; 3],
+    scroll: Rolling,
     /// In a flip: its window's inside in the window that draws the flip,
     /// device px.
     stage: Option<Rect>,
@@ -226,7 +246,7 @@ impl WindowScene {
                 }
             })
             .collect();
-        let wanted = dev(-self.scroll.offset().x);
+        let wanted = dev(-self.scroll.scroll.offset().x);
         let layout = place::layout(&place::Spec {
             scale: s,
             size: (w, h),
@@ -242,6 +262,7 @@ impl WindowScene {
         // to it. The window's own doing: a flip only draws it.
         if layout.scroll != wanted && self.stage.is_none() {
             self.scroll
+                .scroll
                 .set_offset(point(px(-(layout.scroll as f32) / s), px(0.0)));
         }
         Laid {
@@ -257,8 +278,8 @@ impl WindowScene {
     /// Everything the window paints itself, device px from the corner of
     /// the window that draws it, in the order it is painted. In a flip,
     /// with the sheet, rim and shadow Windows gives its own window.
-    /// `hovered` is the title bar button under the mouse.
-    pub(super) fn picture(&self, laid: &Laid, s: f32, hovered: Option<usize>) -> Picture {
+    /// `lit` is how lit and how pressed each of the title bar's buttons is.
+    pub(super) fn picture(&self, laid: &Laid, s: f32, lit: [(f32, f32); 3]) -> Picture {
         let p = self.p;
         let l = &laid.layout;
         let at = laid.at;
@@ -281,7 +302,7 @@ impl WindowScene {
             parts.push(Part::fill(own.clone(), whole, p.bg));
         }
 
-        self.caption_parts(&l.caption, at, (s, inner), hovered, &mut parts);
+        self.caption_parts(&l.caption, at, (s, inner), lit, &mut parts);
         self.header_parts(laid, s, &mut parts);
 
         // The table.
@@ -323,7 +344,7 @@ impl WindowScene {
         cap: &place::Caption,
         at: (i32, i32),
         (s, inner): (f32, f32),
-        hovered: Option<usize>,
+        lit: [(f32, f32); 3],
         parts: &mut Vec<Part>,
     ) {
         let p = self.p;
@@ -344,18 +365,21 @@ impl WindowScene {
         ];
         let mut glyph_parts = Vec::new();
         for (i, (glyph, r)) in glyphs.into_iter().zip(cap.buttons).enumerate() {
-            let mut color = p.text;
-            if hovered == Some(i) {
-                let wash: Hsla = match (i, self.p.dark) {
-                    (2, _) => {
-                        color = gpui::white();
-                        gpui::rgb(CLOSE_HOVER).into()
-                    }
-                    (_, true) => gpui::white().opacity(0.06),
-                    (_, false) => gpui::black().opacity(0.04),
+            let (hover, press) = lit[i];
+            let close = i == 2;
+            if hover > 0.0 {
+                let (over, pressed): (Hsla, Hsla) = match (close, p.dark) {
+                    (true, _) => (gpui::rgb(CLOSE_HOVER).into(), gpui::rgb(CLOSE_PRESS).into()),
+                    (_, true) => (gpui::white().opacity(0.06), gpui::white().opacity(0.12)),
+                    (_, false) => (gpui::black().opacity(0.04), gpui::black().opacity(0.09)),
                 };
+                let wash = lerp_color(over, pressed, press).opacity(hover);
                 parts.push(Part::fill(own.clone(), sh(r), wash));
             }
+            let color = match close {
+                true => lerp_color(p.text, gpui::white(), hover),
+                false => p.text,
+            };
             glyph_parts.push(
                 Part::words(
                     own.clone(),
@@ -585,6 +609,7 @@ impl WindowScene {
                 cells.push(put(slot, layout.table, at, s, alpha, window, cx));
                 return;
             }
+            let in_sight = |r: &Rect| r.right > left && r.left < right;
             for ((cell, r), column) in self
                 .cells
                 .iter_mut()
@@ -594,13 +619,18 @@ impl WindowScene {
                 match (cell, column) {
                     (CellPart::Spine(_, _, slot), _) => {
                         if let Some(slot) = slot.take()
-                            && r.right > left
-                            && r.left < right
+                            && in_sight(r)
                         {
                             cells.push(put(slot, *r, at, s, alpha, window, cx));
                         }
                     }
                     (CellPart::Column(Some(part)), Some(c)) => {
+                        // A flip lays every column out; the table cuts
+                        // off the ones out of sight.
+                        let glance = glances.next().flatten();
+                        if !in_sight(r) {
+                            continue;
+                        }
                         if let Some(slot) = part.body.take() {
                             // Laid out in time, its rows are placed from
                             // the table's top, where the ruler's time
@@ -631,7 +661,7 @@ impl WindowScene {
                         if let Some(slot) = part.title.take() {
                             cells.push(put(slot, c.title, at, s, alpha, window, cx));
                         }
-                        if let (Some(mut el), Some(g)) = (glances.next().flatten(), c.glance) {
+                        if let (Some(mut el), Some(g)) = (glance, c.glance) {
                             el.prepaint_at(paint::slot_origin(g, at, s), window, cx);
                             cells.push(el);
                         }
@@ -783,8 +813,23 @@ impl Element for WindowScene {
         };
         let s = window.scale_factor();
         let l = &laid.layout;
-        let hovered = hits.buttons.iter().position(|h| h.is_hovered(window));
-        let picture = self.picture(laid, s, hovered);
+        // The title bar's buttons light as every other does.
+        let (now, washes) = (motion::now(), crate::flip::washes(window, cx));
+        let mut lit = UNLIT;
+        for ((hitbox, glow), lit) in hits.buttons.iter().zip(&self.caption).zip(&mut lit) {
+            let over = hitbox.is_hovered(window);
+            let (hover, press, moving) = glow.borrow_mut().drawn(over, washes, now);
+            *lit = (hover, press);
+            if moving {
+                window.request_animation_frame();
+            }
+            match washes {
+                Washes::Live => motion::react(hitbox, over, glow, window),
+                Washes::Released if hover > 0.0 => motion::note_wash(),
+                Washes::Released | Washes::Held => {}
+            }
+        }
+        let picture = self.picture(laid, s, lit);
         // The ground and the fills; over them the slots; over those the
         // words and pictures.
         picture.paint_under(window, cx);
@@ -802,15 +847,7 @@ impl Element for WindowScene {
             window.insert_window_control_hitbox(area, hitbox.clone());
         }
         window.insert_window_control_hitbox(WindowControlArea::Drag, hits.drag.clone());
-        for (i, hitbox) in hits.buttons.iter().enumerate() {
-            let was = hovered == Some(i);
-            // Drawn again when the mouse comes onto it or leaves it.
-            let over = hitbox.clone();
-            window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, _| {
-                if phase == DispatchPhase::Capture && over.is_hovered(window) != was {
-                    window.refresh();
-                }
-            });
+        for hitbox in &hits.buttons {
             // GPUI keeps the mouse where it last was when it leaves the
             // window, and the button lit: tell it where the mouse is now.
             let over = hitbox.clone();
@@ -844,16 +881,13 @@ impl Element for WindowScene {
             if phase != DispatchPhase::Bubble
                 || !whole.should_handle_scroll(window)
                 || prs_bounds.is_some_and(|r| r.contains(&e.position))
+                || crate::flip::running(cx)
             {
                 return;
             }
             let d = e.delta.pixel_delta(window.line_height());
             let dx = if d.x.abs() > d.y.abs() { d.x } else { d.y };
-            let was = scroll.offset();
-            let x = (was.x + dx).clamp(-max, px(0.0));
-            if x != was.x {
-                scroll.set_offset(point(x, px(0.0)));
-                window.refresh();
+            if scroll.turned(dx, max, e, window) {
                 cx.stop_propagation();
             }
         });
@@ -878,16 +912,24 @@ impl Element for WindowScene {
                 let Some(dx) = moved.update(cx, |t, cx| t.drag(e.position, cx)) else {
                     return;
                 };
-                let was = scroll.offset();
-                let x = (was.x + px(dx)).clamp(-max, px(0.0));
-                if x != was.x {
-                    scroll.set_offset(point(x, px(0.0)));
-                    window.refresh();
+                scroll.dragged(px(dx), max, window);
+            });
+            // Let go, the table and the columns carry on, until the next
+            // press anywhere.
+            let (scroll, stopper) = (self.scroll.clone(), t.clone());
+            let rolling = scroll.clone();
+            window.on_mouse_event(move |_: &MouseDownEvent, phase, _, cx| {
+                if phase == DispatchPhase::Capture {
+                    rolling.pressed();
+                    stopper.update(cx, |t, cx| t.stop_coasting(cx));
                 }
             });
-            window.on_mouse_event(move |e: &MouseUpEvent, phase, _, cx| {
-                if phase == DispatchPhase::Bubble && e.button == MouseButton::Left {
-                    t.update(cx, |t, cx| t.release(cx));
+            window.on_mouse_event(move |e: &MouseUpEvent, phase, window, cx| {
+                if phase == DispatchPhase::Bubble
+                    && e.button == MouseButton::Left
+                    && let Some(speed) = t.update(cx, |t, cx| t.release(cx))
+                {
+                    scroll.let_go(speed, max, window);
                 }
             });
         }
@@ -974,11 +1016,10 @@ fn footer(state: &AppState, p: &Palette) -> AnyElement {
 
 impl StatusView {
     /// The big window as the scene draws it: in its own window, or, for
-    /// a flip, `staged` in the panel's, where its window is (device px in
-    /// that window) and whether it is maximised.
+    /// a flip, `staged` in the panel's.
     pub(super) fn window_scene(
         &mut self,
-        staged: Option<(Rect, bool)>,
+        staged: Option<Staged>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> WindowScene {
@@ -996,7 +1037,7 @@ impl StatusView {
         let table = match staged {
             Some(_) => super::SCROLLS
                 .with(|s| s.borrow().get(false))
-                .unwrap_or_default(),
+                .unwrap_or_else(|| self.table.clone()),
             None => self.table.clone(),
         };
         let state = self.state.clone();
@@ -1010,8 +1051,7 @@ impl StatusView {
         // In a flip, the flip draws the trees.
         let tree = if live { TreeBy::Itself } else { TreeBy::Flip };
         let settings = live.then(|| {
-            hit("settings", true, &p)
-                .rounded_md()
+            hit("settings", true, p.wash(BUTTON_RADIUS))
                 .on_click(|_, _, cx| crate::settings::show(cx))
                 .into_any_element()
         });
@@ -1021,8 +1061,7 @@ impl StatusView {
             .as_ref()
             .is_some_and(|t| t.read(cx).table_chosen());
         let chrono_slot = live.then(|| timelines.clone()).flatten().map(|t| {
-            hit("table-time", true, &p)
-                .rounded_md()
+            hit("table-time", true, p.wash(BUTTON_RADIUS))
                 .on_click(move |_, _, cx| t.update(cx, |t, cx| t.toggle_table(cx)))
                 .into_any_element()
         });
@@ -1030,15 +1069,14 @@ impl StatusView {
             Some(t) if live => Timelines::table_ruler(t, &p, cx),
             _ => (0.0, None),
         };
-        let lighter = gpui::white().opacity(0.1);
+        // It lies on the button's own colour.
+        let lighter = LitLook {
+            hover: gpui::white().opacity(0.1),
+            press: gpui::black().opacity(0.12),
+            radii: gpui::Corners::all(px(BUTTON_RADIUS)),
+        };
         let refresh_slot = live.then(|| {
-            div()
-                .id("refresh")
-                .size_full()
-                .rounded_md()
-                .when(!sweeping, |d| {
-                    d.cursor_pointer().hover(move |st| st.bg(lighter))
-                })
+            hit("refresh", !sweeping, lighter)
                 .on_click(move |_, _, cx| {
                     if !sweeping {
                         refresh(cx);
@@ -1067,25 +1105,30 @@ impl StatusView {
                     .collect();
                 let edges = place::cell_edges(&kinds, s);
                 let view = match staged {
-                    Some((r, _)) => r.width(),
+                    Some(staged) => staged.rect.width(),
                     None => (f32::from(window.viewport_size().width) * s).round() as i32,
                 } - place::px(ruler.0, s);
                 let max = (edges.last().copied().unwrap_or(0) - view).max(0);
-                let mut scroll = (-f32::from(table.offset().x) * s).round() as i32;
+                let mut scroll = (-f32::from(table.scroll.offset().x) * s).round() as i32;
                 // The asked-for column, wholly in sight.
                 if let Some(i) = focus.as_deref().and_then(|f| cell_of(&all, f)) {
+                    table.stop();
                     scroll = scroll.max(edges[i + 1] - view).min(edges[i]);
                 }
                 let scroll = scroll.clamp(0, max);
                 if live {
-                    table.set_offset(point(px(-(scroll as f32) / s), px(0.0)));
+                    table
+                        .scroll
+                        .set_offset(point(px(-(scroll as f32) / s), px(0.0)));
                 }
                 for (i, cell) in all.iter().enumerate() {
                     // A flip builds them all: the repos out of sight turn
                     // and travel to their own places with the rest, and
-                    // the table cuts them off there.
-                    let seen =
-                        staged.is_some() || (edges[i + 1] > scroll && edges[i] < scroll + view);
+                    // the table cuts them off there. Their bodies show
+                    // only at the end, and only in sight.
+                    let in_sight = edges[i + 1] > scroll && edges[i] < scroll + view;
+                    let seen = staged.is_some() || in_sight;
+                    let body = staged.is_none_or(|staged| staged.shows) && in_sight;
                     cells.push(match *cell {
                         Cell::Spine(section, n, chips) => {
                             let color = section_color(section, &categories, &p);
@@ -1099,7 +1142,8 @@ impl StatusView {
                             )
                         }
                         Cell::Repo(repo) => CellPart::Column(seen.then(|| {
-                            let c = Timelines::column(t, i, repo, &p, tree, window, cx);
+                            let c =
+                                Timelines::column(t, i, repo, &p, body.then_some(tree), window, cx);
                             Box::new(ColumnPart {
                                 repo: Arc::new(repo.clone()),
                                 color: status_color(repo, &p),
@@ -1108,7 +1152,7 @@ impl StatusView {
                                 lines: c.lines,
                                 title: live.then_some(c.title),
                                 glance: c.glance,
-                                body: Some(c.body),
+                                body: c.body,
                                 time: c.time,
                             })
                         })),
@@ -1122,8 +1166,7 @@ impl StatusView {
                     state
                         .statuses
                         .iter()
-                        .enumerate()
-                        .map(|(i, st)| repo_row(i, st, &p, Mode::Window, cx))
+                        .map(|st| repo_row(st, &p, Mode::Window, cx))
                         .collect()
                 } else {
                     Vec::new()
@@ -1144,7 +1187,7 @@ impl StatusView {
                         .flex_col()
                         .size_full()
                         .overflow_y_scroll()
-                        .track_scroll(&self.list)
+                        .track_scroll(&self.list.scroll)
                         .children(rows)
                         .when(no_local, |list| {
                             list.child(div().p_4().text_sm().text_color(p.muted).child(text(why)))
@@ -1157,7 +1200,7 @@ impl StatusView {
         WindowScene {
             p,
             maximized: match staged {
-                Some((_, maximized)) => maximized,
+                Some(staged) => staged.maximized,
                 None => window.is_maximized(),
             },
             font: caption_font(cx),
@@ -1181,8 +1224,9 @@ impl StatusView {
             body,
             prs: prs_block(state, Mode::Window, &p, cx),
             footer: Some(footer(state, &p)),
+            caption: self.caption.clone(),
             scroll: table,
-            stage: staged.map(|(r, _)| r),
+            stage: staged.map(|staged| staged.rect),
         }
     }
 

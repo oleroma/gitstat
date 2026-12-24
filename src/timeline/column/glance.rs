@@ -141,6 +141,7 @@ impl Glance {
             .overflow_hidden()
             .text_xs()
             .tooltip(crate::view::tip(tip_lines, p))
+            .child(crate::motion::lit(p.wash(4.0), true))
             .child(fate_bar(&fates, total, px(36.).into(), p).flex_none())
             .child(
                 div()

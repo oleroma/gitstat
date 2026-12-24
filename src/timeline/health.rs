@@ -7,6 +7,7 @@ use super::column::Glance;
 use crate::git::RepoStatus;
 use crate::github::{Checks, Mergeable, Pr, PrState, Review};
 use crate::history;
+use crate::motion::Rolling;
 use crate::repo_graph::RepoGraph;
 use crate::view::Palette;
 use gpui::{AnyElement, Hsla, IntoElement, ParentElement, Styled, div, prelude::*, px};
@@ -27,6 +28,7 @@ pub(super) fn view(
     prs: &[Pr],
     p: &Palette,
     colors: &Colors,
+    scroll: Rolling,
 ) -> gpui::Stateful<gpui::Div> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -35,7 +37,13 @@ pub(super) fn view(
         .id(("column-health", index))
         .absolute()
         .inset_0()
-        .overflow_y_scroll()
+        // Scrolled by `scroll`, not by GPUI: it glides.
+        .overflow_y_hidden()
+        .track_scroll(&scroll.scroll)
+        .on_scroll_wheel(move |e, window, cx| {
+            cx.stop_propagation();
+            scroll.turned_list(e, window);
+        })
         .bg(p.surface)
         .text_xs()
         .text_color(p.text)
@@ -160,7 +168,8 @@ fn pr_card(index: usize, i: usize, pr: &Pr, p: &Palette, colors: &Colors, now: i
         })
         .bg(p.bg)
         .cursor_pointer()
-        .hover(|d| d.bg(p.hover))
+        // Inside its border.
+        .child(crate::motion::lit(p.wash(5.0), true))
         .on_click(move |_, _, cx| cx.open_url(&url))
         .child(
             div()

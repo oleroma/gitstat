@@ -10,7 +10,7 @@
 
 use super::Palette;
 use super::panel_scene::{self, PanelScene};
-use super::window_scene::{self, WindowScene};
+use super::window_scene::{self, UNLIT, WindowScene};
 use crate::flip::Pose;
 use crate::layout::Rect;
 use crate::scene::paint;
@@ -99,14 +99,16 @@ impl Element for Stage {
             .window
             .as_ref()
             .zip(window_laid.as_ref())
-            .map(|(scene, laid)| scene.picture(laid, s, None));
+            .map(|(scene, laid)| scene.picture(laid, s, UNLIT));
         let picture = match &window_picture {
             Some(to) => Picture::between(&panel_picture, to, pose.turn, pose.panel, pose.window),
             // No window to compare with: the panel, its own parts fading.
             None => Picture::between(&panel_picture, &panel_picture, 0.0, pose.panel, 0.0),
         };
         picture.want(window, cx);
-        if let (n @ 1.., Some((a, b))) = picture.clashes() {
+        if crate::selftest::running()
+            && let (n @ 1.., Some((a, b))) = picture.clashes()
+        {
             crate::flip::note(format!("{n} words over one another, as {a:?} and {b:?}"));
         }
 

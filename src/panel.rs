@@ -618,6 +618,7 @@ fn open(anchor: Anchor, arrive: Arrive, cx: &mut App) {
                     // of Windows' frame: it draws its own.
                     win::cloak(h);
                     win::bare(h);
+                    win::keep_refresh(h);
                 }
                 if !cloaked {
                     // The tray click gave us the foreground right this needs.

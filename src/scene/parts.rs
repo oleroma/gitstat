@@ -217,8 +217,12 @@ pub fn lerp_rect(a: Rect, b: Rect, t: f32) -> Rect {
 }
 
 pub fn lerp_color(a: Hsla, b: Hsla, t: f32) -> Hsla {
-    if a == b {
+    // Its ends exactly, not by way of rgb.
+    if a == b || t <= 0.0 {
         return a;
+    }
+    if t >= 1.0 {
+        return b;
     }
     let (a, b) = (a.to_rgb(), b.to_rgb());
     Rgba {

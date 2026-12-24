@@ -64,6 +64,7 @@ pub struct TipView {
 
 impl Render for TipView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::motion::begin_frame(cx);
         let p = Palette::for_appearance(window.appearance());
         let s = window.scale_factor();
         let slot = cx.default_global::<TipSlot>();
@@ -315,6 +316,7 @@ fn ensure_open(cx: &mut App) {
                 hwnd = win::hwnd(window);
                 if let Some(h) = hwnd {
                     win::cloak(h);
+                    win::keep_refresh(h);
                 }
                 if let Some(t) = &timelines {
                     // A card comes and goes with the dot under the mouse.

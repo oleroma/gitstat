@@ -35,15 +35,16 @@ pub use turn::{Turning, paint_turning, turned};
 use crate::git::RepoStatus;
 use crate::graph::{self, Class, PrColors, PrState, Seg};
 use crate::history::{self, Ref, Stat};
+use crate::motion::{self, Rolling, Spring};
 use crate::repo_graph::{More, RepoGraph};
 use crate::state::AppState;
 use crate::view::Palette;
 use gpui::{
-    Animation, AnimationExt, AnyElement, App, AppContext, BorderStyle, Bounds, ContentMask,
-    Context, Corner, DispatchPhase, Entity, HitboxBehavior, Hsla, IntoElement, MouseButton,
-    MouseMoveEvent, ParentElement, PathBuilder, Pixels, Point, ScrollWheelEvent, Styled, Window,
-    anchored, canvas, deferred, div, fill, linear_color_stop, linear_gradient, outline, point,
-    prelude::*, px, rgb, size,
+    Animation, AnimationExt, AnyElement, App, AppContext, AsyncApp, BorderStyle, Bounds,
+    ContentMask, Context, Corner, DispatchPhase, Entity, HitboxBehavior, Hsla, IntoElement,
+    MouseButton, MouseMoveEvent, ParentElement, PathBuilder, Pixels, Point, ScrollWheelEvent,
+    Styled, WeakEntity, Window, anchored, canvas, deferred, div, fill, linear_color_stop,
+    linear_gradient, outline, point, prelude::*, px, rgb, size,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -84,7 +85,7 @@ const CARD_DELAY: Duration = Duration::from_millis(150);
 const COPIED_FOR: Duration = Duration::from_millis(900);
 /// Px between a hovered dot and its card.
 const CARD_GAP: f32 = 8.0;
-/// A wheel step glides the strip to its new place over this long.
+/// An open row's own scroll glides to its new place over this long.
 const GLIDE: Duration = Duration::from_millis(140);
 /// A dot grows into its hover size, and back, over this long.
 const GROW: Duration = Duration::from_millis(110);
@@ -145,14 +146,53 @@ struct Slot {
     /// Px the strip is scrolled into the past from the newest row; HEAD's
     /// row, `RepoGraph::home`, is where it rests.
     scroll: f32,
-    /// Where the strip was shown when the wheel last moved it, and when:
-    /// it glides from there to `scroll`.
-    glide: Option<(f32, Instant, Duration)>,
+    /// How it gets there, while it is on its way.
+    glide: Option<Scroll>,
     /// Big mode's column scrolls on its own, apart from the strip: the row
     /// at its top, 0 for the newest.
     top: f32,
     /// Like `glide`, for `top`.
-    top_glide: Option<(f32, Instant, Duration)>,
+    top_glide: Option<Scroll>,
+}
+
+/// How a strip or a column gets to where it goes.
+#[derive(Clone, Copy)]
+enum Scroll {
+    /// As the wheel or a drag let go sent it: on from its own speed.
+    Rolling(Spring),
+    /// From a place, since then, over that long: the way home before a
+    /// flip, which is planned to the ms.
+    Timed(f32, Instant, Duration),
+}
+
+/// Nearer to its place than this, a column's top row is at it: a quarter
+/// px, in rows.
+const ROW_EPS: f32 = motion::PLACE_EPS / column::ROW;
+
+/// Where a scroll to `to` is at `now`, and whether it is still going.
+fn scrolled(to: f32, on: Option<Scroll>, eps: f32, now: Instant) -> (f32, bool) {
+    match on {
+        Some(Scroll::Rolling(spring)) => spring.shown(now, eps),
+        Some(Scroll::Timed(from, start, over)) => glided(to, Some((from, start, over)), now),
+        None => (to, false),
+    }
+}
+
+/// The spring that takes a scroll from where it shows now, at the speed it
+/// has, to `to`.
+fn rolled(
+    to: f32,
+    was: (f32, Option<Scroll>),
+    eps: f32,
+    step: motion::Step,
+    now: Instant,
+) -> Option<Scroll> {
+    let mut spring = match was.1 {
+        Some(Scroll::Rolling(spring)) => spring,
+        on => Spring::at_rest(scrolled(was.0, on, eps, now).0),
+    };
+    spring.go(to, step.settle(), eps, now);
+    Some(Scroll::Rolling(spring))
 }
 
 /// Where a glide from `glide` to `to` is at `now`, and whether it is still
@@ -171,35 +211,62 @@ impl Slot {
     /// The scroll to draw at `now`, part way along a glide, and whether
     /// the glide is still going.
     fn shown_scroll(&self, now: Instant) -> (f32, bool) {
-        glided(self.scroll, self.glide, now)
+        scrolled(self.scroll, self.glide, motion::PLACE_EPS, now)
     }
 
-    /// Moves the scroll to `to`, gliding from wherever it shows now.
-    fn glide_to(&mut self, to: f32, now: Instant) {
-        self.glide_over(to, now, GLIDE);
+    /// Moves the scroll to `to`, on from wherever it shows now and however
+    /// fast it goes.
+    fn glide_to(&mut self, to: f32, step: motion::Step, now: Instant) {
+        let was = (self.scroll, self.glide);
+        self.glide = rolled(to, was, motion::PLACE_EPS, step, now);
+        self.scroll = to;
     }
 
     /// Moves the scroll to `to` over `over`, gliding from wherever it
     /// shows now.
     fn glide_over(&mut self, to: f32, now: Instant, over: Duration) {
         let (shown, _) = self.shown_scroll(now);
-        self.glide = Some((shown, now, over));
+        self.glide = Some(Scroll::Timed(shown, now, over));
         self.scroll = to;
     }
 
     /// The column's top row to draw at `now`, and whether it is gliding.
     fn shown_top(&self, now: Instant) -> (f32, bool) {
-        glided(self.top, self.top_glide, now)
+        scrolled(self.top, self.top_glide, ROW_EPS, now)
     }
 
-    /// Moves the column's top to `to`, gliding from wherever it shows now.
-    fn glide_top_to(&mut self, to: f32, now: Instant) {
-        self.glide_top_over(to, now, GLIDE);
+    /// Moves the column's top to `to`, on from wherever it shows now and
+    /// however fast it goes.
+    fn glide_top_to(&mut self, to: f32, step: motion::Step, now: Instant) {
+        self.top_glide = rolled(to, (self.top, self.top_glide), ROW_EPS, step, now);
+        self.top = to;
+    }
+
+    /// The column carries on to `to` from the `speed` (rows a second) a
+    /// drag let it go at.
+    fn coast_top_to(&mut self, to: f32, speed: f32, now: Instant) {
+        // Too near to go anywhere: it is there.
+        self.top_glide = ((to - self.top).abs() >= ROW_EPS)
+            .then(|| Scroll::Rolling(Spring::coast(self.top, to, speed, now)));
+        self.top = to;
+    }
+
+    /// The column, rolling, stays where it shows now.
+    fn hold_top(&mut self, now: Instant) {
+        if let Some(Scroll::Rolling(_)) = self.top_glide {
+            self.top = self.shown_top(now).0;
+            self.top_glide = None;
+        }
+    }
+
+    /// A drag let go has the column still going.
+    fn coasting(&self) -> bool {
+        matches!(self.top_glide, Some(Scroll::Rolling(s)) if s.coasting())
     }
 
     fn glide_top_over(&mut self, to: f32, now: Instant, over: Duration) {
         let (shown, _) = self.shown_top(now);
-        self.top_glide = Some((shown, now, over));
+        self.top_glide = Some(Scroll::Timed(shown, now, over));
         self.top = to;
     }
 }
@@ -212,32 +279,42 @@ fn progress(start: Instant, now: Instant, over: Duration) -> f32 {
 }
 
 /// How far each dot has grown toward its hover size: the hovered one up,
-/// the one the mouse just left down.
-#[derive(Clone, Copy, Default)]
+/// the ones the mouse left down.
+#[derive(Clone, Default)]
 struct Grow {
-    hovered: Option<(Dot, f32)>,
-    left: Option<(Dot, f32)>,
+    dots: Vec<(Dot, f32)>,
+    going: bool,
 }
 
 impl Grow {
     /// 0 at rest, 1 at full hover size.
     fn of(&self, dot: Dot) -> f32 {
-        match (self.hovered, self.left) {
-            (Some((d, k)), _) if d == dot => k,
-            (_, Some((d, k))) if d == dot => k,
-            _ => 0.0,
-        }
+        self.dots
+            .iter()
+            .find(|(d, _)| *d == dot)
+            .map_or(0.0, |(_, k)| *k)
     }
 
     fn going(&self) -> bool {
-        let moving = |g: Option<(Dot, f32)>| g.is_some_and(|(_, k)| k > 0.0 && k < 1.0);
-        moving(self.hovered) || moving(self.left)
+        self.going
     }
 
     /// The radius of a dot between `rest` and `hover`.
     fn radius(&self, dot: Dot, rest: f32, hover: f32) -> f32 {
         rest + (hover - rest) * self.of(dot)
     }
+}
+
+/// A dot that has been under the mouse: how far it has grown, on its way
+/// up while the mouse is on it and back down once it isn't.
+struct Grown {
+    repo: PathBuf,
+    dot: Dot,
+    /// The hover's `dirty`: another state of the tree, another dot.
+    dirty: bool,
+    /// The mouse is, or was, on its row in the table: that lights too.
+    row: bool,
+    size: Spring,
 }
 
 /// A dot on a strip: a commit's row, or the uncommitted changes.
@@ -290,10 +367,8 @@ pub struct Timelines {
     /// can't pass for the new slot's.
     generation: u64,
     hover: Option<Hover>,
-    /// When `hover` began, so its dot grows.
-    hover_since: Instant,
-    /// The dot the mouse last left, and when, so it shrinks back.
-    left: Option<(PathBuf, Dot, Instant)>,
+    /// The dots growing under the mouse, and shrinking back after it.
+    grown: Vec<Grown>,
     /// The hover has lasted `CARD_DELAY`, so its card shows.
     card: bool,
     /// Bumped each time a card comes up, so it fades in once rather than
@@ -318,6 +393,8 @@ pub struct Timelines {
     /// the repo's health in place of its commits. Whether it is open, and
     /// the fade there: from how far, since when, over how long.
     expanded: HashMap<PathBuf, (bool, f32, Instant, Duration)>,
+    /// How far each repo's health is scrolled, since it was opened.
+    health_scrolls: std::cell::RefCell<HashMap<PathBuf, Rolling>>,
     /// Rows past home that big mode's columns were last scrolled to
     /// together; a column with fewer rows stops at its last.
     table_top: f32,
@@ -477,6 +554,12 @@ pub struct Strip {
     pub graph: AnyElement,
     /// Where the mouse finds its label, as big as that.
     pub label: AnyElement,
+    pub words: StripWords,
+}
+
+/// What a row says of its repo, and how tall that makes it: told without
+/// making its strip ([`Timelines::strip_words`]).
+pub struct StripWords {
     /// Its label's second line: what is checked out, and how it stands.
     pub checkout: String,
     pub status: String,
@@ -516,8 +599,7 @@ impl Timelines {
             running: 0,
             generation: 0,
             hover: None,
-            hover_since: Instant::now(),
-            left: None,
+            grown: Vec::new(),
             card: false,
             card_shown: 0,
             hover_generation: 0,
@@ -529,6 +611,7 @@ impl Timelines {
             focus: None,
             prs: HashMap::new(),
             expanded: HashMap::new(),
+            health_scrolls: std::cell::RefCell::default(),
             table_top: 0.0,
             messages: HashMap::new(),
             messages_pending: HashSet::new(),
@@ -609,8 +692,12 @@ impl Timelines {
     /// Shows `path`'s health in its column, or its commits again, fading
     /// over `over`.
     fn set_header(&mut self, path: &Path, open: bool, over: Duration) {
-        let now = Instant::now();
+        let now = motion::now();
         let (from, _) = self.health_shown(path, now);
+        if open && from == 0.0 {
+            // It opens at its top.
+            self.health_scrolls.borrow_mut().remove(path);
+        }
         self.expanded
             .insert(path.to_path_buf(), (open, from, now, over));
     }
@@ -658,6 +745,9 @@ impl Timelines {
         self.chrono.retain(|p, _| listed.contains(p.as_path()));
         self.chrono_parked.retain(|p| listed.contains(p.as_path()));
         self.expanded.retain(|p, _| listed.contains(p.as_path()));
+        self.health_scrolls
+            .borrow_mut()
+            .retain(|p, _| listed.contains(p.as_path()));
         self.maxed.take_if(|m| !listed.contains(m.path.as_path()));
         self.prs.retain(|p, _| listed.contains(p.as_path()));
         self.queue.retain(|(p, _)| listed.contains(p.as_path()));
@@ -746,12 +836,31 @@ impl Timelines {
                 this.update(cx, |this, cx| {
                     this.running -= 1;
                     this.start_loads(cx);
-                    this.landed(path, generation, result, cx);
                 })
                 .ok();
+                // Never under a flip, or the glide home before one: the
+                // trees it turns stay as it planned them, and the new ones
+                // land after.
+                Self::land(this, cx, move |this, cx| {
+                    this.landed(path, generation, result, cx)
+                });
             })
             .detach();
         }
+    }
+
+    /// Takes in what was read: at once, or once the flip under way is over.
+    fn land(
+        this: WeakEntity<Self>,
+        cx: &mut AsyncApp,
+        then: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
+    ) {
+        cx.update(|cx| {
+            crate::flip::when_still(cx, move |cx| {
+                this.update(cx, then).ok();
+            })
+        })
+        .ok();
     }
 
     fn landed(
@@ -761,24 +870,6 @@ impl Timelines {
         result: Result<Loaded, String>,
         cx: &mut Context<Self>,
     ) {
-        // Never under a flip, or the glide home before one: the trees it
-        // turns stay as it planned them, and the new ones land after.
-        if crate::flip::running(cx) {
-            cx.spawn(async move |this, cx| {
-                loop {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(50))
-                        .await;
-                    if !cx.update(|cx| crate::flip::running(cx)).unwrap_or(false) {
-                        break;
-                    }
-                }
-                this.update(cx, |this, cx| this.landed(path, generation, result, cx))
-                    .ok();
-            })
-            .detach();
-            return;
-        }
         if self
             .slots
             .get(&path)
@@ -891,8 +982,15 @@ impl Timelines {
 
     /// Scrolls one strip, or every strip with `all`, by `dx` px into the
     /// past (negative: toward HEAD), loading more history near the end.
-    fn scroll(&mut self, path: &Path, dx: f32, all: bool, within: StripIn, cx: &mut Context<Self>) {
-        let now = Instant::now();
+    fn scroll(
+        &mut self,
+        path: &Path,
+        dx: f32,
+        (all, step): (bool, motion::Step),
+        within: StripIn,
+        cx: &mut Context<Self>,
+    ) {
+        let now = motion::now();
         let mut more = Vec::new();
         let width = match within {
             StripIn::Panel => self.chrono_width,
@@ -931,7 +1029,7 @@ impl Timelines {
             if !g.end && rows * STEP - to < PRELOAD {
                 more.push(p.clone());
             }
-            slot.glide_to(to, now);
+            slot.glide_to(to, step, now);
         }
         for p in more {
             self.load_more(&p, cx);
@@ -959,8 +1057,8 @@ impl Timelines {
 
     fn unhover(&mut self) {
         self.letting_go = false;
-        self.leave(Instant::now());
         self.hover = None;
+        self.regrow(motion::now());
         self.card = false;
         self.hover_generation += 1;
     }
@@ -988,8 +1086,9 @@ impl Timelines {
 
     /// Whether any strip or column is gliding now.
     pub fn gliding(&self) -> bool {
-        let now = Instant::now();
+        let now = motion::now();
         self.open_moving(now)
+            || self.maxed_moving(now)
             || self.chrono_moving(now)
             || self.expanded.keys().any(|p| self.health_shown(p, now).1)
             || self
@@ -1002,7 +1101,7 @@ impl Timelines {
     /// `over`, as the flip starts from them: true when any had to, false
     /// when all are there already.
     pub fn glide_newest(&mut self, over: Duration, cx: &mut Context<Self>) -> bool {
-        let now = Instant::now();
+        let now = motion::now();
         let mut moving = false;
         for slot in self.slots.values_mut() {
             if slot.shown_scroll(now).0.abs() > 0.5 {
@@ -1054,32 +1153,54 @@ impl Timelines {
     pub fn scroll_home(&mut self, path: &Path, cx: &mut Context<Self>) {
         if let Some(slot) = self.slots.get_mut(path) {
             let home = slot.graph.as_ref().map_or(0.0, |g| g.home() * STEP);
-            slot.glide_to(home, Instant::now());
+            slot.glide_to(home, motion::Step::Notch, motion::now());
             cx.notify();
         }
     }
 
-    /// The hovered dot, if any, starts shrinking back.
-    fn leave(&mut self, now: Instant) {
-        if let Some(h) = &self.hover {
-            self.left = Some((h.repo.clone(), h.dot, now));
+    /// The hovered dot grows, from the size it has, and every other shrinks
+    /// back from its own.
+    fn regrow(&mut self, now: Instant) {
+        let eps = motion::STRENGTH_EPS;
+        let hover = self.hover.as_ref();
+        let hovered = |d: &Grown| {
+            hover.is_some_and(|h| d.repo == h.repo && d.dot == h.dot && d.dirty == h.dirty)
+        };
+        if let Some(h) = hover
+            && !self.grown.iter().any(hovered)
+        {
+            self.grown.push(Grown {
+                repo: h.repo.clone(),
+                dot: h.dot,
+                dirty: h.dirty,
+                row: false,
+                size: Spring::at_rest(0.0),
+            });
         }
+        for d in &mut self.grown {
+            // Only a strip's dots have a card.
+            d.row = match hover.filter(|_| hovered(d)) {
+                Some(h) => !h.card,
+                None => d.row,
+            };
+            let to = if hovered(d) { 1.0 } else { 0.0 };
+            d.size.go(to, GROW, eps, now);
+        }
+        self.grown
+            .retain(|d| d.size.shown(now, eps) != (0.0, false));
     }
 
     /// How far `path`'s dots have grown into their hover size at `now`.
     fn grow(&self, path: &Path, dirty: bool, now: Instant) -> Grow {
+        let shown: Vec<(Dot, (f32, bool))> = self
+            .grown
+            .iter()
+            .filter(|d| d.repo == path && d.dirty == dirty)
+            .map(|d| (d.dot, d.size.shown(now, motion::STRENGTH_EPS)))
+            .collect();
         Grow {
-            hovered: self
-                .hover
-                .as_ref()
-                .filter(|h| h.repo == path && h.dirty == dirty)
-                .map(|h| (h.dot, progress(self.hover_since, now, GROW))),
-            left: self
-                .left
-                .as_ref()
-                .filter(|(p, ..)| p == path)
-                .map(|&(_, dot, at)| (dot, 1.0 - progress(at, now, GROW)))
-                .filter(|&(_, k)| k > 0.0),
+            going: shown.iter().any(|(_, (_, moving))| *moving),
+            dots: shown.into_iter().map(|(dot, (k, _))| (dot, k)).collect(),
         }
     }
 
@@ -1170,11 +1291,10 @@ impl Timelines {
         if sliding {
             self.request_hovered_stat(new.as_ref(), cx);
         }
-        let now = Instant::now();
+        let now = motion::now();
         self.letting_go = false;
-        self.leave(now);
-        self.hover_since = now;
         self.hover = new;
+        self.regrow(now);
         self.hover_generation += 1;
         self.card = sliding;
         if self.hover.is_some() && !sliding {
@@ -1249,14 +1369,13 @@ impl Timelines {
         let task = cx.background_spawn(async move { history::message(&repo, &key) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
-            this.update(cx, |this, cx| {
+            Self::land(this, cx, move |this, cx| {
                 this.messages_pending.remove(&id);
                 if let Ok(message) = result {
                     this.keep_message(id, message.into());
                     cx.notify();
                 }
-            })
-            .ok();
+            });
         })
         .detach();
     }
@@ -1277,14 +1396,13 @@ impl Timelines {
         let task = cx.background_spawn(async move { history::stat(&repo, &key) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
-            this.update(cx, |this, cx| {
+            Self::land(this, cx, move |this, cx| {
                 this.stats_pending.remove(&id);
                 if let Ok(stat) = result {
                     this.keep_stat(id, stat);
                     cx.notify();
                 }
-            })
-            .ok();
+            });
         })
         .detach();
     }

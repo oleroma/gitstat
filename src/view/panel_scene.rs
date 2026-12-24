@@ -19,6 +19,7 @@ use super::{
 use crate::config::Section;
 use crate::git::RepoStatus;
 use crate::layout::Rect;
+use crate::motion::{self, LitLook, Rolling};
 use crate::panel;
 use crate::scene::paint;
 use crate::scene::panel::{self as place, HEADLINE, MARK, SMALL, TINY, line_height};
@@ -30,8 +31,8 @@ use crate::win;
 use gpui::{
     AnyElement, App, AvailableSpace, Bounds, ContentMask, Context, DispatchPhase, Element,
     ElementId, GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId, IntoElement,
-    LayoutId, ParentElement, Pixels, ScrollHandle, ScrollWheelEvent, SharedString, Style, Styled,
-    Window, div, point, prelude::*, px, relative, size,
+    LayoutId, ParentElement, Pixels, ScrollWheelEvent, SharedString, Style, Styled, Window, div,
+    point, prelude::*, px, relative, size,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -57,15 +58,18 @@ struct SectionPart {
     rows: Vec<RowPart>,
 }
 
+/// Makes a row's tree and its label's hit area.
+type BuildStrip = Box<dyn FnOnce(&App) -> (AnyElement, AnyElement)>;
+
 /// A repo's row.
 struct RowPart {
     repo: Arc<RepoStatus>,
     color: Hsla,
     checkout: SharedString,
     status: SharedString,
-    /// Its tree, and where the mouse finds its label.
-    graph: Option<AnyElement>,
-    label: Option<AnyElement>,
+    /// Makes its tree and where the mouse finds its label, once the list
+    /// is laid out and the row is in sight.
+    strip: Option<BuildStrip>,
     /// Logical px its chronology's ruler takes above its tree, and its
     /// cards below it.
     ruler: f32,
@@ -85,7 +89,7 @@ pub(super) struct PanelScene {
     sections: Vec<SectionPart>,
     tail: Vec<AnyElement>,
     footer: Option<AnyElement>,
-    scroll: ScrollHandle,
+    scroll: Rolling,
     /// Its inner edge, which a drag resizes it by, and whether that is
     /// its left one.
     edge: Option<(AnyElement, bool)>,
@@ -270,7 +274,7 @@ impl PanelScene {
             .footer
             .take()
             .map(|slot| measure(slot, room_w, s, alpha, window, cx));
-        let wanted = dev(-self.scroll.offset().y);
+        let wanted = dev(-self.scroll.scroll.offset().y);
         let layout = place::layout(&place::Spec {
             scale: s,
             width: room_w,
@@ -287,6 +291,7 @@ impl PanelScene {
         // Scrolled past its end (rows went, a section folded): back to it.
         if layout.scroll != wanted {
             self.scroll
+                .scroll
                 .set_offset(point(px(0.0), px(-(layout.scroll as f32) / s)));
         }
         let (at, moving) = match panel::sheet(layout.size.1, window, cx) {
@@ -586,11 +591,10 @@ impl PanelScene {
                         if !in_sight(row.rect) {
                             continue;
                         }
-                        if let Some(slot) = part.graph.take() {
-                            listed.push(put(slot, row.strip, at, s, alpha, window, cx));
-                        }
-                        if let Some(slot) = part.label.take() {
-                            listed.push(put(slot, row.label, at, s, alpha, window, cx));
+                        if let Some(build) = part.strip.take() {
+                            let (graph, label) = build(cx);
+                            listed.push(put(graph, row.strip, at, s, alpha, window, cx));
+                            listed.push(put(label, row.label, at, s, alpha, window, cx));
                         }
                     }
                 }
@@ -617,7 +621,7 @@ impl PanelScene {
     /// goes, the wheel over the list scrolls it.
     pub(super) fn paint_slots(
         slots: &mut Slots,
-        scroll: Option<(ScrollHandle, Pixels)>,
+        scroll: Option<(Rolling, Pixels)>,
         window: &mut Window,
         cx: &mut App,
     ) {
@@ -626,15 +630,14 @@ impl PanelScene {
         if let Some((scroll, max)) = scroll {
             let hitbox = slots.list.clone();
             window.on_mouse_event(move |e: &ScrollWheelEvent, phase, window, cx| {
-                if phase != DispatchPhase::Bubble || !hitbox.should_handle_scroll(window) {
+                if phase != DispatchPhase::Bubble
+                    || !hitbox.should_handle_scroll(window)
+                    || crate::flip::running(cx)
+                {
                     return;
                 }
                 let d = e.delta.pixel_delta(window.line_height());
-                let was = scroll.offset();
-                let y = (was.y + d.y).clamp(-max, px(0.0));
-                if y != was.y {
-                    scroll.set_offset(point(px(0.0), y));
-                    window.refresh();
+                if scroll.turned(d.y, max, e, window) {
                     cx.stop_propagation();
                 }
             });
@@ -734,14 +737,21 @@ impl Element for PanelScene {
     }
 }
 
+/// How round the top bar's buttons are.
+pub(super) const BUTTON_RADIUS: f32 = 6.0;
+
 /// A place on the top bar or in the list that takes the mouse: as big as
-/// the box it is put in.
-pub(super) fn hit(id: impl Into<ElementId>, live: bool, p: &Palette) -> gpui::Stateful<gpui::Div> {
-    let hover = p.hover;
+/// the box it is put in, with `look`'s wash under the mouse.
+pub(super) fn hit(
+    id: impl Into<ElementId>,
+    live: bool,
+    look: LitLook,
+) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
         .size_full()
-        .when(live, |d| d.cursor_pointer().hover(move |s| s.bg(hover)))
+        .when(live, |d| d.cursor_pointer())
+        .child(motion::lit(look, live))
 }
 
 /// The panel's bottom bar: how it watches, what it left out, and the way
@@ -841,7 +851,7 @@ impl StatusView {
             scroll: self.list.clone(),
             edge: (!staged).then(|| {
                 (
-                    grip("panel-edge", panel::begin_resize),
+                    grip("panel-edge", panel::begin_resize).into_any_element(),
                     panel::resizes_left(cx),
                 )
             }),
@@ -849,7 +859,16 @@ impl StatusView {
                 Some(t) if !staged => Timelines::ruler_bar(t, &p, cx),
                 _ => (0.0, None),
             },
-            split: (!staged).then(|| grip("panel-split", panel::begin_split)),
+            split: (!staged).then(|| {
+                let line = LitLook {
+                    hover: p.muted.opacity(0.4),
+                    press: p.muted.opacity(0.8),
+                    ..p.wash(0.0)
+                };
+                grip("panel-split", panel::begin_split)
+                    .child(motion::lit_line(line))
+                    .into_any_element()
+            }),
         };
         div()
             .id("root")
@@ -905,9 +924,14 @@ impl StatusView {
                 // A flip: this window draws all of it.
                 Some(pose) => root.child(super::stage::Stage {
                     panel: scene,
-                    window: pose
-                        .target
-                        .map(|target| self.window_scene(Some(target), window, cx)),
+                    window: pose.target.map(|(rect, maximized)| {
+                        let staged = super::window_scene::Staged {
+                            rect,
+                            maximized,
+                            shows: pose.window > 0.0,
+                        };
+                        self.window_scene(Some(staged), window, cx)
+                    }),
                     pose,
                     p,
                     timelines: self.timelines.clone(),
@@ -932,8 +956,7 @@ fn top_buttons(sweeping: bool, window: bool, p: &Palette, cx: &App) -> Vec<Butto
         family: None,
         enabled: !sweeping,
         slot: Some(
-            hit("refresh", !sweeping, p)
-                .rounded_md()
+            hit("refresh", !sweeping, p.wash(BUTTON_RADIUS))
                 .on_click(move |_, _, cx| {
                     if !sweeping {
                         refresh(cx);
@@ -949,8 +972,7 @@ fn top_buttons(sweeping: bool, window: bool, p: &Palette, cx: &App) -> Vec<Butto
             family: None,
             enabled: true,
             slot: Some(
-                hit("pop-out", true, p)
-                    .rounded_md()
+                hit("pop-out", true, p.wash(BUTTON_RADIUS))
                     .on_click(|_, window, cx| {
                         crate::flip::open_window(window, None, cx);
                     })
@@ -964,8 +986,7 @@ fn top_buttons(sweeping: bool, window: bool, p: &Palette, cx: &App) -> Vec<Butto
         family: Some(super::window_scene::caption_font(cx)),
         enabled: true,
         slot: Some(
-            hit("settings", true, p)
-                .rounded_md()
+            hit("settings", true, p.wash(BUTTON_RADIUS))
                 .on_click(|_, window, cx| {
                     panel::dismiss(window, cx);
                     crate::settings::show(cx);
@@ -1016,7 +1037,7 @@ fn panel_sections(
             Section::Category(i) => ("category", i as usize).into(),
             _ => "remote".into(),
         };
-        let slot = hit(id, true, p)
+        let slot = hit(id, true, p.wash(0.0))
             .when_some(tooltip, |d, lines| d.tooltip(tip(lines, p)))
             .on_click(fold(section))
             .into_any_element();
@@ -1056,16 +1077,20 @@ fn row_part(
     let color = status_color(s, p);
     match timelines {
         Some(t) => {
-            let strip = Timelines::strip(t, index, s, p, tree, StripIn::Panel, cx);
+            let words = t.read(cx).strip_words(s, StripIn::Panel);
+            let repo = Arc::new(s.clone());
+            let (t, status, p) = (t.clone(), repo.clone(), *p);
             RowPart {
-                repo: Arc::new(s.clone()),
+                repo,
                 color,
-                checkout: strip.checkout.into(),
-                status: strip.status.into(),
-                graph: Some(strip.graph),
-                label: Some(strip.label),
-                ruler: strip.ruler,
-                below: strip.below,
+                checkout: words.checkout.into(),
+                status: words.status.into(),
+                strip: Some(Box::new(move |cx| {
+                    let strip = Timelines::strip(&t, index, &status, &p, tree, StripIn::Panel, cx);
+                    (strip.graph, strip.label)
+                })),
+                ruler: words.ruler,
+                below: words.below,
             }
         }
         None => RowPart {
@@ -1073,8 +1098,7 @@ fn row_part(
             color,
             checkout: SharedString::default(),
             status: s.label().into(),
-            graph: None,
-            label: None,
+            strip: None,
             ruler: 0.0,
             below: 0.0,
         },
@@ -1121,7 +1145,7 @@ fn panel_tail(state: &AppState, p: &Palette, cx: &App) -> Vec<AnyElement> {
 }
 
 /// A grip the mouse holds to drag the panel's edge or its split.
-fn grip(id: &'static str, begin: fn(&mut App)) -> AnyElement {
+fn grip(id: &'static str, begin: fn(&mut App)) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
         .size_full()
@@ -1130,5 +1154,4 @@ fn grip(id: &'static str, begin: fn(&mut App)) -> AnyElement {
             cx.stop_propagation();
             begin(cx);
         })
-        .into_any_element()
 }

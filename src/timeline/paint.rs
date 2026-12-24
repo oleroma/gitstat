@@ -33,7 +33,6 @@ impl Ink {
 /// A strip's tree as it is painted: scrolled `scroll` px, its dots grown
 /// under the mouse, the one whose id was just copied, with uncommitted
 /// changes or not, what of it, and laid out in time how far.
-#[derive(Clone, Copy)]
 pub(super) struct StripPose<'a> {
     pub scroll: f32,
     pub grow: Grow,

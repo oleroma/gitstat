@@ -259,7 +259,7 @@ impl Timelines {
             return;
         };
         let at = At::Commit(id);
-        let now = Instant::now();
+        let now = crate::motion::now();
         self.unhover();
 
         // Any click ends a cell shown whole in an open row: back to the
@@ -381,7 +381,7 @@ impl Timelines {
             closing: false,
         };
         // Cells taken in from elsewhere already know their size.
-        o.retarget(Instant::now(), OPEN);
+        o.retarget(crate::motion::now(), OPEN);
         self.open.push(o);
         for (p, row) in wanted {
             self.request_message(&p, row, cx);
@@ -392,7 +392,7 @@ impl Timelines {
 
     /// Cell `cell` of open row `id` is `height` px tall laid out whole.
     pub(super) fn measured(&mut self, id: u64, cell: usize, height: f32, cx: &mut Context<Self>) {
-        let now = Instant::now();
+        let now = crate::motion::now();
         let Some(o) = self.open.iter_mut().find(|o| o.id == id) else {
             return;
         };
@@ -418,7 +418,7 @@ impl Timelines {
         dy: f32,
         cx: &mut Context<Self>,
     ) -> bool {
-        let now = Instant::now();
+        let now = crate::motion::now();
         let Some(o) = self.open.iter_mut().find(|o| o.id == id) else {
             return false;
         };
@@ -460,7 +460,7 @@ impl Timelines {
     /// Closes every open row over `over`, as the flip starts from rows at
     /// rest: true when any was open.
     pub(super) fn close_all(&mut self, over: Duration, cx: &mut Context<Self>) -> bool {
-        let now = Instant::now();
+        let now = crate::motion::now();
         let mut any = false;
         for o in &mut self.open {
             if !o.closing || o.moving(now) {
@@ -483,7 +483,7 @@ impl Timelines {
         cx.spawn(async move |this, cx| {
             timer.await;
             this.update(cx, |this, cx| {
-                let now = Instant::now();
+                let now = crate::motion::now();
                 let before = this.open.len();
                 this.open.retain(|o| !o.closing || o.moving(now));
                 if this.open.len() != before {

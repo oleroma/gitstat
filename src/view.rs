@@ -5,6 +5,7 @@ use crate::config::{Category, Section};
 use crate::git::RepoStatus;
 use crate::github::{Checks, Mergeable, Pr, PrState, Review};
 use crate::monitor::WatchMode;
+use crate::motion::{self, Rolling};
 use crate::panel;
 use crate::scene::text::text;
 use crate::state::{AppState, Input};
@@ -18,6 +19,7 @@ use gpui::{
     WindowAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions, canvas, div, point,
     prelude::*, px, rgb, size,
 };
+use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
 
@@ -79,6 +81,13 @@ pub fn window_hwnd(cx: &mut App) -> Option<isize> {
         .update(cx, |_, window, _| crate::win::hwnd(window))
         .ok()
         .flatten()
+}
+
+/// Whether `window` is the big window.
+pub fn is_window(window: gpui::AnyWindowHandle, cx: &App) -> bool {
+    cx.try_global::<WindowSlot>()
+        .and_then(|s| s.handle)
+        .is_some_and(|h| gpui::AnyWindowHandle::from(h) == window)
 }
 
 /// The big window, while it is open.
@@ -157,6 +166,7 @@ fn show_window_as(cloaked: bool, cx: &mut App) {
                 window.activate_window();
                 crate::flip::note("big window: activated");
                 if let Some(h) = win::hwnd(window) {
+                    win::keep_refresh(h);
                     let dark = matches!(
                         window.appearance(),
                         WindowAppearance::Dark | WindowAppearance::VibrantDark
@@ -198,12 +208,22 @@ fn show_window_as(cloaked: bool, cx: &mut App) {
 /// true when it wasn't there already.
 pub fn glide_to_start(panel: bool, over: std::time::Duration, cx: &mut App) -> bool {
     let also = (!panel).then(|| PRS_SCROLL.with(Clone::clone));
-    glide_scroll(panel, point(px(0.), px(0.)), also, over, cx)
+    // From where the wheel has them now, if it still has.
+    let rolling = SCROLLS
+        .with(|s| s.borrow().get(panel))
+        .into_iter()
+        .chain(also.clone())
+        // Every one stops, not only the first.
+        .filter(Rolling::stop)
+        .count()
+        > 0;
+    let also = also.map(|r| r.scroll);
+    glide_scroll(panel, point(px(0.), px(0.)), (also, rolling), over, cx)
 }
 
 thread_local! {
     /// The big window's pull requests' own scroll, up and down.
-    static PRS_SCROLL: ScrollHandle = ScrollHandle::new();
+    static PRS_SCROLL: Rolling = Rolling::new(gpui::Axis::Vertical);
     /// Each view's latest glide (the list's, the table's), by number: a
     /// new one takes over from one under way.
     static GLIDES: std::cell::Cell<[u64; 2]> = const { std::cell::Cell::new([0; 2]) };
@@ -270,11 +290,12 @@ fn glide_step(window: &mut Window, g: Glide) {
 
 /// Moves the panel's list or the window's table to offset `to`, eased,
 /// a step each frame, taking over from a glide of it under way: true
-/// when it wasn't there already.
+/// when it wasn't there already, or was still `rolling`. `also` goes to its
+/// top with it.
 fn glide_scroll(
     panel: bool,
     to: gpui::Point<gpui::Pixels>,
-    also: Option<ScrollHandle>,
+    (also, rolling): (Option<ScrollHandle>, bool),
     over: std::time::Duration,
     cx: &mut App,
 ) -> bool {
@@ -288,12 +309,13 @@ fn glide_scroll(
     let (Some(handle), Some(scroll)) = (handle, SCROLLS.with(|s| s.borrow().get(panel))) else {
         return false;
     };
+    let scroll = scroll.scroll;
     let from = scroll.offset();
     let also = also
         .map(|h| (h.clone(), h.offset()))
         .filter(|(_, o)| f32::from(o.y).abs() >= 0.5);
     let near = |a: gpui::Pixels, b: gpui::Pixels| f32::from(a - b).abs() < 0.5;
-    if near(from.x, to.x) && near(from.y, to.y) && also.is_none() {
+    if near(from.x, to.x) && near(from.y, to.y) && also.is_none() && !rolling {
         return false;
     }
     let slot = usize::from(!panel);
@@ -330,16 +352,16 @@ fn glide_scroll(
     true
 }
 
-/// The open panel's list and big window's table scroll handles, kept apart
+/// The open panel's list's and big window's table's scrolls, kept apart
 /// from their views so they can be read and moved from anywhere.
 #[derive(Default)]
 struct Scrolls {
-    list: Option<ScrollHandle>,
-    table: Option<ScrollHandle>,
+    list: Option<Rolling>,
+    table: Option<Rolling>,
 }
 
 impl Scrolls {
-    fn get(&self, panel: bool) -> Option<ScrollHandle> {
+    fn get(&self, panel: bool) -> Option<Rolling> {
         if panel {
             self.list.clone()
         } else {
@@ -430,8 +452,38 @@ pub(crate) fn remember_place(window: &Window, cx: &mut App) {
     };
     cx.default_global::<LastPlace>().0 = Some(Some(place));
     if let (Some(file), Ok(text)) = (place_file(cx), serde_json::to_string(&place)) {
-        std::fs::write(file, text).ok();
+        // The flip back to the panel starts next: not on its time.
+        on_disk(move || {
+            std::fs::write(file, text).ok();
+        });
     }
+}
+
+/// Work with files left for the thread that does it, in order.
+type DiskWork = Box<dyn FnOnce() + Send>;
+
+/// Does `work` in its turn, off the UI thread.
+fn on_disk(work: impl FnOnce() + Send + 'static) {
+    static WORK: std::sync::OnceLock<std::sync::mpsc::Sender<DiskWork>> =
+        std::sync::OnceLock::new();
+    let queue = WORK.get_or_init(|| {
+        let (queue, work) = std::sync::mpsc::channel::<DiskWork>();
+        std::thread::spawn(move || work.into_iter().for_each(|work| work()));
+        queue
+    });
+    queue.send(Box::new(work)).ok();
+}
+
+/// Waits until the files asked for so far are written, as gitstat quits:
+/// not for ever, should the disk hang.
+pub fn flush_disk() {
+    /// The longest gitstat's quitting waits for the disk.
+    const LONGEST: std::time::Duration = std::time::Duration::from_secs(3);
+    let (done, wait) = std::sync::mpsc::channel();
+    on_disk(move || {
+        done.send(()).ok();
+    });
+    wait.recv_timeout(LONGEST).ok();
 }
 
 /// Notes where the big window is, if it is open, as gitstat quits.
@@ -618,9 +670,11 @@ pub struct StatusView {
     timelines: Option<Entity<Timelines>>,
     mode: Mode,
     /// Big mode's table of columns, scrolled sideways.
-    table: ScrollHandle,
+    table: Rolling,
     /// The panel's list, scrolled up and down.
-    list: ScrollHandle,
+    list: Rolling,
+    /// How lit the big window's title bar buttons are.
+    caption: [Rc<RefCell<motion::Glow>>; 3],
     focus: FocusHandle,
     /// The panel has been active once, so a deactivation now means the user
     /// clicked elsewhere rather than the foreground lock refusing us.
@@ -691,7 +745,8 @@ impl StatusView {
         // The root tracks this handle, so Esc reaches it without a click first.
         let focus = cx.focus_handle();
         focus.focus(window);
-        let (table, list) = (ScrollHandle::new(), ScrollHandle::new());
+        let table = Rolling::new(gpui::Axis::Horizontal);
+        let list = Rolling::new(gpui::Axis::Vertical);
         SCROLLS.with(|s| {
             let mut s = s.borrow_mut();
             match mode {
@@ -705,6 +760,7 @@ impl StatusView {
             mode,
             table,
             list,
+            caption: Default::default(),
             focus,
             seen_active: false,
             fit: None,
@@ -965,7 +1021,7 @@ pub(crate) fn spine(
         .size_full()
         .pt_2()
         .cursor_pointer()
-        .hover(|s| s.bg(p.hover))
+        .child(motion::lit(p.wash(0.0), true))
         .text_xs()
         .text_color(color)
         // The panel's heading turned a quarter turn anticlockwise: its
@@ -1031,7 +1087,7 @@ pub(crate) fn status_color(s: &RepoStatus, p: &Palette) -> Hsla {
 }
 
 /// One repo; a click opens its folder (and closes the panel).
-fn repo_row(index: usize, s: &RepoStatus, p: &Palette, mode: Mode, cx: &App) -> AnyElement {
+fn repo_row(s: &RepoStatus, p: &Palette, mode: Mode, cx: &App) -> AnyElement {
     let color = status_color(s, p);
     let path = s.path.clone();
     let (py, gap) = match mode {
@@ -1039,14 +1095,14 @@ fn repo_row(index: usize, s: &RepoStatus, p: &Palette, mode: Mode, cx: &App) -> 
         Mode::Window => (px(8.), px(12.)),
     };
     div()
-        .id(("repo", index))
+        .id(ElementId::Path(path.as_path().into()))
         .flex()
         .items_center()
         .gap(gap)
         .px_4()
         .py(py)
         .cursor_pointer()
-        .hover(|style| style.bg(p.hover))
+        .child(motion::lit(p.wash(0.0), true))
         .on_click(move |_, window, cx| {
             open_repo(&path, cx);
             if mode == Mode::Panel {
@@ -1140,9 +1196,13 @@ fn titles(state: &AppState, p: &Palette) -> (SharedString, Hsla, String) {
 
 impl Render for StatusView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        motion::begin_frame(cx);
         if self.mode == Mode::Panel {
+            self.list.step(window);
             return self.render_panel(window, cx);
         }
+        self.table.step(window);
+        PRS_SCROLL.with(|r| r.step(window));
         self.render_window(window, cx)
     }
 }
@@ -1373,6 +1433,8 @@ pub struct Palette {
     pub bg: Hsla,
     pub surface: Hsla,
     pub hover: Hsla,
+    /// What is pressed, a step on from `hover`.
+    pub press: Hsla,
     pub border: Hsla,
     pub text: Hsla,
     pub muted: Hsla,
@@ -1384,6 +1446,16 @@ pub struct Palette {
 }
 
 impl Palette {
+    /// The wash of what the mouse can press, its corners rounded by
+    /// `radius`.
+    pub(crate) fn wash(&self, radius: f32) -> motion::LitLook {
+        motion::LitLook {
+            hover: self.hover,
+            press: self.press,
+            radii: gpui::Corners::all(px(radius)),
+        }
+    }
+
     pub fn for_appearance(appearance: WindowAppearance) -> Self {
         let dark = matches!(
             appearance,
@@ -1395,6 +1467,7 @@ impl Palette {
                 bg: rgb(0x1e1f22).into(),
                 surface: rgb(0x2b2d31).into(),
                 hover: rgb(0x35373c).into(),
+                press: rgb(0x404249).into(),
                 border: rgb(0x3a3c42).into(),
                 text: rgb(0xe8e8ea).into(),
                 muted: rgb(0x9a9ca3).into(),
@@ -1410,6 +1483,7 @@ impl Palette {
                 bg: rgb(0xf6f7f9).into(),
                 surface: rgb(0xffffff).into(),
                 hover: rgb(0xeef0f4).into(),
+                press: rgb(0xe0e4ea).into(),
                 border: rgb(0xdcdfe5).into(),
                 text: rgb(0x1f2328).into(),
                 muted: rgb(0x656d76).into(),

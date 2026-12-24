@@ -234,8 +234,45 @@ async fn input_loop(mut rx: UnboundedReceiver<Input>, cx: &mut gpui::AsyncApp) {
     }
 }
 
+/// What came in while a flip was running and would change its pictures,
+/// in order.
+#[derive(Default)]
+struct HeldResults(Vec<Input>);
+
+impl Global for HeldResults {}
+
+/// What to handle now of `batch`: while a flip runs, all but the results
+/// of checks, which wait for it to end; after one, those first.
+fn hold_results(batch: Vec<Input>, cx: &mut App) -> Vec<Input> {
+    let running = crate::flip::running(cx);
+    let held = &mut cx.default_global::<HeldResults>().0;
+    if !running {
+        let mut all = std::mem::take(held);
+        all.extend(batch);
+        return all;
+    }
+    let first = held.is_empty();
+    let (results, rest) = batch.into_iter().partition(|input| {
+        matches!(
+            input,
+            Input::Monitor(..) | Input::FolderSkips(_) | Input::Github(_)
+        )
+    });
+    held.extend::<Vec<Input>>(results);
+    if first && !held.is_empty() {
+        crate::flip::when_still(cx, |cx| {
+            handle_batch(Vec::new(), cx);
+        });
+    }
+    rest
+}
+
 /// Returns false once the app is quitting.
 fn handle_batch(batch: Vec<Input>, cx: &mut App) -> bool {
+    let batch = hold_results(batch, cx);
+    if batch.is_empty() {
+        return true;
+    }
     let state = cx.global::<Ui>().state.clone();
     let mut changed = false;
     let mut checked = false;
@@ -723,6 +760,7 @@ fn on_action(action: TrayAction, cx: &mut App) -> bool {
 
 fn quit(cx: &mut App) {
     crate::view::remember_open_place(cx);
+    crate::view::flush_disk();
     let shared = cx.global::<Shared>();
     shared.send_monitors(Command::Shutdown);
     shared.tray.hide();

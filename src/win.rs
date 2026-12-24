@@ -7,17 +7,20 @@
 //! lose the resulting `WM_SIZE`/`WM_MOVE`.
 
 use crate::layout::Rect;
+use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{
-    DWMNCRP_DISABLED, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_COLOR_NONE,
+    DWM_TIMING_INFO, DWMNCRP_DISABLED, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_COLOR_NONE,
     DWMWA_NCRENDERING_POLICY, DWMWA_VISIBLE_FRAME_BORDER_THICKNESS, DWMWA_WINDOW_CORNER_PREFERENCE,
-    DWMWCP_DONOTROUND, DwmFlush, DwmGetWindowAttribute, DwmSetWindowAttribute,
+    DWMWCP_DONOTROUND, DwmFlush, DwmGetCompositionTimingInfo, DwmGetWindowAttribute,
+    DwmSetWindowAttribute,
 };
 use windows_sys::Win32::Graphics::Gdi::{
     ClientToScreen, CombineRgn, CreateRoundRectRgn, DeleteObject, GetMonitorInfoW, HMONITOR,
-    MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, RGN_OR,
-    ScreenToClient, SetWindowRgn,
+    InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
+    MonitorFromPoint, RGN_OR, ScreenToClient, SetWindowRgn,
 };
+use windows_sys::Win32::System::Performance::QueryPerformanceCounter;
 use windows_sys::Win32::UI::HiDpi::{
     GetDpiForMonitor, GetDpiForWindow, GetSystemMetricsForDpi, MDT_EFFECTIVE_DPI,
 };
@@ -29,7 +32,7 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     FindWindowExW, FindWindowW, HTMINBUTTON, IsIconic, IsZoomed, PostMessageW, SC_MINIMIZE,
     SIZE_MINIMIZED, SendMessageW, WM_CLOSE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST,
-    WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSEMOVE, WM_SIZE, WM_SYSCOMMAND,
+    WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSEMOVE, WM_PAINT, WM_SIZE, WM_SYSCOMMAND,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GWL_EXSTYLE, GetClientRect, GetCursorPos, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
@@ -849,6 +852,62 @@ unsafe extern "system" fn minimize_closes_proc(
         unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
     }
     unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+}
+
+/// A paint quicker than this drew nothing: GPUI is asked at every refresh,
+/// also with nothing to draw.
+const DREW: Duration = Duration::from_millis(1);
+
+/// Keeps the refresh that arrives while the window draws. GPUI draws when a
+/// refresh of the screen invalidates its window, and marks it valid once
+/// drawn, which loses a refresh that came meanwhile: the next frame would
+/// wait for the one after it. Sends no messages, so a window can ask for
+/// this as it is made.
+pub fn keep_refresh(h: isize) {
+    let Some(hwnd) = live(h) else { return };
+    unsafe { SetWindowSubclass(hwnd, Some(keep_refresh_proc), 2, 0) };
+}
+
+unsafe extern "system" fn keep_refresh_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _id: usize,
+    _data: usize,
+) -> LRESULT {
+    if msg != WM_PAINT {
+        return unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
+    }
+    let (began, from) = (Instant::now(), ticks());
+    let result = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
+    if began.elapsed() >= DREW
+        && let Some((vblank, period)) = refreshes()
+        && crate::motion::refreshed_between(from, ticks(), vblank, period)
+    {
+        // Nothing to do for a window its own frame closed.
+        unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
+    }
+    result
+}
+
+/// The performance counter now, which Windows times its refreshes by.
+fn ticks() -> i64 {
+    let mut now = 0;
+    unsafe { QueryPerformanceCounter(&mut now) };
+    now
+}
+
+/// When one of the screen's refreshes was, and how far apart they are, in
+/// the performance counter's ticks.
+fn refreshes() -> Option<(i64, i64)> {
+    let mut timing = DWM_TIMING_INFO {
+        cbSize: size_of::<DWM_TIMING_INFO>() as u32,
+        ..Default::default()
+    };
+    // Windows takes no window here since 8.1: the times are the screen's.
+    let ok = unsafe { DwmGetCompositionTimingInfo(std::ptr::null_mut(), &mut timing) } >= 0;
+    ok.then_some((timing.qpcVBlank as i64, timing.qpcRefreshPeriod as i64))
 }
 
 /// Makes the never-shown keepalive harmless if GPUI ever shows it (its

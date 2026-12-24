@@ -25,6 +25,28 @@ const NOTCH: f32 = STEP * 3.0;
 const END_SLACK: f32 = 0.5;
 
 impl Timelines {
+    /// What `status`'s row says and how tall it is now.
+    pub fn strip_words(&self, status: &RepoStatus, within: StripIn) -> StripWords {
+        let slot = self.slots.get(&status.path);
+        let unread = slot.is_some_and(|s| s.error.is_some()) && status.error.is_none();
+        let now = crate::motion::now();
+        let open_t = match within {
+            StripIn::Float => 0.0,
+            StripIn::Panel => self.chrono_shown(&status.path, now).0,
+        };
+        StripWords {
+            checkout: checkout_label(slot.and_then(|s| s.graph.as_deref())),
+            status: match unread {
+                true => "history unreadable".to_string(),
+                false => status.label(),
+            },
+            // The ruler is the panel's own, at its top.
+            ruler: 0.0,
+            // Side by side, each card is a deck, taller than a card in time.
+            below: open_t * chrono::below(self.scale(now).0.slotted()),
+        }
+    }
+
     /// One repo's strip in the panel: what lies under its row's parts (its
     /// tree, and where the mouse finds its label), and its label's words
     /// for the scene to draw.
@@ -42,9 +64,8 @@ impl Timelines {
         let path = status.path.clone();
         let slot = t.slots.get(&path);
         let graph = slot.and_then(|s| s.graph.clone());
-        let now = Instant::now();
+        let now = crate::motion::now();
         let (scroll, gliding) = slot.map_or((0.0, false), |s| s.shown_scroll(now));
-        let error = slot.and_then(|s| s.error.clone());
         let dirty = status.dirty;
         let grow = t.grow(&path, dirty, now);
         // Opened into its chronology: how far, and the ruler it is on.
@@ -61,15 +82,16 @@ impl Timelines {
                 let width = t.chrono_width;
                 let max = scroll_max(g, width, dirty);
                 let at_end = slot.is_some_and(|s| s.scroll >= max - END_SLACK);
-                let first = g.commits.iter().map(|c| c.time).min();
+                // Read only in time: in rows it says nothing.
+                let first = (open_t > 0.0)
+                    .then(|| g.commits.iter().map(|c| c.time).min())
+                    .flatten();
                 let first_x = first.map(|f| scale.x(width, f as f64));
                 grey_level(at_end, t.all_scroll, max, first_x, open_t)
             }
         };
-        // The ruler is the panel's own, at its top.
-        let ruler = 0.0;
-        // Side by side, each card is a deck, taller than a card in time.
-        let below = open_t * chrono::below(scale.slotted());
+        let words = t.strip_words(status, within);
+        let (ruler, below) = (words.ruler, words.below);
         let width = t.chrono_width;
         let colors = Colors::new(p);
         let cards_top = ruler + STRIP_BAND + chrono::STEM;
@@ -111,7 +133,8 @@ impl Timelines {
             || grow.going()
             || opening
             || decks_moving
-            || t.focus_moving(Instant::now())
+            || t.focus_moving(now)
+            || t.maxed_moving(now)
             || (time.is_some() && zooming);
         let strip_bounds = Rc::new(Cell::new(None::<Bounds<Pixels>>));
         // The dots as last painted, for Ctrl+wheel on one.
@@ -122,7 +145,6 @@ impl Timelines {
             .filter(|(p, _)| *p == path)
             .map(|&(_, row)| row);
         let web = graph.as_ref().and_then(|g| g.info.web.clone());
-        let checkout = checkout_label(graph.as_deref());
         let status_color = crate::view::status_color(status, p);
 
         let painter = StripPaint {
@@ -178,26 +200,19 @@ impl Timelines {
             .children(maxed)
             .into_any_element();
 
-        let status_text = match &error {
-            Some(_) if status.error.is_none() => "history unreadable".to_string(),
-            _ => status.label(),
-        };
         // Its icon and words are the scene's parts, drawn over this: here
         // only where the mouse finds them, and what it says when it rests.
         let mut lines = vec![(status.name.clone(), p.text)];
         if float {
-            lines.push((checkout.clone(), p.muted));
+            lines.push((words.checkout.clone(), p.muted));
         }
-        lines.push((status_text.clone(), status_color));
+        lines.push((words.status.clone(), status_color));
         lines.extend(crate::view::status_details(status, p));
-        let label = strip_label(this, index, status, p, within, lines, wheel);
+        let label = strip_label(this, status, p, within, lines, wheel);
         Strip {
             graph: graph_slot,
             label,
-            checkout,
-            status: status_text,
-            ruler,
-            below,
+            words,
         }
     }
 
@@ -468,7 +483,7 @@ impl StripPaint {
         let dots = window.with_content_mask(Some(ContentMask { bounds: mask }), |window| {
             let pose = StripPose {
                 scroll: self.scroll,
-                grow: self.grow,
+                grow: self.grow.clone(),
                 copied: self.copied,
                 dirty: self.dirty,
                 ink: self.ink,
@@ -705,7 +720,8 @@ fn strip_wheel(entity: Entity<Timelines>, path: PathBuf, within: StripIn) -> Whe
         };
         // The list would read a sideways delta as a vertical one.
         cx.stop_propagation();
-        entity.update(cx, |t, cx| t.scroll(&path, dx, all, within, cx));
+        let step = crate::motion::step_of(e);
+        entity.update(cx, |t, cx| t.scroll(&path, dx, (all, step), within, cx));
     })
 }
 
@@ -793,7 +809,6 @@ impl GraphWheel {
 /// over it, which scrolls its rows.
 fn strip_label(
     this: &Entity<Timelines>,
-    index: usize,
     status: &RepoStatus,
     p: &Palette,
     within: StripIn,
@@ -803,10 +818,11 @@ fn strip_label(
     let this = this.clone();
     let path = status.path.clone();
     div()
-        .id(("label", index))
+        // Its wash goes along with it as the rows change places.
+        .id(gpui::ElementId::Path(path.as_path().into()))
         .size_full()
         .cursor_pointer()
-        .hover(|s| s.bg(p.hover))
+        .child(crate::motion::lit(p.wash(0.0), true))
         .when(within == StripIn::Panel, |d| {
             let status = status.clone();
             d.on_scroll_wheel(move |e: &ScrollWheelEvent, _, cx| wheel(e, cx))

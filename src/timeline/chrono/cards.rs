@@ -155,7 +155,7 @@ impl Timelines {
         let mut out = Vec::new();
         let mut moving = false;
         // Side by side, decks, as tall as the layout has come.
-        let (scale, _) = self.scale(Instant::now());
+        let (scale, _) = self.scale(crate::motion::now());
         if self.ruler.level.is_some()
             && let Some(slots) = scale.slots.clone()
         {
@@ -630,7 +630,8 @@ impl Timelines {
             .bg(p.bg)
             .opacity(fade)
             .cursor_pointer()
-            .hover(|d| d.bg(p.hover).opacity(1.0))
+            .hover(|d| d.opacity(1.0))
+            .child(crate::motion::lit(p.wash(5.0), true))
             .child(div().size(px(7.0)).rounded_full().bg(color).flex_none())
             .child(
                 div()
@@ -687,7 +688,7 @@ impl Timelines {
         let Draw {
             path, colors, p, ..
         } = d;
-        let now = Instant::now();
+        let now = crate::motion::now();
         let row = STACK_LINE + DECK_GAP;
         let top = DECK_AROUND * row;
         let height = DECK_FRAME;

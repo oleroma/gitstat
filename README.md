@@ -102,7 +102,8 @@ its sync state.
 Below the header runs the repo's history, newest at the top. The wheel
 over it scrolls it; anywhere else in the window, column headers included, the
 wheel scrolls the table sideways. Pressing and dragging pans the table
-sideways, up and down or diagonally. A double-click on the health bar takes
+sideways, up and down or diagonally; let go while moving, it carries on until
+the next press. A double-click on the health bar takes
 every column back to its top. With
 **Settings ▸ Status views ▸ Scroll columns together** (on by default) every column scrolls with it, row
 for row like the panel's strips, and thin lines between the rows line them
@@ -715,6 +716,9 @@ folder-icon tests. They also run on Linux, where only `--once` is available.
 - `src/view.rs`, `src/panel.rs` and `src/overlay.rs` are the status window,
   the flyout panel and the corner badge; `src/layout.rs` and `src/win.rs`
   place them.
+- `src/motion.rs` is how everything answers the mouse: one clock for each
+  frame, the spring every wash, scroll and switch moves by, and (in
+  `src/motion/`) the parts that draw them.
 - `src/tray.rs` owns the notification-area icon and menu
   ([tray-icon](https://crates.io/crates/tray-icon)). `src/icon.rs` draws the
   tray and folder icons, anti-aliased at their exact pixel sizes (the tray's

@@ -20,6 +20,7 @@
 //! then what only the ending view shows fades in.
 
 use crate::layout::Rect;
+use crate::motion::Washes;
 use crate::view::{self, Ui};
 use crate::{panel, win};
 use gpui::{App, Global, Window};
@@ -45,6 +46,11 @@ const OPEN_WAIT: Duration = Duration::from_millis(1500);
 /// no longer holds up the windows.
 const STUCK: Duration = Duration::from_secs(12);
 const POLL: Duration = Duration::from_millis(4);
+/// How often it is looked whether a flip is over, for what it held back.
+const STILL_POLL: Duration = Duration::from_millis(20);
+/// How long the flip back waits for the big window's washes to go out:
+/// longer than they take, should it no longer draw.
+const UNLIT_WAIT: Duration = Duration::from_millis(200);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Direction {
@@ -113,7 +119,12 @@ struct Slot {
     called_off: bool,
     /// What was asked for meanwhile, in order.
     pending: Vec<Pending>,
+    /// What came in meanwhile and would change what the flip draws, in
+    /// order.
+    held_back: Vec<HeldBack>,
 }
+
+type HeldBack = Box<dyn FnOnce(&mut App)>;
 
 impl Global for Slot {}
 
@@ -122,6 +133,9 @@ thread_local! {
     /// window has painted in its own window.
     static PAINTED: Cell<Option<Instant>> = const { Cell::new(None) };
     static WINDOW_FRAMES: Cell<u64> = const { Cell::new(0) };
+    /// The big window's last frame had nothing lit under the mouse, as a
+    /// flip out of it starts from.
+    static WINDOW_UNLIT: Cell<bool> = const { Cell::new(false) };
 }
 
 /// The flip's frame drawn last, as (panel, turn, window) in thousandths;
@@ -179,6 +193,7 @@ pub fn painted() {
 /// The big window has painted a frame in its own window.
 pub fn window_drew() {
     WINDOW_FRAMES.set(WINDOW_FRAMES.get() + 1);
+    WINDOW_UNLIT.set(!crate::motion::take_washed());
 }
 
 /// `t` eased in and out.
@@ -353,6 +368,8 @@ fn finish(cx: &mut App) {
             }
             panel::close(cx);
             table_in_time_again(cx);
+            // What is under the mouse lights only now.
+            redraw_window(cx);
         }
         Direction::Close => {
             // It goes anyway.
@@ -382,6 +399,54 @@ pub fn running(cx: &App) -> bool {
         s.waiting.is_some_and(|(t, _)| t.elapsed() < STUCK)
             || s.run.as_ref().is_some_and(|r| r.since.elapsed() < STUCK)
     })
+}
+
+/// Runs `then` now, or once the flip under way or about to start is over:
+/// for what would change the pictures it is turning, or draw a window
+/// beside it. All of it lands in one update, in the order it came. Not to
+/// be called from inside an update of what `then` updates.
+pub fn when_still(cx: &mut App, then: impl FnOnce(&mut App) + 'static) {
+    if !running(cx) {
+        apply_held_back(cx);
+        then(cx);
+        return;
+    }
+    let held_back = &mut cx.default_global::<Slot>().held_back;
+    held_back.push(Box::new(then));
+    if held_back.len() > 1 {
+        return;
+    }
+    // Asked for until it is so, however the flip ends: landed, called
+    // off, or stuck.
+    cx.spawn(async move |cx| {
+        while cx.update(|cx| running(cx)).unwrap_or(false) {
+            cx.background_executor().timer(STILL_POLL).await;
+        }
+        cx.update(apply_held_back).ok();
+    })
+    .detach();
+}
+
+fn apply_held_back(cx: &mut App) {
+    for then in std::mem::take(&mut cx.default_global::<Slot>().held_back) {
+        then(cx);
+    }
+}
+
+/// How the washes under the mouse are drawn in `window` now.
+pub fn washes(window: &Window, cx: &App) -> Washes {
+    if !running(cx) {
+        return Washes::Live;
+    }
+    let me = window.window_handle();
+    let panel = cx.try_global::<panel::PanelSlot>().and_then(|s| s.handle());
+    if view::is_window(me, cx) {
+        Washes::Released
+    } else if pose(cx).is_some() && panel.is_some_and(|h| gpui::AnyWindowHandle::from(h) == me) {
+        Washes::Held
+    } else {
+        Washes::Live
+    }
 }
 
 /// Which way the flip under way, or about to start, goes.
@@ -615,6 +680,13 @@ fn redraw_stage(cx: &mut App) {
     }
 }
 
+/// Redraws the big window.
+fn redraw_window(cx: &mut App) {
+    if let Some(handle) = view::window_handle(cx) {
+        handle.update(cx, |_, window, _| window.refresh()).ok();
+    }
+}
+
 /// Opens the big window from the panel, scrolled to `focus` if given, with
 /// the flip when it's on. Called from the panel's own handlers; closes the
 /// panel either way.
@@ -745,9 +817,7 @@ fn start_open(cx: &mut App) {
                 match drawn_from {
                     None => {
                         drawn_from = Some(WINDOW_FRAMES.get());
-                        if let Some(handle) = view::window_handle(cx) {
-                            handle.update(cx, |_, window, _| window.refresh()).ok();
-                        }
+                        redraw_window(cx);
                         None
                     }
                     Some(from) if WINDOW_FRAMES.get() > from => {
@@ -918,6 +988,10 @@ fn start_close(direction: Direction, cx: &mut App) -> bool {
     if let Some(t) = cx.try_global::<Ui>().map(|ui| ui.timelines.clone()) {
         t.update(cx, |t, cx| t.drop_hover(cx));
     }
+    // The button that closed it, lit under the mouse, goes dark on the
+    // screen before the picture without it takes its place.
+    WINDOW_UNLIT.set(false);
+    cx.defer(redraw_window);
     let opened = Instant::now();
     cx.spawn(async move |cx| {
         // Until the panel's window is where it belongs and has drawn the
@@ -943,7 +1017,12 @@ fn start_close(direction: Direction, cx: &mut App) -> bool {
                         redraw_stage(cx);
                         None
                     }
-                    Some(from) if frames >= from + 2 => Some(true),
+                    Some(from)
+                        if frames >= from + 2
+                            && (WINDOW_UNLIT.get() || opened.elapsed() > UNLIT_WAIT) =>
+                    {
+                        Some(true)
+                    }
                     Some(_) => {
                         redraw_stage(cx);
                         None

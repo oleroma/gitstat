@@ -25,6 +25,8 @@ mod layout;
 #[cfg(any(windows, test))]
 mod monitor;
 #[cfg(any(windows, test))]
+mod motion;
+#[cfg(any(windows, test))]
 mod notify;
 #[cfg(any(windows, test))]
 mod repo_graph;

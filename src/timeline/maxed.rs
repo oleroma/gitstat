@@ -7,8 +7,9 @@
 use super::card::CardText;
 use super::chrono::{FLIP_NOTCH, diff_blocks};
 use super::column::STATS_RETRY;
-use super::{Colors, Draw, Timelines};
+use super::{Colors, Draw, Scroll, Timelines, rolled, scrolled};
 use crate::history::{self, FileStat};
+use crate::motion::{PLACE_EPS, Step, now, step_of};
 use crate::view::Palette;
 use gpui::{
     AnyElement, App, AppContext, Context, ElementId, Entity, InteractiveElement, IntoElement,
@@ -25,6 +26,8 @@ pub(super) struct Maxed {
     pub path: PathBuf,
     pub ids: Vec<String>,
     pub scroll: f32,
+    /// How it gets there, while it is on its way.
+    pub rolling: Option<Scroll>,
     pub tall: f32,
     pub seen: f32,
 }
@@ -43,6 +46,7 @@ impl Timelines {
                 path: path.to_path_buf(),
                 ids,
                 scroll: 0.0,
+                rolling: None,
                 tall: 0.0,
                 seen: 0.0,
             });
@@ -68,36 +72,44 @@ impl Timelines {
             if result.is_err() {
                 retry.timer(STATS_RETRY).await;
             }
-            this.update(cx, |this, cx| {
+            Self::land(this, cx, move |this, cx| {
                 this.files_pending.remove(&id);
                 if let Ok(files) = result {
                     this.files.insert(id, Arc::new(files));
                 }
                 cx.notify();
-            })
-            .ok();
+            });
         })
         .detach();
     }
 
     /// The wheel on the open commit: Ctrl flips its stack, else it reads
     /// on down it.
-    fn maxed_wheel(&mut self, dy: f32, ctrl: bool, cx: &mut Context<Self>) {
+    fn maxed_wheel(&mut self, dy: f32, ctrl: bool, step: Step, cx: &mut Context<Self>) {
         let Some(m) = self.maxed.as_mut() else {
             return;
         };
         if ctrl {
             let (lead, n) = (m.ids[0].clone(), m.ids.len());
             m.scroll = 0.0;
+            m.rolling = None;
             self.flip(&lead, n, dy, cx);
             return;
         }
         let max = (m.tall - m.seen).max(0.0);
         let to = (m.scroll - dy * NOTCH / FLIP_NOTCH).clamp(0.0, max);
         if (to - m.scroll).abs() > 0.01 {
+            m.rolling = rolled(to, (m.scroll, m.rolling), PLACE_EPS, step, now());
             m.scroll = to;
             cx.notify();
         }
+    }
+
+    /// The commit open whole is being scrolled.
+    pub(super) fn maxed_moving(&self, now: std::time::Instant) -> bool {
+        self.maxed
+            .as_ref()
+            .is_some_and(|m| scrolled(m.scroll, m.rolling, PLACE_EPS, now).1)
     }
 
     /// `path`'s commit open whole, filling what holds it, or `None`.
@@ -183,7 +195,8 @@ impl Timelines {
                     .into_any_element(),
             );
         }
-        let scroll = m.scroll.min((m.tall - m.seen).max(0.0));
+        let (scroll, _) = scrolled(m.scroll, m.rolling, PLACE_EPS, now());
+        let scroll = scroll.clamp(0.0, (m.tall - m.seen).max(0.0));
         let more = m.tall - m.seen - scroll > 0.5;
         let (wheel, closer, measure, wanter) =
             (this.clone(), this.clone(), this.clone(), this.clone());
@@ -251,7 +264,8 @@ impl Timelines {
                     cx.stop_propagation();
                     let dy = f32::from(e.delta.pixel_delta(px(FLIP_NOTCH)).y);
                     let ctrl = e.modifiers.control;
-                    wheel.update(cx, |t, cx| t.maxed_wheel(dy, ctrl, cx));
+                    let step = step_of(e);
+                    wheel.update(cx, |t, cx| t.maxed_wheel(dy, ctrl, step, cx));
                 })
                 .on_mouse_down(MouseButton::Right, move |_, _, cx| {
                     cx.stop_propagation();

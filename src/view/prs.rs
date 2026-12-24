@@ -84,7 +84,7 @@ pub(super) fn pr_row(
         .px_4()
         .py(px(6.))
         .cursor_pointer()
-        .hover(|style| style.bg(p.hover))
+        .child(motion::lit(p.wash(0.0), true))
         .tooltip(tip(lines, p))
         .on_click(move |_, window, cx| {
             cx.open_url(&url);
@@ -146,12 +146,12 @@ pub(super) fn pr_rows(
             .text_xs()
             .font_weight(gpui::FontWeight::SEMIBOLD)
             .text_color(if asked > 0 { p.amber } else { p.muted })
+            .when(fold.is_some(), |d| d.child(motion::lit(p.wash(0.0), true)))
             .child(div().flex_1().min_w_0().truncate().child(text(heading)));
         let head = match fold {
             Some((folded, toggle)) => head
                 .when(folded, |d| d.pb_3())
                 .cursor_pointer()
-                .hover(|style| style.bg(p.hover))
                 .child(div().flex_none().text_color(p.muted).child(text(if folded {
                     "▸"
                 } else {
@@ -241,10 +241,18 @@ pub(crate) fn prs_block(state: &AppState, mode: Mode, p: &Palette, cx: &App) -> 
         .children(rows);
     Some(match mode {
         Mode::Panel => block.into_any_element(),
-        Mode::Window => block
-            .max_h(px(WINDOW_PRS_HEIGHT))
-            .overflow_y_scroll()
-            .track_scroll(&PRS_SCROLL.with(Clone::clone))
-            .into_any_element(),
+        Mode::Window => {
+            let rolling = PRS_SCROLL.with(Clone::clone);
+            block
+                .max_h(px(WINDOW_PRS_HEIGHT))
+                .overflow_y_hidden()
+                .track_scroll(&rolling.scroll)
+                .on_scroll_wheel(move |e, window, cx| {
+                    if !crate::flip::running(cx) {
+                        rolling.turned_list(e, window);
+                    }
+                })
+                .into_any_element()
+        }
     })
 }
