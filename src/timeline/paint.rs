@@ -198,31 +198,47 @@ pub(super) fn paint_strip(
         };
         let id = &g.commits[row].id;
         let head = g.ctx.refs.is_head(id);
-        let r = grow.radius(Dot::Commit(row), DOT, DOT_HOVER);
+        // A new commit's dot grows into its place.
+        let born = grow.born(row);
+        let r = grow.radius(Dot::Commit(row), DOT, DOT_HOVER) * born;
         let c = (f32::from(center.x), f32::from(center.y));
         if copied == Some(row) && tree {
             // Its id just went to the clipboard.
             let ring = r + 3.0;
             ink::circle(window, c, ring, None, Some((1.0, colors.head, false)));
         }
-        if !tree {
+        if !tree || born <= 0.0 {
         } else if head {
-            ink::circle(window, c, r + 3.0, Some(colors.head.opacity(0.22)), None);
+            ink::circle(
+                window,
+                c,
+                r + 3.0 * born,
+                Some(colors.head.opacity(0.22)),
+                None,
+            );
             ink::circle(window, c, r, Some(colors.head), None);
         } else if node.class == Class::Unpulled || node.merge {
             // Merges and not-yet-pulled commits are rings; a merge's is smaller.
             // Filled with the background, so the noodles under it don't
             // show through the ring.
             let r = if node.merge { r - 0.5 } else { r };
-            ink::circle(window, c, r, Some(colors.bg), Some((1.5, color, false)));
+            let ring = (1.5 * born, color, false);
+            ink::circle(window, c, r, Some(colors.bg), Some(ring));
         } else {
             ink::circle(window, c, r, Some(color), None);
         }
-        if !marks {
+        if !marks || born <= 0.0 {
             continue;
         }
+        let shown = if head { colors.head } else { color };
+        alive::glow(window, c, r, shown, grow.glow(row, id));
         if g.ctx.refs.at(id).iter().any(|r| matches!(r, Ref::Tag(_))) {
-            diamond(point(center.x, center.y - px(r + 4.0)), 2.5, color, window);
+            diamond(
+                point(center.x, center.y - px(r + 4.0)),
+                2.5 * born,
+                color,
+                window,
+            );
         }
         if g.stashes_at(row).next().is_some() {
             stash(

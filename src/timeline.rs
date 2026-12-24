@@ -9,6 +9,7 @@
 //! canvas that paints only the dots and noodles in view and hit-tests the
 //! mouse against the dots it painted.
 
+mod alive;
 mod card;
 mod chrono;
 mod column;
@@ -157,6 +158,10 @@ struct Slot {
     top: f32,
     /// Like `glide`, for `top`.
     top_glide: Option<Scroll>,
+    /// New commits landing: how far from there the tree still shows.
+    landing: motion::Landing,
+    /// Whether it had uncommitted changes when last heard.
+    dirty: Option<bool>,
 }
 
 /// How a strip or a column gets to where it goes.
@@ -288,6 +293,9 @@ fn progress(start: Instant, now: Instant, over: Duration) -> f32 {
 struct Grow {
     dots: Vec<(Dot, f32)>,
     going: bool,
+    /// The new commits' dots, by row, as far as they have come.
+    born: Vec<(usize, motion::Size)>,
+    halos: alive::Halos,
 }
 
 impl Grow {
@@ -384,6 +392,12 @@ pub struct Timelines {
     /// Line stats by commit id, read on first hover.
     stats: HashMap<String, Stat>,
     stats_pending: HashSet<String>,
+    /// The commits that came since the last look; a flip has the next
+    /// reading of them wait.
+    unseen: alive::Unseen,
+    unseen_waits: bool,
+    /// The commit to glide to once its history is read.
+    seek_commit: Option<(PathBuf, String)>,
     /// A repo whose column big mode should bring into view.
     focus: Option<PathBuf>,
     /// Each repo's GitHub PRs by branch, given to its graph as it lands.
@@ -617,6 +631,9 @@ impl Timelines {
             copied_generation: 0,
             stats: HashMap::new(),
             stats_pending: HashSet::new(),
+            unseen: Default::default(),
+            unseen_waits: false,
+            seek_commit: None,
             focus: None,
             prs: HashMap::new(),
             expanded: HashMap::new(),
@@ -795,6 +812,8 @@ impl Timelines {
         for path in wanted {
             self.shown(&path, cx);
         }
+        self.note_dirty(&state.read(cx).statuses, cx);
+        self.read_unseen(state, cx);
     }
 
     /// Takes in the trees as the last run left them (snapshot.rs). A repo's
@@ -956,6 +975,9 @@ impl Timelines {
             .filter(|_| reload)
             .map(|a| (a, self.before(a)))
             .collect();
+        if let Ok(Loaded::Graph(Some(g))) = &result {
+            self.land_new(&path, g, motion::now());
+        }
         let Some(slot) = self.slots.get_mut(&path) else {
             return;
         };
@@ -991,8 +1013,10 @@ impl Timelines {
                     self.open_month(a, false);
                     self.follow(a, was);
                 }
+                self.go_on_seeking(&path, cx);
             }
             Ok(Loaded::Graph(None)) => {
+                slot.landing.slide((0.0, 0.0), motion::now());
                 slot.loading = false;
                 slot.failed = false;
                 slot.error = None;
@@ -1008,12 +1032,14 @@ impl Timelines {
                 if let Some(a) = self.seek_oldest {
                     self.seek_end(a, true, cx);
                 }
+                self.go_on_seeking(&path, cx);
             }
             Ok(Loaded::Page(More::Reload)) => self.reload(path.clone(), cx),
             // A repo with a graph keeps it, and its status label: a page
             // of older history that failed (or a reload) is no reason to
             // call the whole history unreadable.
             Err(_) if slot.graph.is_some() => {
+                slot.landing.slide((0.0, 0.0), motion::now());
                 if slot.loading_more && !slot.loading {
                     slot.more_failed = Some(Instant::now());
                 }
@@ -1062,6 +1088,7 @@ impl Timelines {
         within: StripIn,
         cx: &mut Context<Self>,
     ) {
+        self.seek_commit = None;
         let now = motion::now();
         let mut more = Vec::new();
         let width = match within {
@@ -1143,7 +1170,9 @@ impl Timelines {
             slot.glide = None;
             slot.top = 0.0;
             slot.top_glide = None;
+            slot.landing = Default::default();
         }
+        self.seek_commit = None;
         self.table_top = 0.0;
         self.all_scroll = 0.0;
         self.open.clear();
@@ -1162,6 +1191,7 @@ impl Timelines {
         self.open_moving(now)
             || self.maxed_moving(now)
             || self.chrono_moving(now)
+            || self.alive(now)
             || self.expanded.keys().any(|p| self.health_shown(p, now).1)
             || self
                 .slots
@@ -1174,8 +1204,10 @@ impl Timelines {
     /// when all are there already.
     pub fn glide_newest(&mut self, over: Duration, cx: &mut Context<Self>) -> bool {
         let now = motion::now();
+        self.seek_commit = None;
         let mut moving = false;
         for slot in self.slots.values_mut() {
+            slot.landing.hurry(now);
             if slot.shown_scroll(now).0.abs() > 0.5 {
                 slot.glide_over(0.0, now, over);
                 moving = true;
@@ -1191,6 +1223,7 @@ impl Timelines {
                 slot.top_glide = None;
             }
         }
+        moving |= self.alive(now);
         self.table_top = 0.0;
         self.all_scroll = 0.0;
         // Open rows close with the glide, so the flip starts from rows at
@@ -1270,10 +1303,13 @@ impl Timelines {
             .filter(|d| d.repo == path && d.dirty == dirty)
             .map(|d| (d.dot, d.size.shown(now, motion::STRENGTH_EPS)))
             .collect();
-        Grow {
+        let mut grow = Grow {
             going: shown.iter().any(|(_, (_, moving))| *moving),
             dots: shown.into_iter().map(|(dot, (k, _))| (dot, k)).collect(),
-        }
+            ..Default::default()
+        };
+        self.liven(path, &mut grow, now);
+        grow
     }
 
     /// The mouse moved to `pos` over `path`'s strip, onto a dot (`hit`) or
@@ -1369,15 +1405,22 @@ impl Timelines {
         self.regrow(now);
         self.hover_generation += 1;
         self.card = sliding;
+        if sliding {
+            self.rested();
+        }
         if self.hover.is_some() && !sliding {
             let generation = self.hover_generation;
             let timer = cx.background_executor().timer(CARD_DELAY);
             cx.spawn(async move |this, cx| {
                 timer.await;
                 this.update(cx, |this, cx| {
-                    if this.hover_generation == generation
-                        && this.hover.as_ref().is_some_and(|h| h.card)
-                    {
+                    if this.hover_generation != generation {
+                        return;
+                    }
+                    if this.rested() {
+                        cx.notify();
+                    }
+                    if this.hover.as_ref().is_some_and(|h| h.card) {
                         this.card = true;
                         this.card_shown += 1;
                         let hover = this.hover.clone();

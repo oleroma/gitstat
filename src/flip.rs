@@ -574,7 +574,8 @@ fn newest_first(direction: Direction, then: impl FnOnce(&mut App) + 'static, cx:
         };
         t.glide_newest(wait, cx) || time
     });
-    let view = view::glide_to_start(from_panel, wait, cx);
+    // The panel's rows on their way to other places get there first too.
+    let view = view::glide_to_start(from_panel, wait, cx) || view::settling();
     note(format!(
         "{direction:?}: glide home: trees {trees}, view {view}"
     ));
@@ -642,15 +643,19 @@ fn enabled(cx: &App) -> bool {
 
 /// A filter typed in one view would be cleared by the other as it opens:
 /// cleared before the flip instead, so the flip turns what that one shows.
-fn clear_filter(cx: &mut App) {
-    if let Some(state) = cx.try_global::<Ui>().map(|ui| ui.state.clone())
-        && !state.read(cx).filter.is_empty()
-    {
-        state.update(cx, |s, cx| {
-            s.filter.clear();
-            cx.notify();
-        });
+/// True when there was one.
+fn clear_filter(cx: &mut App) -> bool {
+    let Some(state) = cx.try_global::<Ui>().map(|ui| ui.state.clone()) else {
+        return false;
+    };
+    if state.read(cx).filter.is_empty() {
+        return false;
     }
+    state.update(cx, |s, cx| {
+        s.filter.clear();
+        cx.notify();
+    });
+    true
 }
 
 /// Whether the flip can draw a window whose inside is `rect` on the
@@ -724,7 +729,10 @@ pub fn open_window(panel: &mut Window, focus: Option<PathBuf>, cx: &mut App) {
     }
     let flip = enabled(cx) && !view::window_open(cx) && panel::shows(cx);
     if flip {
-        clear_filter(cx);
+        if clear_filter(cx) {
+            // Its rows glide back in, once it is drawn again.
+            view::note_settling(view::Mode::Panel, true);
+        }
         let handle = panel.window_handle();
         let again = focus.clone();
         if newest_first(

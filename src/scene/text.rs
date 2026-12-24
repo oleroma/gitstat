@@ -12,6 +12,8 @@
 //! [`paint`] draws a line for a part the scene places; [`text`] is the
 //! element for words inside ordinary GPUI layouts.
 
+use super::panel::line_height;
+use crate::layout::Rect;
 use gpui::{
     App, AvailableSpace, Bounds, Element, ElementId, FontWeight, GlobalElementId, Hsla,
     InspectorElementId, IntoElement, LayoutId, LineLayout, Pixels, SharedString, Style, TextAlign,
@@ -173,6 +175,20 @@ pub fn paint(
         shift,
         look.color,
     );
+}
+
+/// Where [`paint`] sets `glyph`, centred in the line box `r`: the pen's
+/// place on its baseline, device px.
+pub fn origin(window: &Window, glyph: char, look: &Look, r: Rect) -> (f32, f32) {
+    let s = window.scale_factor();
+    let words = SharedString::from(glyph.to_string());
+    let runs = [run(words.len(), look, window)];
+    let line = window
+        .text_system()
+        .shape_line(words, px(look.size), &runs, None);
+    let left = (r.width() as f32 - f32::from(line.width) * s) / 2.0;
+    let y = r.top + baseline(&line, line_height(look.size), s);
+    (r.left as f32 + left, y as f32)
 }
 
 /// A line's baseline below its box's top, device px: where GPUI puts it,

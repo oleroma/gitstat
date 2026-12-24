@@ -224,6 +224,7 @@ impl Scene {
                     colors: [p.green, p.amber, p.red],
                     track: p.hover,
                     checking,
+                    shown: None,
                 },
             )));
         }

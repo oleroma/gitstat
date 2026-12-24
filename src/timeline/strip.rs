@@ -66,8 +66,11 @@ impl Timelines {
         let graph = slot.and_then(|s| s.graph.clone());
         let now = crate::motion::now();
         let (scroll, gliding) = slot.map_or((0.0, false), |s| s.shown_scroll(now));
+        // New commits landing: it shows this far from there.
+        let slid = slot.map_or(0.0, |s| s.landing.slid(now).0) * STEP;
         let dirty = status.dirty;
         let grow = t.grow(&path, dirty, now);
+        let grow = if float { grow.quiet() } else { grow };
         // Opened into its chronology: how far, and the ruler it is on.
         let (open_t, opening) = if float {
             (0.0, false)
@@ -150,6 +153,7 @@ impl Timelines {
         let painter = StripPaint {
             graph,
             scroll,
+            slid,
             grow,
             copied,
             dirty,
@@ -341,6 +345,8 @@ fn checkout_label(graph: Option<&RepoGraph>) -> String {
 struct StripPaint {
     graph: Option<Arc<RepoGraph>>,
     scroll: f32,
+    /// How much further it shows, on its way there: its fades don't move.
+    slid: f32,
     grow: Grow,
     copied: Option<usize>,
     dirty: bool,
@@ -483,7 +489,7 @@ impl StripPaint {
         let time = self.time.as_ref().map(|(s, t)| (s, *t));
         let dots = window.with_content_mask(Some(ContentMask { bounds: mask }), |window| {
             let pose = StripPose {
-                scroll: self.scroll,
+                scroll: self.scroll + self.slid,
                 grow: self.grow.clone(),
                 copied: self.copied,
                 dirty: self.dirty,

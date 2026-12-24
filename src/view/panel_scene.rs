@@ -18,9 +18,11 @@ use super::{
 };
 use crate::config::Section;
 use crate::git::RepoStatus;
+use crate::icon::FolderState;
 use crate::layout::Rect;
 use crate::motion::{self, LitLook, Rolling};
 use crate::panel;
+use crate::scene::lists::{Frame, Go, ListMotion, RowShown, Shown};
 use crate::scene::paint;
 use crate::scene::panel::{self as place, HEADLINE, MARK, SMALL, TINY, line_height};
 use crate::scene::parts::{Key, Part, Picture, Sheet, What};
@@ -34,8 +36,11 @@ use gpui::{
     LayoutId, ParentElement, Pixels, ScrollWheelEvent, SharedString, Style, Styled, Window, div,
     point, prelude::*, px, relative, size,
 };
+use std::cell::RefCell;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Instant;
 
 /// A button on the top bar.
 struct Button {
@@ -43,7 +48,8 @@ struct Button {
     glyph: SharedString,
     /// The glyph's font, when not the window's own.
     family: Option<&'static str>,
-    enabled: bool,
+    /// How far it is turned, of a whole turn: 0 is as it is written.
+    turned: f32,
     slot: Option<AnyElement>,
 }
 
@@ -67,6 +73,8 @@ struct RowPart {
     color: Hsla,
     /// Its default branch's checks fail.
     red: bool,
+    /// Since when it is being checked.
+    checking: Option<Instant>,
     checkout: SharedString,
     status: SharedString,
     /// Makes its tree and where the mouse finds its label, once the list
@@ -88,6 +96,13 @@ pub(super) struct PanelScene {
     /// The health bar's counts, and whether a check runs.
     health: Option<([usize; 3], bool)>,
     day: Option<day::DayPart>,
+    /// Its edges, on their way to other counts.
+    shares: Option<[f32; 2]>,
+    /// What moves by itself in the list, and what filters it.
+    lists: Rc<RefCell<ListMotion>>,
+    filter: String,
+    /// The panel draws itself: not a flip.
+    live: bool,
     buttons: Vec<Button>,
     sections: Vec<SectionPart>,
     tail: Vec<AnyElement>,
@@ -105,6 +120,12 @@ pub(super) struct PanelScene {
     digest: (f32, Option<AnyElement>),
 }
 
+/// How strongly a row is washed in its status's colour as that changes.
+const WASH: f32 = 0.16;
+/// How wide the line of a row being checked is, and the keyboard's mark's,
+/// logical px.
+const MARK_LINE: f32 = 2.0;
+
 /// How wide the panel's inner edge is held, logical px.
 const EDGE_GRIP: f32 = 6.0;
 
@@ -115,6 +136,8 @@ pub(super) struct Laid {
     at: (i32, i32),
     /// The next frame differs: it is sliding.
     moving: bool,
+    /// How the list's parts show on their way.
+    shown: Shown,
     counts: Vec<(SharedString, Hsla)>,
     /// What follows the rows and the bottom bar, measured, yet to be put
     /// where they go.
@@ -127,6 +150,8 @@ pub(super) struct Laid {
 pub(super) struct Slots {
     top: Vec<AnyElement>,
     listed: Vec<AnyElement>,
+    /// The rows passing over the others, bottom to top.
+    lifted: Vec<Vec<AnyElement>>,
     footer: Option<AnyElement>,
     list: Hitbox,
     list_bounds: Bounds<Pixels>,
@@ -280,7 +305,7 @@ impl PanelScene {
             .take()
             .map(|slot| measure(slot, room_w, s, alpha, window, cx));
         let wanted = dev(-self.scroll.scroll.offset().y);
-        let layout = place::layout(&place::Spec {
+        let mut layout = place::layout(&place::Spec {
             scale: s,
             width: room_w,
             max_height: room_h,
@@ -302,6 +327,26 @@ impl PanelScene {
                 .set_offset(point(px(0.0), px(-(layout.scroll as f32) / s)));
         }
         self.reveal(&layout, s, window);
+        let frame = Frame {
+            rows: self
+                .sections
+                .iter()
+                .filter(|sec| sec.open)
+                .flat_map(|sec| &sec.rows)
+                .map(|r| (r.repo.path.as_path(), FolderState::of(&r.repo), r.checking))
+                .collect(),
+            filter: &self.filter,
+            wanted,
+            live: self.live,
+        };
+        let shown = self
+            .lists
+            .borrow_mut()
+            .frame(&mut layout, &frame, motion::now());
+        if self.live {
+            let settling = shown.settling || self.shares.is_some();
+            super::note_settling(super::Mode::Panel, settling);
+        }
         let (at, moving) = match panel::sheet(layout.size.1, window, cx) {
             Some(sheet) => (sheet.at, sheet.moving),
             None => ((dev(bounds.origin.x), dev(bounds.origin.y)), false),
@@ -315,7 +360,8 @@ impl PanelScene {
         Laid {
             layout,
             at,
-            moving,
+            moving: moving || shown.moving,
+            shown,
             counts,
             tail,
             footer: footer.map(|(el, _)| el),
@@ -389,6 +435,7 @@ impl PanelScene {
                     colors: [p.green, p.amber, p.red],
                     track: p.hover,
                     checking,
+                    shown: self.shares,
                 },
             ));
             for (i, ((t, color), r)) in laid.counts.iter().zip(h.counts).enumerate() {
@@ -404,11 +451,18 @@ impl PanelScene {
             parts.extend(day.parts(at, sh));
         }
         for (button, r) in self.buttons.iter().zip(&h.buttons) {
-            let color = if button.enabled {
-                p.text
-            } else {
-                p.text.opacity(0.4)
-            };
+            let color = p.text;
+            let turning = button.glyph.chars().next().filter(|_| button.turned > 0.0);
+            if let Some(glyph) = turning {
+                let what = What::Turned {
+                    glyph,
+                    look: Look::new(HEADLINE, color),
+                    angle: button.turned,
+                };
+                let r = sh(centred(*r, HEADLINE, s));
+                parts.push(Part::new(button.key.clone(), r, what));
+                continue;
+            }
             parts.push(
                 Part::words(
                     button.key.clone(),
@@ -429,8 +483,28 @@ impl PanelScene {
         let corners = if l.footer.is_some() { 0.0 } else { inner };
         parts
             .push(Part::fill(Key::Body, sh(l.list), p.surface).radii([0.0, 0.0, corners, corners]));
+        if let Some(mark) = laid.shown.cursor {
+            let line = Rect::new(
+                mark.left,
+                mark.top,
+                mark.left + place::px(MARK_LINE, s),
+                mark.bottom,
+            );
+            parts.push(Part::fill(own.clone(), sh(mark), p.press).clipped());
+            parts.push(Part::fill(own.clone(), sh(line), p.button).clipped());
+        }
+        // What comes in shows as the ground over it goes.
+        let coming = |r: Rect, strength: f32| {
+            let ground = p.surface.opacity(1.0 - strength);
+            (strength < 1.0).then(|| Part::fill(Key::Own, sh(r), ground).over().clipped())
+        };
         let mut rows = l.rows.iter();
-        for (sec, heading) in self.sections.iter().zip(&l.headings) {
+        for ((sec, heading), strength) in self
+            .sections
+            .iter()
+            .zip(&l.headings)
+            .zip(&laid.shown.headings)
+        {
             parts.push(
                 Part::fill(
                     Key::Tint(sec.section),
@@ -459,63 +533,20 @@ impl PanelScene {
                 )
                 .clipped(),
             );
+            parts.extend(coming(heading.rect, *strength));
             if !sec.open {
                 continue;
             }
             for (part, row) in sec.rows.iter().zip(&mut rows) {
-                let path = &part.repo.path;
-                parts.push(
-                    Part::new(
-                        Key::Icon(path.clone()),
-                        sh(row.icon),
-                        What::Icon {
-                            status: part.repo.clone(),
-                            side: MARK,
-                            dot: part.color,
-                            ends: None,
-                        },
-                    )
-                    .clipped(),
-                );
-
-                parts.push(
-                    Part::words(
-                        Key::Name(path.clone()),
-                        sh(row.name),
-                        part.repo.name.clone(),
-                        Look::new(SMALL, p.text),
-                    )
-                    .clipped(),
-                );
-                parts.push(
-                    Part::words(
-                        Key::Checkout(path.clone()),
-                        sh(row.checkout),
-                        part.checkout.clone(),
-                        Look::new(TINY, p.muted),
-                    )
-                    .clipped(),
-                );
-                parts.push(
-                    Part::words(
-                        Key::Status(path.clone()),
-                        sh(row.status),
-                        part.status.clone(),
-                        Look::new(TINY, part.color),
-                    )
-                    .clipped(),
-                );
-
-                if let Some(edge) = row.edge {
-                    parts.push(
-                        Part::fill(own.clone(), sh(edge), part.color)
-                            .radii([0.0, 2.0, 2.0, 0.0])
-                            .over()
-                            .clipped(),
-                    );
+                let shown = laid.shown.rows[row.index];
+                if laid.shown.lifted.contains(&row.index) {
+                    continue;
                 }
+                parts.extend(self.row_parts(part, row, shown, at, s));
             }
         }
+        let tail = l.tail.iter().zip(&laid.shown.tail);
+        parts.extend(tail.filter_map(|(r, k)| coming(*r, *k)));
         Picture {
             sheet: Some(Sheet {
                 frame: sh(sheet.outset(rim_px)),
@@ -528,6 +559,121 @@ impl PanelScene {
             body: sh(l.list),
             parts,
         }
+    }
+
+    /// A row's parts, under and over its slots.
+    fn row_parts(
+        &self,
+        part: &RowPart,
+        row: &place::Row,
+        shown: RowShown,
+        at: (i32, i32),
+        s: f32,
+    ) -> Vec<Part> {
+        let p = self.p;
+        let own = Key::Own;
+        let sh = |r: Rect| Rect::new(r.left + at.0, r.top + at.1, r.right + at.0, r.bottom + at.1);
+        let mut parts = Vec::new();
+        // Its room is only opening.
+        if shown.strength <= 0.0 {
+            return parts;
+        }
+        let path = &part.repo.path;
+        parts.push(
+            Part::new(
+                Key::Icon(path.clone()),
+                sh(row.icon),
+                What::Icon {
+                    status: part.repo.clone(),
+                    side: MARK,
+                    dot: part.color,
+                    ends: None,
+                },
+            )
+            .clipped(),
+        );
+
+        parts.push(
+            Part::words(
+                Key::Name(path.clone()),
+                sh(row.name),
+                part.repo.name.clone(),
+                Look::new(SMALL, p.text),
+            )
+            .clipped(),
+        );
+        parts.push(
+            Part::words(
+                Key::Checkout(path.clone()),
+                sh(row.checkout),
+                part.checkout.clone(),
+                Look::new(TINY, p.muted),
+            )
+            .clipped(),
+        );
+        parts.push(
+            Part::words(
+                Key::Status(path.clone()),
+                sh(row.status),
+                part.status.clone(),
+                Look::new(TINY, part.color),
+            )
+            .clipped(),
+        );
+
+        if let Some(edge) = row.edge {
+            parts.push(
+                Part::fill(own.clone(), sh(edge), part.color)
+                    .radii([0.0, 2.0, 2.0, 0.0])
+                    .over()
+                    .clipped(),
+            );
+        }
+        let over = |r: Rect, color: Hsla| Part::fill(Key::Own, sh(r), color).over().clipped();
+        if shown.wash > 0.0 {
+            parts.push(over(row.rect, part.color.opacity(WASH * shown.wash)));
+        }
+        if shown.mark > 0.0 {
+            let inset = place::px(place::EDGE_INSET, s);
+            let r = Rect::new(
+                row.rect.right - place::px(MARK_LINE, s),
+                row.band.top + inset,
+                row.rect.right,
+                row.band.bottom - inset,
+            );
+            parts.push(over(r, p.button.opacity(shown.mark)));
+        }
+        if shown.strength < 1.0 {
+            parts.push(over(row.rect, p.surface.opacity(1.0 - shown.strength)));
+        }
+        parts
+    }
+
+    /// The rows passing over the others, bottom to top: each a picture of
+    /// its own, on a ground of its own.
+    fn lifted(&self, laid: &Laid, s: f32) -> Vec<Picture> {
+        let at = laid.at;
+        let sh = |r: Rect| Rect::new(r.left + at.0, r.top + at.1, r.right + at.0, r.bottom + at.1);
+        let rows: Vec<&RowPart> = self
+            .sections
+            .iter()
+            .filter(|sec| sec.open)
+            .flat_map(|sec| &sec.rows)
+            .collect();
+        laid.shown
+            .lifted
+            .iter()
+            .map(|&i| {
+                let row = &laid.layout.rows[i];
+                let ground = Part::fill(Key::Own, sh(row.rect), self.p.surface).clipped();
+                let own = self.row_parts(rows[i], row, laid.shown.rows[i], at, s);
+                Picture {
+                    sheet: None,
+                    body: sh(laid.layout.list),
+                    parts: std::iter::once(ground).chain(own).collect(),
+                }
+            })
+            .collect()
     }
 
     /// Where each shown repo's tree is drawn: its row's graph box, device
@@ -616,22 +762,35 @@ impl PanelScene {
         let in_sight =
             |r: Rect| r.bottom + bleed > layout.list.top && r.top - bleed < layout.list.bottom;
         let mut listed = Vec::new();
+        let mut above = Vec::new();
         let tail = std::mem::take(&mut laid.tail);
+        let shown = &laid.shown;
         window.with_content_mask(
             Some(ContentMask {
                 bounds: list_bounds,
             }),
             |window| {
                 let mut rows = layout.rows.iter();
-                for (sec, heading) in self.sections.iter_mut().zip(&layout.headings) {
-                    if let Some(slot) = sec.slot.take().filter(|_| in_sight(heading.rect)) {
+                let headings = layout.headings.iter().zip(&shown.headings);
+                for (sec, (heading, strength)) in self.sections.iter_mut().zip(headings) {
+                    if let Some(slot) = sec
+                        .slot
+                        .take()
+                        .filter(|_| *strength > 0.0)
+                        .filter(|_| in_sight(heading.rect))
+                    {
                         listed.push(put(slot, heading.rect, at, s, alpha, window, cx));
                     }
                     if !sec.open {
                         continue;
                     }
                     for (part, row) in sec.rows.iter_mut().zip(&mut rows) {
-                        if !in_sight(row.rect) {
+                        if !in_sight(row.rect) || shown.rows[row.index].strength <= 0.0 {
+                            continue;
+                        }
+                        // What passes over the others comes after them.
+                        if let Some(i) = shown.lifted.iter().position(|&i| i == row.index) {
+                            above.push((i, part.strip.take(), row));
                             continue;
                         }
                         if let Some(build) = part.strip.take() {
@@ -641,9 +800,27 @@ impl PanelScene {
                         }
                     }
                 }
-                for (mut el, r) in tail.into_iter().zip(&layout.tail) {
+                let tail = tail.into_iter().zip(&layout.tail).zip(&shown.tail);
+                for ((mut el, r), _) in tail.filter(|(_, k)| **k > 0.0) {
                     el.prepaint_at(paint::slot_origin(*r, at, s), window, cx);
                     listed.push(el);
+                }
+            },
+        );
+        let mut lifted: Vec<Vec<AnyElement>> = shown.lifted.iter().map(|_| Vec::new()).collect();
+        above.sort_by_key(|(i, ..)| *i);
+        window.with_content_mask(
+            Some(ContentMask {
+                bounds: list_bounds,
+            }),
+            |window| {
+                for (i, build, row) in above {
+                    let Some(build) = build else { continue };
+                    let (graph, label) = build(cx);
+                    lifted[i] = vec![
+                        put(graph, row.strip, at, s, alpha, window, cx),
+                        put(label, row.label, at, s, alpha, window, cx),
+                    ];
                 }
             },
         );
@@ -654,6 +831,7 @@ impl PanelScene {
         Slots {
             top,
             listed,
+            lifted,
             footer,
             list,
             list_bounds,
@@ -714,7 +892,7 @@ impl IntoElement for PanelScene {
 
 impl Element for PanelScene {
     type RequestLayoutState = ();
-    type PrepaintState = Option<(Laid, Picture, Slots)>;
+    type PrepaintState = Option<(Laid, Picture, Vec<Picture>, Slots)>;
 
     fn id(&self) -> Option<ElementId> {
         None
@@ -748,8 +926,9 @@ impl Element for PanelScene {
     ) -> Self::PrepaintState {
         let mut laid = self.lay(bounds, 1.0, window, cx);
         let picture = self.picture(&laid, window.scale_factor());
+        let lifted = self.lifted(&laid, window.scale_factor());
         let slots = self.slots(&mut laid, 1.0, window, cx);
-        Some((laid, picture, slots))
+        Some((laid, picture, lifted, slots))
     }
 
     fn paint(
@@ -762,16 +941,28 @@ impl Element for PanelScene {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let Some((laid, picture, slots)) = state else {
+        let Some((laid, picture, lifted, slots)) = state else {
             return;
         };
         let s = window.scale_factor();
         // The sheet with its shadow and the fills; over them the slots;
-        // over those the words and pictures, and last the rim.
+        // over those the words and pictures, the rows on their way past
+        // others, and last the rim.
         picture.paint_under(window, cx);
         let max = px(laid.layout.max_scroll as f32 / s);
         Self::paint_slots(slots, Some((self.scroll.clone(), max)), window, cx);
-        picture.paint_over(window, cx);
+        picture.paint_layer(window, cx, true);
+        for (row, own) in lifted.iter().zip(&mut slots.lifted) {
+            row.paint_layer(window, cx, false);
+            let bounds = slots.list_bounds;
+            window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                for slot in own {
+                    slot.paint(window, cx);
+                }
+            });
+            row.paint_layer(window, cx, true);
+        }
+        picture.paint_rim(window);
         if laid.moving {
             window.request_animation_frame();
         }
@@ -861,6 +1052,12 @@ impl StatusView {
         let p = Palette::for_appearance(window.appearance());
         let filter_state = self.state.clone();
         let esc_timelines = self.timelines.clone();
+        let keys = ListKeys {
+            state: self.state.clone(),
+            timelines: self.timelines.clone(),
+            lists: self.lists.clone(),
+            scroll: self.list.clone(),
+        };
         let timelines = self.timelines.clone();
         let state = self.state.clone();
         let state = state.read(cx);
@@ -871,10 +1068,20 @@ impl StatusView {
         // draws the trees.
         let pose = crate::flip::pose(cx);
         let staged = pose.is_some();
-        let buttons = top_buttons(sweeping, state.config.window, &p, cx);
+        // It turns while a sweep runs; a flip has it stay as it is.
+        let now = motion::now();
+        let (turned, turning) = self.turn.at(sweeping, !staged, now);
+        let buttons = top_buttons((sweeping, turned), state.config.window, &p, cx);
 
         let health = (state.has_result && !state.statuses.is_empty())
             .then(|| (tone_counts(&state.statuses), sweeping));
+
+        let shares = health
+            .filter(|_| !staged)
+            .and_then(|(counts, _)| self.shares.at(counts, now));
+        if turning || shares.is_some() {
+            window.request_animation_frame();
+        }
 
         // In a flip, the flip draws the trees.
         let tree = if staged { TreeBy::Flip } else { TreeBy::Itself };
@@ -888,6 +1095,10 @@ impl StatusView {
             subline: subline.into(),
             health,
             day: day::part(state, &p),
+            shares,
+            lists: self.lists.clone(),
+            filter: state.filter.clone(),
+            live: !staged,
             buttons,
             sections,
             tail,
@@ -949,6 +1160,10 @@ impl StatusView {
             })
             .key_context("StatusView")
             .on_key_down(move |event, window, cx| {
+                if keys.press(event, window, cx) {
+                    cx.stop_propagation();
+                    return;
+                }
                 if filter_key(&filter_state, event, super::Mode::Panel, window, cx) {
                     cx.stop_propagation();
                     return;
@@ -996,14 +1211,75 @@ impl StatusView {
     }
 }
 
+/// The keys that go through the panel's list: ↑ and ↓ from repo to repo,
+/// → and ← open and close the marked one's chronology, Enter opens it.
+struct ListKeys {
+    state: gpui::Entity<AppState>,
+    timelines: Option<gpui::Entity<Timelines>>,
+    lists: Rc<RefCell<ListMotion>>,
+    scroll: Rolling,
+}
+
+impl ListKeys {
+    /// True when the key was one of these.
+    fn press(&self, event: &gpui::KeyDownEvent, window: &mut Window, cx: &mut App) -> bool {
+        if event.keystroke.modifiers.modified() || crate::flip::running(cx) {
+            return false;
+        }
+        let go = match event.keystroke.key.as_str() {
+            "up" => Go::Up,
+            "down" => Go::Down,
+            "right" => return self.unfold(true, cx),
+            "left" => return self.unfold(false, cx),
+            "enter" => return self.open(window, cx),
+            _ => return false,
+        };
+        let shown = self.lists.borrow_mut().go(go);
+        if let Some((to, max)) = shown {
+            let s = window.scale_factor();
+            self.scroll.go(to as f32 / s, max as f32 / s, window);
+            window.refresh();
+        }
+        true
+    }
+
+    fn marked(&self, cx: &App) -> Option<PathBuf> {
+        let filter = &self.state.read(cx).filter;
+        self.lists.borrow().cursor(filter).cloned()
+    }
+
+    /// Opens the marked repo, as a click on it does.
+    fn open(&self, window: &mut Window, cx: &mut App) -> bool {
+        let Some(path) = self.marked(cx) else {
+            return false;
+        };
+        super::open_repo(&path, cx);
+        panel::dismiss(window, cx);
+        true
+    }
+
+    fn unfold(&self, open: bool, cx: &mut App) -> bool {
+        let Some((path, t)) = self.marked(cx).zip(self.timelines.as_ref()) else {
+            return false;
+        };
+        t.update(cx, |t, cx| t.unfold(&path, open, cx));
+        true
+    }
+}
+
 /// The top bar's buttons: refresh, pop out (when the window is on) and
 /// settings.
-fn top_buttons(sweeping: bool, window: bool, p: &Palette, cx: &App) -> Vec<Button> {
+fn top_buttons(
+    (sweeping, turned): (bool, f32),
+    window: bool,
+    p: &Palette,
+    cx: &App,
+) -> Vec<Button> {
     let mut buttons = vec![Button {
         key: Key::Own,
         glyph: "↻".into(),
         family: None,
-        enabled: !sweeping,
+        turned,
         slot: Some(
             hit("refresh", !sweeping, p.wash(BUTTON_RADIUS))
                 .on_click(move |_, _, cx| {
@@ -1019,7 +1295,7 @@ fn top_buttons(sweeping: bool, window: bool, p: &Palette, cx: &App) -> Vec<Butto
             key: Key::Own,
             glyph: "⧉".into(),
             family: None,
-            enabled: true,
+            turned: 0.0,
             slot: Some(
                 hit("pop-out", true, p.wash(BUTTON_RADIUS))
                     .on_click(|_, window, cx| {
@@ -1033,7 +1309,7 @@ fn top_buttons(sweeping: bool, window: bool, p: &Palette, cx: &App) -> Vec<Butto
         key: Key::Settings,
         glyph: super::window_scene::GEAR.into(),
         family: Some(super::window_scene::caption_font(cx)),
-        enabled: true,
+        turned: 0.0,
         slot: Some(
             hit("settings", true, p.wash(BUTTON_RADIUS))
                 .on_click(|_, window, cx| {
@@ -1125,6 +1401,7 @@ fn row_part(
 ) -> RowPart {
     let color = repo_color(s, state, p);
     let red = state.fleet.main_failing.contains_key(&s.path);
+    let checking = state.in_flight.get(&s.path).copied();
     match timelines {
         Some(t) => {
             let words = t.read(cx).strip_words(s, StripIn::Panel, cx);
@@ -1134,6 +1411,7 @@ fn row_part(
                 repo,
                 color,
                 red,
+                checking,
                 checkout: words.checkout.into(),
                 status: words.status.into(),
                 strip: Some(Box::new(move |cx| {
@@ -1148,6 +1426,7 @@ fn row_part(
             repo: Arc::new(s.clone()),
             color,
             red,
+            checking,
             checkout: SharedString::default(),
             status: s.label().into(),
             strip: None,

@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::motion::Washes;
+use crate::timeline::alive;
 
 /// A column that is wholly its health: still read again when its repo
 /// changes, for the health's branches and activity.
@@ -225,6 +226,10 @@ impl ColumnPaint {
             window.request_animation_frame();
         }
         if self.tree == TreeBy::Flip {
+            // The flip draws the tree: here only what glows on it.
+            window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                paint_halos(bounds, &g, &self.geo, &self.grow, &self.colors, window);
+            });
             return;
         }
         // Gone before a flip out of the window starts.
@@ -493,21 +498,66 @@ pub(super) fn paint_column(
             color
         };
         let head = g.ctx.refs.is_head(&g.commits[row].id);
-        let r = grow.radius(Dot::Commit(row), DOT, DOT_HOVER);
+        // A new commit's dot grows into its place.
+        let born = grow.born(row);
+        let r = grow.radius(Dot::Commit(row), DOT, DOT_HOVER) * born;
         let c = (f32::from(center.x), f32::from(center.y));
         if copied == Some(row) {
             let ring = r + 3.0;
             ink::circle(window, c, ring, None, Some((1.0, colors.head, false)));
         }
+        if born <= 0.0 {
+            continue;
+        }
         if head {
-            ink::circle(window, c, r + 3.5, Some(colors.head.opacity(0.22)), None);
+            ink::circle(
+                window,
+                c,
+                r + 3.5 * born,
+                Some(colors.head.opacity(0.22)),
+                None,
+            );
             ink::circle(window, c, r, Some(colors.head), None);
         } else if node.class == Class::Unpulled || node.merge {
             let r = if node.merge { r - 0.5 } else { r };
-            ink::circle(window, c, r, Some(colors.bg), Some((1.75, color, false)));
+            let ring = (1.75 * born, color, false);
+            ink::circle(window, c, r, Some(colors.bg), Some(ring));
         } else {
             ink::circle(window, c, r, Some(color), None);
         }
+        let shown = if head { colors.head } else { color };
+        let glow = grow.glow(row, &g.commits[row].id);
+        alive::glow(window, c, r, shown, glow);
     }
     dots
+}
+
+/// The halos alone, where [`paint_column`] puts them.
+fn paint_halos(
+    bounds: Bounds<Pixels>,
+    g: &RepoGraph,
+    geo: &Geometry,
+    grow: &Grow,
+    colors: &Colors,
+    window: &mut Window,
+) {
+    let rows = g.layout.nodes.len();
+    let s = window.scale_factor();
+    let o = (f32::from(bounds.left()), f32::from(bounds.top()));
+    let span = geo.rows_in(bounds.size.height);
+    for row in span.start.saturating_sub(1)..(span.end + 1).min(rows) {
+        let id = &g.commits[row].id;
+        let glow = grow.glow(row, id);
+        if glow.0 <= 0.0 {
+            continue;
+        }
+        let lane = g.layout.nodes[row].lane;
+        let color = match (g.ctx.refs.is_head(id), lane >= LANES) {
+            (true, _) => colors.head,
+            (false, true) => colors.node(g, row).opacity(0.5),
+            (false, false) => colors.node(g, row),
+        };
+        let c = geo.at(s, o, rows, row as f32, lane as f32);
+        alive::glow(window, c, DOT, color, glow);
+    }
 }

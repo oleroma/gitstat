@@ -130,6 +130,8 @@ pub(super) struct WindowScene {
     /// The health bar's counts, and whether a check runs.
     health: Option<([usize; 3], bool)>,
     day: Option<day::DayPart>,
+    /// Its edges, on their way to other counts.
+    shares: Option<[f32; 2]>,
     /// The button that lays the table out in time, and whether it is.
     chrono: Option<AnyElement>,
     chrono_on: bool,
@@ -455,6 +457,7 @@ impl WindowScene {
                     colors: [p.green, p.amber, p.red],
                     track: p.hover,
                     checking,
+                    shown: self.shares,
                 },
             ));
             for (i, ((t, color), r)) in laid.counts.iter().zip(h.counts).enumerate() {
@@ -1091,6 +1094,15 @@ impl StatusView {
             .then(|| (tone_counts(&state.statuses), sweeping));
 
         let live = staged.is_none();
+        let shares = health
+            .filter(|_| live)
+            .and_then(|(counts, _)| self.shares.at(counts, crate::motion::now()));
+        if live {
+            super::note_settling(Mode::Window, shares.is_some());
+        }
+        if shares.is_some() {
+            window.request_animation_frame();
+        }
         // In a flip, the flip draws the trees.
         let tree = if live { TreeBy::Itself } else { TreeBy::Flip };
         let settings = live.then(|| {
@@ -1252,6 +1264,7 @@ impl StatusView {
             subline: subline.into(),
             health,
             day: day::part(state, &p),
+            shares,
             chrono: chrono_slot,
             chrono_on,
             settings,

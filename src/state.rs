@@ -46,8 +46,8 @@ pub struct AppState {
     pub provisional: bool,
     /// A fetch sweep is running.
     pub sweeping: bool,
-    /// Repos with a check running.
-    pub in_flight: HashSet<PathBuf>,
+    /// Repos with a check running, and since when.
+    pub in_flight: HashMap<PathBuf, std::time::Instant>,
     /// Finished checks by repo, counted even when the status came back the
     /// same: a new tag or stash changes the timeline but not the status.
     checks: HashMap<PathBuf, u64>,
@@ -104,7 +104,7 @@ impl AppState {
             swept_slots: HashSet::new(),
             provisional: false,
             sweeping: false,
-            in_flight: HashSet::new(),
+            in_flight: HashMap::new(),
             checks: HashMap::new(),
             last_checked: None,
             mode,
@@ -566,7 +566,7 @@ impl AppState {
     /// Forgets repos no longer in the list.
     pub fn retain_repos(&mut self, keep: impl Fn(&Path) -> bool) {
         self.statuses.retain(|s| keep(&s.path));
-        self.in_flight.retain(|p| keep(p));
+        self.in_flight.retain(|p, _| keep(p));
         self.checks.retain(|p, _| keep(p));
         self.prs.retain(|p, _| keep(p));
         self.pushed.retain(|p, _| keep(p));

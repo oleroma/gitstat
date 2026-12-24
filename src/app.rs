@@ -561,7 +561,9 @@ fn on_update(slot: usize, update: Update, cx: &mut App) -> (bool, bool) {
             result
         }
         Update::Started { repo, .. } => {
-            state.update(cx, |s, _| s.in_flight.insert(repo));
+            let now = std::time::Instant::now();
+            state.update(cx, |s, _| s.in_flight.insert(repo.clone(), now));
+            view::check_started(repo, cx);
             (false, false)
         }
         Update::Status(status, fetched) => {

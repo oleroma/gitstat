@@ -7,6 +7,7 @@ use crate::github::{Checks, Mergeable, Pr, PrState, Review};
 use crate::monitor::WatchMode;
 use crate::motion::{self, Rolling};
 use crate::panel;
+use crate::scene::lists::ListMotion;
 use crate::scene::text::text;
 use crate::state::{AppState, Input};
 use crate::timeline::Timelines;
@@ -239,10 +240,58 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-/// Whether a list or table glide is under way.
+/// Whether a list or table glide is under way, or a view settles.
 pub fn gliding() -> bool {
     let now = std::time::Instant::now();
-    GLIDING.get().iter().flatten().any(|&until| now < until)
+    settling() || GLIDING.get().iter().flatten().any(|&until| now < until)
+}
+
+/// A view that says it settles is believed for this long: it says so again
+/// with every frame it draws.
+const SETTLES: std::time::Duration = std::time::Duration::from_millis(100);
+
+thread_local! {
+    /// Until when each view's parts are on their way to their places.
+    static SETTLING: std::cell::Cell<[Option<std::time::Instant>; 2]> =
+        const { std::cell::Cell::new([None; 2]) };
+}
+
+/// Whether a view's rows, or its health bar, are still on their way to
+/// their places.
+pub fn settling() -> bool {
+    let now = std::time::Instant::now();
+    SETTLING.get().iter().flatten().any(|&until| now < until)
+}
+
+/// `mode`'s view has parts on their way in the frame it draws, or has all
+/// of them in their places.
+pub fn note_settling(mode: Mode, on: bool) {
+    let mut settling = SETTLING.get();
+    settling[mode as usize] = on.then(|| std::time::Instant::now() + SETTLES);
+    SETTLING.set(settling);
+}
+
+/// A check of `repo` started: the panel marks it, if it takes a while.
+/// Until then nothing is drawn for it.
+pub fn check_started(repo: PathBuf, cx: &mut App) {
+    let timer = cx
+        .background_executor()
+        .timer(crate::scene::lists::CHECK_SHOWS);
+    cx.spawn(async move |cx| {
+        timer.await;
+        cx.update(|cx| {
+            let still = cx.try_global::<Ui>().is_some_and(|ui| {
+                let since = ui.state.read(cx).in_flight.get(&repo);
+                since.is_some_and(|s| s.elapsed() >= crate::scene::lists::CHECK_SHOWS)
+            });
+            let panel = cx.try_global::<panel::PanelSlot>().and_then(|s| s.handle());
+            if still && let Some(panel) = panel {
+                panel.update(cx, |_, window, _| window.refresh()).ok();
+            }
+        })
+        .ok();
+    })
+    .detach();
 }
 
 /// When a glide last took its last step.
@@ -677,6 +726,11 @@ pub struct StatusView {
     table: Rolling,
     /// The panel's list, scrolled up and down.
     list: Rolling,
+    /// What moves by itself in the panel's list, its ↻ while a sweep runs,
+    /// and the health bar on its way to other counts.
+    lists: Rc<RefCell<ListMotion>>,
+    turn: motion::Turn,
+    shares: motion::Shares,
     /// How lit the big window's title bar buttons are.
     caption: [Rc<RefCell<motion::Glow>>; 3],
     focus: FocusHandle,
@@ -707,6 +761,15 @@ impl StatusView {
             .detach();
         }
         let timelines = cx.try_global::<Ui>().map(|ui| ui.timelines.clone());
+        // With neither view open before, what came since the last look is
+        // new.
+        let other = match mode {
+            Mode::Panel => window_open(cx),
+            Mode::Window => panel::is_open(cx),
+        };
+        if let Some(t) = timelines.as_ref().filter(|_| !other) {
+            t.update(cx, |t, cx| t.looked_from(glance::since(), cx));
+        }
         if let Some(t) = &timelines {
             cx.observe(t, |_, _, cx| cx.notify()).detach();
         }
@@ -765,6 +828,9 @@ impl StatusView {
             mode,
             table,
             list,
+            lists: Default::default(),
+            turn: Default::default(),
+            shares: Default::default(),
             caption: Default::default(),
             focus,
             seen_active: false,

@@ -65,6 +65,8 @@ pub enum What {
         colors: [Hsla; 3],
         track: Hsla,
         checking: bool,
+        /// Its inner edges, of its length, on their way to other counts.
+        shown: Option<[f32; 2]>,
     },
     /// The last 24 hours, a bar each quarter or half hour: the commits of
     /// agents and of others.
@@ -75,6 +77,8 @@ pub enum What {
         /// Agents', others', a bar with none, and the line's.
         colors: [Hsla; 4],
     },
+    /// One glyph, centred, turned clockwise by `angle` of a turn.
+    Turned { glyph: char, look: Look, angle: f32 },
     /// A repo's icon, `side` logical px square, or a dot in `dot` while
     /// it has none. Part way between two sizes, `ends` are those: the
     /// picture of one is drawn at the size in between.
@@ -318,6 +322,7 @@ fn between_what(a: &What, b: &What, t: f32) -> What {
                 colors: ca,
                 track: ta,
                 checking,
+                ..
             },
             What::Health {
                 colors: cb,
@@ -329,6 +334,7 @@ fn between_what(a: &What, b: &What, t: f32) -> What {
             colors: [0, 1, 2].map(|i| lerp_color(ca[i], cb[i], t)),
             track: lerp_color(*ta, *tb, t),
             checking: *checking,
+            shown: None,
         },
         (
             What::Icon {
@@ -529,8 +535,13 @@ impl Picture {
     /// Paints what lies over them: the words and pictures, and last the
     /// sheet's rim.
     pub fn paint_over(&self, window: &mut Window, cx: &mut App) {
-        let s = window.scale_factor();
         self.paint_layer(window, cx, true);
+        self.paint_rim(window);
+    }
+
+    /// The sheet's rim, over everything.
+    pub fn paint_rim(&self, window: &mut Window) {
+        let s = window.scale_factor();
         if let Some(sheet) = &self.sheet
             && sheet.rim > 0
         {
@@ -545,7 +556,8 @@ impl Picture {
         }
     }
 
-    fn paint_layer(&self, window: &mut Window, cx: &mut App, over: bool) {
+    /// Paints the parts under the view's own elements, or those over them.
+    pub fn paint_layer(&self, window: &mut Window, cx: &mut App, over: bool) {
         let s = window.scale_factor();
         let body = paint::bounds(self.body, (0, 0), s);
         for part in self.parts.iter().filter(|p| p.over == over) {
@@ -619,17 +631,23 @@ fn paint_part(part: &Part, window: &mut Window, cx: &mut App) {
             colors,
             track,
             checking,
+            shown,
         } => paint::health(
             window,
             r,
             (0, 0),
-            *counts,
+            (*counts, *shown),
             colors.map(faded),
             faded(*track),
             *checking,
         ),
         What::Day { bars, look, colors } => {
             paint::day(window, r, bars, *look, colors.map(faded));
+        }
+        What::Turned { glyph, look, angle } => {
+            let (x, y) = text::origin(window, *glyph, look, r);
+            let size = look.size * s;
+            crate::timeline::ink::turned(window, *glyph, size, (x, y), *angle, faded(look.color));
         }
         What::Icon {
             status,

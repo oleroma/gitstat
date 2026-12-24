@@ -19,6 +19,9 @@ pub(super) struct Geometry {
     pub(super) tall: Arc<Vec<(usize, f32)>>,
     /// Laid out in time ([`Times`]), or on the way there.
     pub(super) time: Option<Times>,
+    /// Px further up than its place it shows, gliding there as new commits
+    /// land.
+    pub(super) slid: f32,
 }
 
 /// A column laid out in time: each commit's row's top, logical px from
@@ -49,11 +52,17 @@ impl Geometry {
             lanes: lanes.clamp(1, LANES),
             tall: Arc::default(),
             time: None,
+            slid: 0.0,
         }
     }
 
     pub(super) fn with_tall(mut self, tall: Vec<(usize, f32)>) -> Self {
         self.tall = Arc::new(tall);
+        self
+    }
+
+    pub(super) fn with_slid(mut self, slid: f32) -> Self {
+        self.slid = slid;
         self
     }
 
@@ -169,7 +178,7 @@ impl Geometry {
     /// Where position `pos` starts, from the body's top: in rows, or in
     /// time, or on the way between.
     pub(super) fn row_top(&self, pos: f32) -> f32 {
-        let rows = self.start(pos) - self.start(self.top);
+        let rows = self.start(pos) - self.start(self.top) - self.slid;
         match &self.time {
             Some(t) => rows + (self.time_top(t, pos) - rows) * t.e,
             None => rows,
@@ -218,10 +227,12 @@ impl Geometry {
             let last = partition(n, |r| top_of(r) <= h);
             return first.saturating_sub(1)..(last + 2).max(first);
         }
-        let first = self.top.floor().max(0.0) as usize;
-        let last = self
-            .pos_at(self.start(self.top) + f32::from(height))
-            .floor() as usize;
+        let from = self.start(self.top) + self.slid;
+        let first = match self.slid {
+            0.0 => self.top.floor().max(0.0) as usize,
+            _ => self.pos_at(from).floor() as usize,
+        };
+        let last = self.pos_at(from + f32::from(height)).floor() as usize;
         first..last + 2
     }
 }

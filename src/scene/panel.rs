@@ -195,6 +195,43 @@ pub struct Layout {
     pub footer: Option<Rect>,
 }
 
+impl Heading {
+    /// Moves all of it `d` down.
+    pub fn down(&mut self, d: i32) {
+        for r in [&mut self.rect, &mut self.label, &mut self.arrow] {
+            *r = r.down(d);
+        }
+    }
+}
+
+impl Row {
+    /// Moves all of it `d` down.
+    pub fn down(&mut self, d: i32) {
+        let words = [&mut self.name, &mut self.checkout, &mut self.status];
+        let boxes = [
+            &mut self.rect,
+            &mut self.strip,
+            &mut self.band,
+            &mut self.label,
+            &mut self.icon,
+        ];
+        for r in words.into_iter().chain(boxes).chain(&mut self.edge) {
+            *r = r.down(d);
+        }
+    }
+}
+
+impl Layout {
+    /// The panel `d` taller, its list with it: what it holds stays, and the
+    /// bottom bar goes down.
+    pub fn stretch(&mut self, d: i32) {
+        let d = d.max(-self.list.height());
+        self.size.1 += d;
+        self.list.bottom += d;
+        self.footer = self.footer.map(|r| r.down(d));
+    }
+}
+
 /// Lays out the top bar: the titles, then the buttons at its right. Gives
 /// it and its height in logical px.
 fn lay_header(spec: &Spec, s: f32, w: i32) -> (Header, f32) {
@@ -464,6 +501,30 @@ pub fn layout(spec: &Spec) -> Layout {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_row_moves_with_all_its_parts_and_a_taller_panel_keeps_its_rows() {
+        let l = layout(&spec(1.5));
+        let mut row = l.rows[0].clone();
+        row.down(7);
+        row.down(-7);
+        assert_eq!(row, l.rows[0]);
+        row.down(7);
+        for (r, was) in [
+            (row.rect, l.rows[0].rect),
+            (row.icon, l.rows[0].icon),
+            (row.status, l.rows[0].status),
+        ] {
+            assert_eq!(r, was.down(7));
+        }
+        let mut tall = l.clone();
+        tall.stretch(20);
+        assert_eq!(tall.rows, l.rows);
+        assert_eq!(tall.footer.unwrap().bottom, tall.size.1);
+        assert_eq!(tall.footer.unwrap().top, tall.list.bottom);
+        tall.stretch(-20);
+        assert_eq!(tall, l);
+    }
 
     const SCALES: [f32; 6] = [1.0, 1.25, 1.5, 1.75, 2.0, 2.5];
 

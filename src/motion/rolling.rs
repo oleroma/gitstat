@@ -81,6 +81,16 @@ impl Rolling {
         moves
     }
 
+    /// Glides to `to` of the `max` logical px it goes.
+    pub fn go(&self, to: f32, max: f32, window: &mut Window) {
+        self.max.set(max);
+        let mut wheel = self.wheel.get();
+        if wheel.go(to, self.at(), max, super::now()) {
+            self.wheel.set(wheel);
+            window.refresh();
+        }
+    }
+
     /// The wheel over a list GPUI lays out, scrolled by this.
     pub fn turned_list(&self, e: &ScrollWheelEvent, window: &mut Window) {
         let d = e.delta.pixel_delta(window.line_height());

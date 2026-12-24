@@ -20,6 +20,11 @@ pub const SWITCH: Duration = Duration::from_millis(140);
 pub const NOTCH: Duration = Duration::from_millis(170);
 const TOUCH: Duration = Duration::from_millis(50);
 const FLING: Duration = Duration::from_millis(700);
+/// Rows on their way to other places, the panel to another height, the
+/// health bar to other shares.
+pub const SHIFT: Duration = Duration::from_millis(170);
+/// The keyboard's mark, from row to row.
+pub const CURSOR: Duration = Duration::from_millis(120);
 
 /// A spring this many of its time constants old is 99 % there.
 const SETTLED: f32 = 6.6;
@@ -98,11 +103,22 @@ impl Spring {
         if to == self.to {
             return;
         }
+        self.set_off(0.0, to, settle, eps, now);
+    }
+
+    /// What it moves was put `by` further off: it goes back to its place
+    /// from there, at the speed it has.
+    pub fn push(&mut self, by: f32, settle: Duration, eps: f32, now: Instant) {
+        self.set_off(by, self.to, settle, eps, now);
+    }
+
+    /// `by` on from its present place it goes to `to`, at its present speed.
+    fn set_off(&mut self, by: f32, to: f32, settle: Duration, eps: f32, now: Instant) {
         let (value, moving) = self.shown(now, eps);
         let speed = if moving { self.at(now).1 } else { 0.0 };
         *self = Self {
             to,
-            off: value - to,
+            off: value + by - to,
             speed,
             start: if moving {
                 now
@@ -112,6 +128,16 @@ impl Spring {
             omega: SETTLED / settle.as_secs_f32().max(0.001),
             coasting: false,
         };
+    }
+
+    /// When it is at rest, to the ms: `now` or later.
+    pub fn rests_at(&self, eps: f32, now: Instant) -> Instant {
+        /// Longer than any spring here takes.
+        const LONGEST_MS: u64 = 5000;
+        (0..LONGEST_MS)
+            .map(|ms| now + Duration::from_millis(ms))
+            .find(|&t| !self.shown(t, eps).1)
+            .unwrap_or(now)
     }
 
     /// Goes on from `from` at `speed` (a second), slowing down evenly to
@@ -261,6 +287,13 @@ impl Wheel {
         self.0.is_some()
     }
 
+    /// Sends the scroll at `at` to `to`: true when it isn't on its way
+    /// there.
+    pub fn go(&mut self, to: f32, at: f32, max: f32, now: Instant) -> bool {
+        let bound_for = self.0.map_or(at, |s| s.to);
+        self.by(to - bound_for, at, max, Step::Notch, now)
+    }
+
     /// Where it is at `now`, kept within `max`, and whether it moves on;
     /// none at rest, which it comes to with the place it was going to.
     pub fn step(&mut self, max: f32, now: Instant) -> Option<(f32, bool)> {
@@ -317,6 +350,13 @@ impl DragSpeed {
 pub fn refreshed_between(from: i64, to: i64, vblank: i64, period: i64) -> bool {
     period > 0 && (from - vblank).div_euclid(period) != (to - vblank).div_euclid(period)
 }
+
+mod landing;
+mod shifts;
+mod turn;
+pub use landing::{Landing, Size, landed};
+pub use shifts::{Place, Pulse, Shares, Shifts};
+pub use turn::Turn;
 
 #[cfg(windows)]
 mod lit;
@@ -380,6 +420,25 @@ mod tests {
             assert!((before.0 - after.0).abs() < 0.01);
             assert!((before.1 - after.1).abs() < 0.5, "{before:?} {after:?}");
         }
+    }
+
+    #[test]
+    fn pushed_it_comes_back_from_there() {
+        let t0 = Instant::now();
+        let mut s = Spring::at_rest(0.0);
+        s.push(40.0, SHIFT, PLACE_EPS, t0);
+        assert!((30.0..40.0).contains(&s.shown(t0, PLACE_EPS).0));
+        // Pushed again on its way: from there, at its speed.
+        let t = t0 + ms(50);
+        let before = s.at(t);
+        s.push(40.0, SHIFT, PLACE_EPS, t);
+        let after = s.at(t);
+        assert!((after.0 - before.0 - 40.0).abs() < 0.01);
+        assert!((after.1 - before.1).abs() < 0.5);
+        let rest = s.rests_at(PLACE_EPS, t);
+        assert_eq!(s.shown(rest, PLACE_EPS), (0.0, false));
+        assert!(s.shown(rest - ms(2), PLACE_EPS).1);
+        assert!(rest - t < ms(400));
     }
 
     #[test]
@@ -449,6 +508,16 @@ mod tests {
         let mut w = Wheel::default();
         w.by(60.0, 5.0, 100.0, Step::Touch, t0);
         assert_eq!(w.step(100.0, t0 + ms(1000)), Some((65.0, false)));
+    }
+
+    #[test]
+    fn a_scroll_is_sent_somewhere_whatever_it_was_doing() {
+        let t0 = Instant::now();
+        let mut w = Wheel::default();
+        w.by(60.0, 0.0, 100.0, Step::Notch, t0);
+        assert!(w.go(20.0, 0.0, 100.0, t0 + ms(10)));
+        assert!(!w.go(20.0, 0.0, 100.0, t0 + ms(20)));
+        assert_eq!(w.step(100.0, t0 + ms(2000)), Some((20.0, false)));
     }
 
     #[test]

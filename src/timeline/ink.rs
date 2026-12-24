@@ -429,6 +429,44 @@ fn arc(c: P, r: f32, angle: f32) -> Option<tiny_skia::Path> {
     path.finish()
 }
 
+/// How many angles a turning glyph is drawn at.
+const ANGLES: f32 = 128.0;
+
+/// `glyph`, `em` device px, its pen at device px `pen` on its baseline,
+/// turned clockwise by `angle` of a turn about its own middle.
+pub fn turned(window: &mut Window, glyph: char, em: f32, pen: P, angle: f32, color: Hsla) {
+    let step = (angle * ANGLES).round().rem_euclid(ANGLES);
+    let Some((c, r)) = crate::glyph_path::middle(glyph, em) else {
+        return;
+    };
+    let (cx, cy) = (pen.0 + c.0, pen.1 + c.1);
+    let (ox, oy) = ((cx - r - 1.0).floor(), (cy - r - 1.0).floor());
+    let side = (2.0 * r + 4.0).ceil() as u32;
+    let (lx, ly) = (cx - ox, cy - oy);
+    let q = |v: f32| (v * 8.0).round() as i32;
+    let rgba = color.to_rgb();
+    let mut h = DefaultHasher::new();
+    ("turned", glyph, q(em), step as i32, q(lx), q(ly)).hash(&mut h);
+    [rgba.r, rgba.g, rgba.b, rgba.a]
+        .map(|v| (v * 255.0).round() as u8)
+        .hash(&mut h);
+    let Some(image) = kept(h.finish(), || {
+        let path = crate::glyph_path::path(glyph, em)?;
+        let mut pixmap = tiny_skia::Pixmap::new(side, side)?;
+        let mut paint = tiny_skia::Paint::default();
+        paint.set_color(tiny_skia::Color::from_rgba(rgba.r, rgba.g, rgba.b, rgba.a)?);
+        paint.anti_alias = true;
+        let turn = tiny_skia::Transform::from_translate(-c.0, -c.1)
+            .post_rotate(step * 360.0 / ANGLES)
+            .post_translate(lx, ly);
+        pixmap.fill_path(&path, &paint, tiny_skia::FillRule::Winding, turn, None);
+        to_image(pixmap)
+    }) else {
+        return;
+    };
+    paint(window, (ox, oy), (side, side), image);
+}
+
 /// A tiny-skia picture as the straight-alpha BGRA GPUI takes.
 pub(crate) fn to_image(pixmap: tiny_skia::Pixmap) -> Option<Arc<RenderImage>> {
     let (iw, ih) = (pixmap.width(), pixmap.height());

@@ -111,10 +111,17 @@ impl Timelines {
             .map_or((0.0, false), |slot| slot.shown_top(now))
     }
 
+    /// How many rows further down than its place `path`'s tree shows, as
+    /// new commits land.
+    fn column_slid(&self, path: &Path, now: Instant) -> f32 {
+        self.slots.get(path).map_or(0.0, |s| s.landing.slid(now).1)
+    }
+
     /// Scrolls a column `rows` rows down (negative: up), loading more
     /// history near the end. With the columns scrolled together, every
     /// column moves to the same row, as far as it has rows.
     fn scroll_column(&mut self, path: &Path, rows: f32, by: ScrollBy, cx: &mut Context<Self>) {
+        self.seek_commit = None;
         let together = self.state.read(cx).config.scroll_together;
         let Some(own) = self.slots.get(path).and_then(|s| {
             let g = s.graph.as_ref()?;
@@ -496,6 +503,10 @@ impl Timelines {
                     .with_times(times.clone())
             })
             .unwrap_or_default();
+        // The lines between the rows, and the fades, are at their places as
+        // the tree glides to its own.
+        let placed = geo.clone();
+        let geo = geo.with_slid(t.column_slid(&path, now) * ROW);
         // Rows whose card shows: the mouse brings up no card over them.
         let mut quiet: Vec<usize> = tall
             .iter()
@@ -562,7 +573,7 @@ impl Timelines {
         };
         // Where each row in view ends, for the lines between them.
         let bottoms = match &graph {
-            Some(g) if together => row_bottoms(&geo, g, &in_view, top, tall_px),
+            Some(g) if together => row_bottoms(&placed, g, &in_view, top, tall_px),
             _ => Vec::new(),
         };
         let mut column = Column {
@@ -603,10 +614,10 @@ impl Timelines {
         // oldest commit: for the fades at its ends.
         let span = graph.as_ref().map(|g| {
             let last = geo.pos(g.commits.len().saturating_sub(1));
-            (geo.row_top(last) + geo.height(last as usize), g.end)
+            (placed.row_top(last) + placed.height(last as usize), g.end)
         });
         // Where its first row starts: above the body's top, scrolled.
-        let first_top = geo.row_top(0.0);
+        let first_top = placed.row_top(0.0);
         // In time each row lies on a ground of its own, over any band.
         let lit = match time_e > 0.0 {
             true => Vec::new(),
@@ -1285,7 +1296,7 @@ pub fn row_lines(ys: &[f32], height: f32, s: f32) -> Vec<i32> {
 }
 
 /// A column's highest top: its last row.
-fn last_top(g: &RepoGraph) -> f32 {
+pub(super) fn last_top(g: &RepoGraph) -> f32 {
     (g.commits.len() as f32 - 1.0).max(0.0)
 }
 

@@ -42,7 +42,7 @@ const PIVOT_HOLD: Duration = Duration::from_millis(900);
 /// How long the mark of the time a zoom keeps put stays on the ruler.
 pub const PIVOT: Duration = Duration::from_millis(700);
 /// How long a row takes to open into its chronology, or close.
-const MORPH: Duration = Duration::from_millis(340);
+pub(super) const MORPH: Duration = Duration::from_millis(340);
 /// A wheel step's zoom glides over this long.
 const ZOOM_GLIDE: Duration = Duration::from_millis(160);
 /// One wheel notch zooms by this much.
