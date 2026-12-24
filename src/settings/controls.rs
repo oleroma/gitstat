@@ -416,9 +416,13 @@ pub(super) fn folder_row(
     use crate::config::Folder;
     // A folder another one already covers is never looked in on its own.
     let desc = match fate {
-        Some(Folder::Overlaps(earlier)) => {
+        Some(Folder::Covered(earlier)) => {
             format!("Not looked in: {} already covers it", earlier.display())
         }
+        Some(Folder::Holds(earlier)) => format!(
+            "Not looked in: it holds {}, which is watched already. Remove that one to watch all of this.",
+            earlier.display()
+        ),
         _ if i == 0 => "Main folder".to_string(),
         _ => String::new(),
     };

@@ -814,6 +814,11 @@ pub fn drew(window: &mut Window, cx: &mut App) {
     }
 }
 
+/// How long [`then_window`] waits for the panel to show, and how often it
+/// looks.
+const SHOW_WAIT: Duration = Duration::from_millis(500);
+const SHOW_POLL: Duration = Duration::from_millis(4);
+
 /// Opens the big window through the panel: slides the panel in at
 /// `anchor` (or lets the open one finish sliding), then flips it into the
 /// window.
@@ -830,7 +835,11 @@ pub fn then_window(anchor: Anchor, cx: &mut App) {
         if leaving {
             close(cx);
         }
-        let arrive = if leaving { Arrive::AtOnce } else { Arrive::Slide };
+        let arrive = if leaving {
+            Arrive::AtOnce
+        } else {
+            Arrive::Slide
+        };
         open(anchor, arrive, cx);
         wait = cx
             .try_global::<PanelSlot>()
@@ -842,6 +851,14 @@ pub fn then_window(anchor: Anchor, cx: &mut App) {
     let wait = wait + Duration::from_millis(60);
     cx.spawn(async move |cx| {
         cx.background_executor().timer(wait).await;
+        // A new panel shows only once it has drawn itself, which can take
+        // longer than that: a flip begun before then wouldn't run.
+        let asked = Instant::now();
+        while asked.elapsed() < SHOW_WAIT
+            && cx.update(|cx| is_open(cx) && !shows(cx)).unwrap_or(false)
+        {
+            cx.background_executor().timer(SHOW_POLL).await;
+        }
         cx.update(|cx| {
             if crate::flip::running(cx) {
                 return;

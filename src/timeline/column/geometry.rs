@@ -34,13 +34,19 @@ impl Geometry {
     pub(super) fn new(g: &RepoGraph, dirty: bool, top: f32) -> Self {
         let rows = g.layout.nodes.len();
         let head = g.head_row.filter(|&r| r < rows);
+        let wip_lane = head.map_or(0, |h| g.layout.free_lane_above(h));
+        // The uncommitted changes' dot may need a lane past the tree's.
+        let lanes = match dirty {
+            true => g.layout.width.max(wip_lane + 1),
+            false => g.layout.width,
+        };
         Geometry {
             top,
             dirty,
             head,
             wip_pos: head.map_or(0.0, |h| h as f32),
-            wip_lane: head.map_or(0, |h| g.layout.free_lane_above(h)),
-            lanes: g.layout.width.clamp(1, LANES),
+            wip_lane,
+            lanes: lanes.clamp(1, LANES),
             tall: Arc::default(),
             time: None,
         }
@@ -217,6 +223,20 @@ impl Geometry {
             .pos_at(self.start(self.top) + f32::from(height))
             .floor() as usize;
         first..last + 2
+    }
+}
+
+/// Where the bend from the dot at `upper` down to the one at `lower`
+/// starts: across a gap taller than a plain row (an open row, the
+/// uncommitted changes' dot), it keeps a plain row's height and comes
+/// last, next to the lower dot, a straight run on the upper lane leading
+/// to it. `s` is the window's scale.
+pub(in crate::timeline) fn bend_start(s: f32, upper: (f32, f32), lower: (f32, f32)) -> (f32, f32) {
+    let bend = (ROW * s).round() / s;
+    if lower.1 - upper.1 > bend + 0.5 {
+        (upper.0, lower.1 - bend)
+    } else {
+        upper
     }
 }
 

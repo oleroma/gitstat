@@ -6,6 +6,7 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.boolean
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
@@ -20,6 +21,8 @@ import org.eclipse.jgit.revwalk.RevSort
 import org.eclipse.jgit.revwalk.RevWalk
 import org.eclipse.jgit.storage.file.FileBasedConfig
 import org.eclipse.jgit.storage.file.FileRepositoryBuilder
+import org.eclipse.jgit.transport.CredentialItem
+import org.eclipse.jgit.transport.URIish
 import org.eclipse.jgit.transport.UsernamePasswordCredentialsProvider
 import org.eclipse.jgit.util.FS
 import org.eclipse.jgit.util.SystemReader
@@ -161,17 +164,44 @@ object Local {
         repo.absoluteFile.relativeToOrNull(root.absoluteFile)?.invariantSeparatorsPath?.ifEmpty { repo.name } ?: repo.name
 
     /** `owner/name` of a GitHub address, in any of its forms, or null. */
-    fun slugOf(url: String?): String? {
-        val m = Regex("""github\.com[:/]+([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(\.git)?/?$""").find(url?.trim() ?: return null)
-            ?: return null
-        return "${m.groupValues[1]}/${m.groupValues[2]}"
+    fun slugOf(url: String?): String? = url?.let { Native.slug(it) }?.ifEmpty { null }
+
+    /** Gives the GitHub token to GitHub alone, over https: any other server that asks gets nothing. */
+    internal class GitHubCredentials(token: String) : UsernamePasswordCredentialsProvider("x-access-token", token) {
+        override fun get(uri: URIish, vararg items: CredentialItem): Boolean =
+            uri.scheme.equals("https", ignoreCase = true) && uri.host.equals("github.com", ignoreCase = true) &&
+                super.get(uri, *items)
     }
 
-    private fun credentials(token: String?) = token?.let { UsernamePasswordCredentialsProvider("x-access-token", it) }
+    private fun credentials(token: String?) = token?.let { GitHubCredentials(it) }
+
+    /** What may run in a repo, from its own config, worked out by the PC's code (`core/src/repo_config.rs`). */
+    private class Guard(val read: Boolean, val fetch: Boolean, val warning: String?) {
+        companion object {
+            fun of(config: Config): Guard {
+                val entries = config.sections.flatMap { section ->
+                    (config.getSubsections(section) + null).flatMap { sub ->
+                        config.getNames(section, sub).flatMap { name ->
+                            val key = listOfNotNull(section, sub, name).joinToString(".")
+                            config.getStringList(section, sub, name).map { JsonArray(listOf(JsonPrimitive(key), JsonPrimitive(it))) }
+                        }
+                    }
+                }
+                val out = Json.parseToJsonElement(Native.guard(JsonArray(entries).toString())).jsonObject
+                return Guard(
+                    read = out["read"]!!.jsonPrimitive.boolean,
+                    fetch = out["fetch"]!!.jsonPrimitive.boolean,
+                    warning = out["warning"]!!.jsonPrimitive.contentOrNull,
+                )
+            }
+        }
+    }
 
     /**
      * Reads [dir] (a repo under [root]): fetched first from its origin when [token] is given,
-     * as the PC fetches before it reads. Never throws: what fails is the status's error.
+     * as the PC fetches before it reads. A repo whose config could run a program or send the
+     * fetch elsewhere isn't fetched, or not even read. Never throws: what fails is the
+     * status's error.
      */
     fun check(root: File, dir: File, token: String?, fetch: Boolean = token != null): LocalStatus {
         val name = nameOf(root, dir)
@@ -179,10 +209,14 @@ object Local {
             Git.open(dir).use { git ->
                 val repo = git.repository
                 val slug = slugOf(repo.config.getString("remote", "origin", "url"))
-                var fetchError: String? = null
-                if (fetch && repo.config.getSubsections("remote").contains("origin")) {
+                val guard = Guard.of(repo.config)
+                if (!guard.read) return LocalStatus(path = dir.absolutePath, name = name, slug = slug, error = guard.warning)
+                var fetchError = guard.warning
+                if (fetch && guard.fetch && repo.config.getSubsections("remote").contains("origin")) {
                     try {
-                        git.fetch().setRemote("origin").setCredentialsProvider(credentials(token)).setTimeout(60).call()
+                        // Pruned, as the PC's: a branch deleted on GitHub goes here too.
+                        git.fetch().setRemote("origin").setRemoveDeletedRefs(true)
+                            .setCredentialsProvider(credentials(token)).setTimeout(60).call()
                     } catch (e: Exception) {
                         fetchError = e.message ?: e.javaClass.simpleName
                     }
@@ -204,9 +238,10 @@ object Local {
         val head = repo.resolve(Constants.HEAD)
         val detached = if (!onBranch && head != null) head.abbreviate(7).name() else null
         val tracking = branch?.let { BranchTrackingStatus.of(repo, it) }
-        val dirty = head != null && !git.status().call().isClean
+        val dirty = !git.status().call().isClean
         val remotes = repo.refDatabase.getRefsByPrefix(Constants.R_REMOTES)
-        val unpushed = repo.refDatabase.getRefsByPrefix(Constants.R_HEADS)
+        // With no remote at all there is nowhere to push, which "no upstream" already says.
+        val unpushed = if (remotes.isEmpty()) emptyList() else repo.refDatabase.getRefsByPrefix(Constants.R_HEADS)
             .map { Repository.shortenRefName(it.name) }
             .filter { it != branch && unpushed(repo, it, remotes.map { r -> r.objectId }) }
         return LocalStatus(

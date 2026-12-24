@@ -489,6 +489,8 @@ impl Picture {
             let frame = paint::bounds(sheet.frame, (0, 0), s);
             let radii = gpui::Corners::all(px(sheet.radius));
             if sheet.shadow > 0.0 {
+                // Its strength squared: what `window_shadow` was fitted
+                // to Windows' own with.
                 let shadows = window_shadow().map(|mut shadow| {
                     shadow.color = shadow.color.opacity(shadow.color.a * sheet.shadow);
                     shadow
@@ -545,7 +547,7 @@ fn paint_part(part: &Part, window: &mut Window, cx: &mut App) {
         if part.alpha >= 1.0 {
             c
         } else {
-            c.opacity(c.a * part.alpha)
+            c.opacity(part.alpha)
         }
     };
     match &part.what {

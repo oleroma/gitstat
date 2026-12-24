@@ -31,7 +31,8 @@ data class News(val kind: NewsKind, val slug: String, val title: String, val tex
 /**
  * What is new in [now] since [before], of every kind. The very first read (no [before]) tells
  * nothing, as starting gitstat on the PC says nothing about what was already so; neither does a
- * repo [before] didn't have. The account's own commits aren't news. Only the kinds [on] are
+ * repo [before] didn't have. A read that fails tells nothing and keeps what was read before it,
+ * so the next that works tells what changed meanwhile. The account's own commits aren't news. Only the kinds [on] are
  * told: a pull request asking your review is told as opened when reviews aren't asked for.
  */
 fun news(before: Snapshot?, now: Snapshot, on: Set<NewsKind> = NewsKind.entries.toSet()): List<News> {
@@ -39,14 +40,15 @@ fun news(before: Snapshot?, now: Snapshot, on: Set<NewsKind> = NewsKind.entries.
     val was = before.repos.associateBy { it.slug }
     return now.repos.flatMap { r ->
         val old = was[r.slug]
-        if (old == null || r.problem != null || old.problem != null) emptyList() else repoNews(old, r, now, on)
+        val never = old == null || (old.problem != null && !old.wasRead)
+        if (old == null || never || r.problem != null) emptyList() else repoNews(old, r, now, on)
     }
 }
 
 /** What is new in repo [r] since [old], read in [now], of the kinds [on]. */
 private fun repoNews(old: Repo, r: Repo, now: Snapshot, on: Set<NewsKind>): List<News> {
     val out = mutableListOf<News>()
-    if (r.health == Health.RED && old.health != Health.RED) {
+    if (r.hanging.isNotEmpty() && old.hanging.isEmpty()) {
         val hanging = r.hanging
         out += News(NewsKind.RED, r.slug, "${r.name}: ${hanging.size} ${if (hanging.size == 1) "branch" else "branches"} not merged",
             hanging.joinToString(", ") { "${it.name} (+${it.notInMain})" })
@@ -63,8 +65,10 @@ private fun repoNews(old: Repo, r: Repo, now: Snapshot, on: Set<NewsKind>): List
         }
     }
     val oldBranches = old.branches.map { it.name }.toSet() + old.defaultBranch
+    // With branches left unread before, one read for the first time isn't new.
+    val allRead = old.branchCount <= old.branches.size + 1
     for (b in r.branches) {
-        if (b.name !in oldBranches) out += News(NewsKind.BRANCH, r.slug, "${r.name}: new branch ${b.name}", "+${b.notInMain} not on ${r.defaultBranch}")
+        if (allRead && b.name !in oldBranches) out += News(NewsKind.BRANCH, r.slug, "${r.name}: new branch ${b.name}", "+${b.notInMain} not on ${r.defaultBranch}")
     }
     val seen = old.commits.map { it.id }.toSet()
     // Only commits newer than the newest already seen: an older one just read for the first time isn't news.

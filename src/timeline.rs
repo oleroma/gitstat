@@ -336,6 +336,10 @@ pub struct Timelines {
     ruler: chrono::Ruler,
     chrono_press: Option<chrono::Press>,
     chrono_width: f32,
+    /// The floating view's strips' width.
+    float_width: f32,
+    /// The rows the ruler still lays out while the last of them close.
+    chrono_leaving: Vec<PathBuf>,
     /// Each card's Ctrl+wheel scroll and its message's whole height, by
     /// commit id.
     chrono_cards: HashMap<String, (f32, f32)>,
@@ -402,9 +406,13 @@ pub struct Timelines {
     /// count of their changes, for its layouts' keys.
     table_stacks: HashSet<(chrono::Level, i64)>,
     table_stacks_gen: u64,
+    /// The newest month there has been on the table's ruler: it opened by
+    /// itself.
+    table_month: Option<i64>,
     /// The panel's open slots of stacks, as the table's.
     panel_stacks: HashSet<(chrono::Level, i64)>,
     panel_stacks_gen: u64,
+    panel_month: Option<i64>,
     /// Each column's stacks side by side: the commits each holds, and the
     /// oldest commit's time, by the slots and history they were read for.
     stack_groups: StackGroups,
@@ -531,6 +539,8 @@ impl Timelines {
             ruler: chrono::Ruler::default(),
             chrono_press: None,
             chrono_width: 0.0,
+            float_width: 0.0,
+            chrono_leaving: Vec::new(),
             chrono_cards: HashMap::new(),
             ruler_lit: false,
             ruler_at: (0.0, 0.0),
@@ -563,8 +573,10 @@ impl Timelines {
             table_pivot: None,
             table_stacks: HashSet::new(),
             table_stacks_gen: 0,
+            table_month: None,
             panel_stacks: HashSet::new(),
             panel_stacks_gen: 0,
+            panel_month: None,
             stack_groups: Default::default(),
             table_guides: Default::default(),
             table_times: Default::default(),
@@ -642,6 +654,11 @@ impl Timelines {
             .map(|s| s.path.as_path())
             .collect();
         self.slots.retain(|p, _| listed.contains(p.as_path()));
+        // Its open row goes too, and with the last one the ruler.
+        self.chrono.retain(|p, _| listed.contains(p.as_path()));
+        self.chrono_parked.retain(|p| listed.contains(p.as_path()));
+        self.expanded.retain(|p, _| listed.contains(p.as_path()));
+        self.maxed.take_if(|m| !listed.contains(m.path.as_path()));
         self.prs.retain(|p, _| listed.contains(p.as_path()));
         self.queue.retain(|(p, _)| listed.contains(p.as_path()));
         // Every tree loads, and reloads after each check, in the
@@ -762,12 +779,29 @@ impl Timelines {
             .detach();
             return;
         }
+        if self
+            .slots
+            .get(&path)
+            .is_none_or(|s| s.generation != generation)
+        {
+            return;
+        }
+        // The rulers the repo is on, as they show: they go on from there.
+        // Not one that isn't set yet, nor for a repo first read, which
+        // has nothing to glide from.
+        let reload = matches!(result, Ok(Loaded::Graph(Some(_))));
+        let shown: Vec<(Axis, chrono::Before)> = [Axis::Panel, Axis::Table]
+            .into_iter()
+            .filter(|&a| match a {
+                Axis::Panel => self.chrono_open(&path),
+                Axis::Table => self.table_on(),
+            })
+            .filter(|_| reload)
+            .map(|a| (a, self.before(a)))
+            .collect();
         let Some(slot) = self.slots.get_mut(&path) else {
             return;
         };
-        if slot.generation != generation {
-            return;
-        }
         match result {
             Ok(Loaded::Graph(Some(g))) => {
                 slot.loading = false;
@@ -794,6 +828,10 @@ impl Timelines {
                 slot.more_failed = None;
                 if self.hover.as_ref().is_some_and(|h| h.repo == path) {
                     self.unhover();
+                }
+                for (a, was) in shown {
+                    self.open_month(a, false);
+                    self.follow(a, was);
                 }
             }
             Ok(Loaded::Graph(None)) => {
@@ -853,19 +891,27 @@ impl Timelines {
 
     /// Scrolls one strip, or every strip with `all`, by `dx` px into the
     /// past (negative: toward HEAD), loading more history near the end.
-    fn scroll(&mut self, path: &Path, dx: f32, all: bool, cx: &mut Context<Self>) {
+    fn scroll(&mut self, path: &Path, dx: f32, all: bool, within: StripIn, cx: &mut Context<Self>) {
         let now = Instant::now();
         let mut more = Vec::new();
-        let width = self.chrono_width;
+        let width = match within {
+            StripIn::Panel => self.chrono_width,
+            StripIn::Float => self.float_width,
+        };
+        let dirty: HashSet<PathBuf> = {
+            let s = self.state.read(cx);
+            let repos = s.statuses.iter().filter(|s| s.dirty);
+            repos.map(|s| s.path.clone()).collect()
+        };
         // Every strip at once: one scroll for all, as far as the longest
         // goes; each stops at its oldest commit, and the ones stopped
         // grey out.
         if all {
             let top = self
                 .slots
-                .values()
-                .filter_map(|s| s.graph.as_deref())
-                .map(|g| scroll_max(g, width))
+                .iter()
+                .filter_map(|(p, s)| Some((p, s.graph.as_deref()?)))
+                .map(|(p, g)| scroll_max(g, width, dirty.contains(p)))
                 .fold(0.0f32, f32::max);
             self.all_scroll = (self.all_scroll + dx).clamp(0.0, top);
         }
@@ -876,7 +922,7 @@ impl Timelines {
             }
             let Some(g) = &slot.graph else { continue };
             let rows = g.commits.len() as f32;
-            let max = scroll_max(g, width);
+            let max = scroll_max(g, width, dirty.contains(p));
             let to = if all {
                 shared.min(max)
             } else {
@@ -929,7 +975,9 @@ impl Timelines {
             slot.top_glide = None;
         }
         self.table_top = 0.0;
+        self.all_scroll = 0.0;
         self.open.clear();
+        self.maxed = None;
         self.expanded.clear();
         // Rows open into their chronology stay open, as they were left.
         self.chrono_resume();
@@ -973,6 +1021,7 @@ impl Timelines {
             }
         }
         self.table_top = 0.0;
+        self.all_scroll = 0.0;
         // Open rows close with the glide, so the flip starts from rows at
         // rest.
         moving |= self.close_all(over, cx);
@@ -1071,7 +1120,7 @@ impl Timelines {
             None if self.card && self.hover.is_some() => {
                 if !self.letting_go {
                     self.letting_go = true;
-                    let held = self.hover.clone();
+                    let held = self.hover_generation;
                     let timer = cx.background_executor().timer(CARD_GRACE);
                     cx.spawn(async move |this, cx| {
                         timer.await;
@@ -1080,8 +1129,7 @@ impl Timelines {
                             let on_card = cx.update(|cx| card_holds_mouse(cx)).unwrap_or(false);
                             let again = this
                                 .update(cx, |this, cx| {
-                                    if this.hover != held {
-                                        this.letting_go = false;
+                                    if this.hover_generation != held {
                                         return false;
                                     }
                                     if on_card {
@@ -1107,6 +1155,11 @@ impl Timelines {
             None => None,
         };
         if new == self.hover {
+            // Back on its dot in time: the card stays.
+            if self.letting_go {
+                self.letting_go = false;
+                self.hover_generation += 1;
+            }
             return;
         }
         // Sliding from dot to dot keeps a card already up; a fresh hover
@@ -1467,21 +1520,6 @@ impl StripGeo {
         let noodle = head.map(|_| [(hx + DOT, hy), (hx + STEP - r, center.1)]);
         (center, noodle)
     }
-}
-
-/// Seconds local time is ahead of UTC, read once a minute.
-fn local_offset() -> i64 {
-    thread_local! {
-        static AT: std::cell::Cell<Option<(Instant, i64)>> = const { std::cell::Cell::new(None) };
-    }
-    AT.with(|at| match at.get() {
-        Some((when, offset)) if when.elapsed() < Duration::from_secs(60) => offset,
-        _ => {
-            let offset = chrono::local_offset();
-            at.set(Some((Instant::now(), offset)));
-            offset
-        }
-    })
 }
 
 #[cfg(test)]

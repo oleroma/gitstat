@@ -192,7 +192,11 @@ impl ColumnPaint {
                             Some(f) => f.iter().copied().filter(|r| rows.contains(r)).collect(),
                             None => rows.collect(),
                         };
-                        t.want_stats(&shown_path, &rows, cx);
+                        match &faces {
+                            // Their cards show their messages too.
+                            Some(_) => t.want_cards(&shown_path, &rows, cx),
+                            None => t.want_stats(&shown_path, &rows, cx),
+                        }
                     });
                 }
                 window.insert_hitbox(bounds, HitboxBehavior::Normal)
@@ -397,18 +401,11 @@ pub(super) fn paint_column(
                 (f32::from(pb.x), f32::from(pb.y)),
             );
             if curve {
-                // Across an open row, the bend keeps a plain row's height
-                // and comes last, next to the lower dot it leads into; a
-                // straight run on the upper lane leads to it.
-                let bend = (ROW * s).round() / s;
-                let pa = if pb.1 - pa.1 > bend + 0.5 {
-                    let turn = (pa.0, pb.1 - bend);
-                    ink::line(window, pa, turn, STROKE, color, None);
-                    turn
-                } else {
-                    pa
-                };
-                let c = graph::noodle(pa, pb, (0.0, 1.0));
+                let start = bend_start(s, pa, pb);
+                if start != pa {
+                    ink::line(window, pa, start, STROKE, color, None);
+                }
+                let c = graph::noodle(start, pb, (0.0, 1.0));
                 ink::cubic(window, c, STROKE, color, None);
             } else {
                 ink::line(window, pa, pb, STROKE, color, None);

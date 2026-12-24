@@ -5,7 +5,7 @@
 //! zoom, pan, timeline and side by side levels.
 
 use super::chrono::{
-    self, Axis, Scale, SlotRow, Slots, TABLE_HEAD, TABLE_RULER, local_offset, slot_words, table_y,
+    self, Axis, Scale, SlotRow, Slots, TABLE_HEAD, TABLE_RULER, offset_at, slot_words, table_y,
     tiers, unit,
 };
 use super::{Colors, Timelines, ink, progress};
@@ -67,8 +67,8 @@ pub(super) struct RowMark {
 }
 
 /// The marks of the ruler on `s`, `len` px long, for a table `height` px
-/// tall (local time `offset` seconds ahead of UTC).
-pub(super) fn marks(s: &Scale, len: f32, height: f32, offset: i64) -> Marks {
+/// tall (local time `offset_at` seconds ahead of UTC at a moment).
+pub(super) fn marks(s: &Scale, len: f32, height: f32, offset_at: fn(f64) -> i64) -> Marks {
     let mut m = Marks {
         coarse: Vec::new(),
         fine: Vec::new(),
@@ -87,6 +87,7 @@ pub(super) fn marks(s: &Scale, len: f32, height: f32, offset: i64) -> Marks {
         let from = chrono::table_time(s, len, height + 40.0);
         let to = chrono::table_time(s, len, TABLE_HEAD - 40.0);
         let (from, to) = (from.min(to), from.max(to));
+        let offset = offset_at((from + to) / 2.0);
         let (fine, coarse) = tiers(unit(s.spp, TICK_GAP), from, to, offset);
         m.fine
             .extend(fine.into_iter().map(|(t, w)| (y_of(t as f64), w, k)));
@@ -115,7 +116,7 @@ pub(super) fn marks(s: &Scale, len: f32, height: f32, offset: i64) -> Marks {
         if slots.rows.is_empty() {
             return m;
         }
-        rows(s, len, height, offset, &slots, slotted, &mut m);
+        rows(s, len, height, offset_at, &slots, slotted, &mut m);
     }
     // The oldest first, as in time: the next newer one is above each.
     m.coarse.sort_by(|a, b| b.0.total_cmp(&a.0));
@@ -127,7 +128,15 @@ pub(super) fn marks(s: &Scale, len: f32, height: f32, offset: i64) -> Marks {
 /// that holds them): each one's words. At the top level, where the day
 /// (or month, or year) changes, a coarse mark across, and the span's
 /// words over its newest row, and over the topmost row in view.
-fn rows(s: &Scale, len: f32, height: f32, offset: i64, slots: &Slots, slotted: f32, m: &mut Marks) {
+fn rows(
+    s: &Scale,
+    len: f32,
+    height: f32,
+    offset_at: fn(f64) -> i64,
+    slots: &Slots,
+    slotted: f32,
+    m: &mut Marks,
+) {
     let reach = s.slot * 2.0;
     let seen = |y: f32| (TABLE_HEAD - reach..height + reach).contains(&y);
     // A stack opening or closing: the rows coming out of it or going back
@@ -167,7 +176,10 @@ fn rows(s: &Scale, len: f32, height: f32, offset: i64, slots: &Slots, slotted: f
     let mut topmost = true;
     for (i, &(y, r, _)) in shown.iter().enumerate() {
         // Where the day (or month, or year) of the top level changes.
-        let (_, key, span) = slot_words(slots.level, slots.level.start(r.start, offset), offset);
+        let (_, key, span) = {
+            let start = slots.level.start_local(r.start, offset_at);
+            slot_words(slots.level, start, offset_at(start))
+        };
         let first = topmost && y >= TABLE_HEAD + s.slot / 2.0 - 1.0;
         if newer.is_some_and(|k| k != key) {
             m.coarse.push((y - s.slot / 2.0, String::new(), slotted));
@@ -181,7 +193,7 @@ fn rows(s: &Scale, len: f32, height: f32, offset: i64, slots: &Slots, slotted: f
     for (&(y, r, depth), span) in shown.iter().zip(spans) {
         m.rows.push(RowMark {
             y,
-            words: slot_words(r.level, r.start, offset).0,
+            words: slot_words(r.level, r.start, offset_at(r.start)).0,
             span,
             depth,
             open: r.opens().then_some(r.open),
@@ -205,7 +217,7 @@ fn rows(s: &Scale, len: f32, height: f32, offset: i64, slots: &Slots, slotted: f
         m.bands.push(BandMark {
             top,
             bottom,
-            words: slot_words(r.level, r.start, offset).0,
+            words: slot_words(r.level, r.start, offset_at(r.start)).0,
             depth: r.depth,
             level: r.level,
             key: (r.level, r.start as i64),
@@ -221,7 +233,7 @@ fn rows(s: &Scale, len: f32, height: f32, offset: i64, slots: &Slots, slotted: f
             if seen(y) {
                 m.rows.push(RowMark {
                     y,
-                    words: slot_words(r.level, r.start, offset).0,
+                    words: slot_words(r.level, r.start, offset_at(r.start)).0,
                     span: None,
                     depth: (r.depth as f32 - e).max(0.0),
                     open: r.opens().then_some(r.open),
@@ -247,7 +259,7 @@ impl Timelines {
         {
             return g.clone();
         }
-        let m = marks(s, len, height, local_offset());
+        let m = marks(s, len, height, offset_at);
         let g: Arc<Vec<(f32, f32)>> = Arc::new(
             m.coarse
                 .into_iter()
@@ -501,7 +513,7 @@ fn paint_ruler(
     if r.lit {
         window.paint_quad(fill(bounds, colors.ruler.opacity(0.06)));
     }
-    let m = marks(r.scale, r.len, height, local_offset());
+    let m = marks(r.scale, r.len, height, offset_at);
     let axis = Bounds::new(
         point(bounds.left(), px(top + TABLE_HEAD)),
         size(bounds.size.width, px((height - TABLE_HEAD).max(0.0))),

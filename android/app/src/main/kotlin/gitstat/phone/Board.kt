@@ -256,20 +256,19 @@ fun Board(
 }
 
 /**
- * How many repos have branches not merged, as a number in a circle: red, or green at 0, with
- * an amber ring when the last read failed. Tapping it opens the to-do list across all repos.
+ * How many repos have branches not merged, as a number in a circle: red, green at 0 or grey
+ * while some couldn't be read, with an amber ring when the last read failed. Tapping it opens the to-do list across all repos.
  */
 @Composable
 fun HealthBadge(snap: Snapshot, problem: String?, onClick: () -> Unit) {
     val c = LocalColors.current
     val red = snap.redCount
-    val fill = if (red > 0) c.red else c.green
     val density = LocalDensity.current
     // Grows with the font size, so the number always fits.
     val d = 32.dp * maxOf(1f, density.fontScale)
     Box(
         Modifier.size(d)
-            .background(fill, CircleShape)
+            .background(c.of(snap.health), CircleShape)
             .then(if (problem != null) Modifier.border(2.dp, c.amber, CircleShape) else Modifier)
             .clip(CircleShape)
             .clickable(onClick = onClick),
@@ -324,19 +323,21 @@ private fun PageHeader(repo: Repo, login: String, position: String) {
         Text(position, color = c.muted, fontSize = 12.sp)
     }
     // The repo summed up, as the PC's column header: its branches by fate, each count in its colour.
-    val fates = remember(repo) { gitstat.core.RepoHealth.of(repo, System.currentTimeMillis() / 1000).fates }
+    val health = remember(repo) { gitstat.core.RepoHealth.of(repo, System.currentTimeMillis() / 1000) }
+    val fates = health.fates
     val tones = mapOf(gitstat.core.Fate.MERGED to c.purple, gitstat.core.Fate.IN_REVIEW to c.green, gitstat.core.Fate.HANGING to c.red)
     Text(
         androidx.compose.ui.text.buildAnnotatedString {
             val parts = gitstat.core.Fate.entries.mapNotNull { f -> fates[f]?.size?.takeIf { it > 0 }?.let { f to it } }
             when {
                 repo.problem != null -> append("couldn't read")
-                parts.isEmpty() -> append("only ${repo.defaultBranch}")
+                parts.isEmpty() -> append(health.unreadWords() ?: "only ${repo.defaultBranch}")
                 else -> parts.forEachIndexed { i, (f, count) ->
                     if (i > 0) append("  ")
                     withStyle(androidx.compose.ui.text.SpanStyle(color = tones.getValue(f))) { append("● $count ${f.words}") }
                 }
             }
+            if (parts.isNotEmpty() && repo.problem == null) health.unreadWords()?.let { append("  $it") }
             if (repo.owner != login) append(" · ${repo.owner}")
         },
         color = c.muted,

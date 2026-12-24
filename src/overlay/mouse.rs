@@ -13,7 +13,12 @@ pub(super) fn down(spot: Spot, cx: &mut App) {
     let slot = cx.default_global::<OverlaySlot>();
     match spot {
         Spot::Edge => start_resize(cx),
-        Spot::Icon(row) => slot.icon_press = Some((row, win::cursor_pos())),
+        Spot::Icon(row) => {
+            slot.icon_press = slot
+                .names
+                .get(row)
+                .map(|(path, _)| (path.clone(), win::cursor_pos()));
+        }
         Spot::Undo => slot.armed = Some(spot),
         // The sheet, and an empty spot of it: the view's or the badge's
         // to drag, and a click on the sheet opens the panel.
@@ -38,13 +43,13 @@ pub(super) fn moved(pressed: bool, cx: &mut App) {
         slot.armed = None;
         slot.icon_press = None;
     }
-    if let Some((row, from)) = slot.icon_press {
+    if let Some((path, from)) = slot.icon_press.clone() {
         // A press on an icon that goes far enough takes its row.
         let at = win::cursor_pos();
         let far = (at.0 - from.0).abs().max((at.1 - from.1).abs()) >= layout::DRAG_THRESHOLD;
         if far {
             slot.icon_press = None;
-            start_reorder(row, from.1, cx);
+            start_reorder(path, from.1, cx);
         }
         return;
     }
@@ -72,9 +77,11 @@ pub(super) fn up(spot: Spot, click_count: Option<usize>, cx: &mut App) {
         end_resize(cx);
     } else if slot.reorder.is_some() {
         end_reorder(cx);
-    } else if let Some((row, _)) = slot.icon_press.take() {
+    } else if let Some((path, _)) = slot.icon_press.take() {
         // A click: the repo on GitHub.
-        if spot == Spot::Icon(row) {
+        if let Spot::Icon(row) = spot
+            && slot.names.get(row).is_some_and(|(p, _)| *p == path)
+        {
             open_row(row, true, cx);
         }
     } else if let Some(armed) = slot.armed.take() {
@@ -188,10 +195,13 @@ pub fn take_out_first(cx: &mut App) -> bool {
 
 /// Goes back one change, as the undo button does.
 pub fn undo(cx: &mut App) {
-    let slot = cx.default_global::<OverlaySlot>();
-    let Some(lists) = slot.undo.pop() else {
+    let Some(change) = cx.default_global::<OverlaySlot>().undo.pop() else {
         return;
     };
+    let Some(lists) = lists_now(cx).map(|now| now.undone(&change.before, &change.after)) else {
+        return;
+    };
+    let slot = cx.default_global::<OverlaySlot>();
     let now = Instant::now();
     if let Some(plate) = slot.plate.as_mut() {
         // Gone with the last change; kept while there are more.
@@ -218,7 +228,13 @@ pub fn plate_showing(cx: &App) -> bool {
 /// The view's lists changed here from `before` to `after`: kept as a
 /// step to undo, and the undo plate shows for a while.
 pub(super) fn changed(before: FloatLists, after: FloatLists, cx: &mut App) {
-    remember(before, cx);
+    remember(
+        Change {
+            before,
+            after: after.clone(),
+        },
+        cx,
+    );
     let slot = cx.default_global::<OverlaySlot>();
     let until = Instant::now() + PLATE_STAYS;
     match slot.plate.as_mut() {
@@ -253,10 +269,10 @@ pub(super) fn lists_now(cx: &mut App) -> Option<FloatLists> {
     Some(FloatLists::of(&ui.state.read(cx).config))
 }
 
-/// Keeps `lists` as a step to go back to.
-pub(super) fn remember(lists: FloatLists, cx: &mut App) {
+/// Keeps `change` as a step to undo.
+pub(super) fn remember(change: Change, cx: &mut App) {
     let undo = &mut cx.default_global::<OverlaySlot>().undo;
-    undo.push(lists);
+    undo.push(change);
     if undo.len() > UNDO_STEPS {
         undo.remove(0);
     }
@@ -274,13 +290,14 @@ pub(super) fn apply_lists(lists: FloatLists, cx: &mut App) {
     redraw(cx);
 }
 
-/// A row is taken hold of by its icon, the press at `start` (screen y).
-pub(super) fn start_reorder(row: usize, start: i32, cx: &mut App) {
+/// The row of `path` is taken hold of by its icon, the press at `start`
+/// (screen y).
+pub(super) fn start_reorder(path: PathBuf, start: i32, cx: &mut App) {
     let slot = cx.default_global::<OverlaySlot>();
     if !steady(slot) {
         return;
     }
-    let Some((path, _)) = slot.names.get(row).cloned() else {
+    let Some(row) = slot.names.iter().position(|(p, _)| *p == path) else {
         return;
     };
     slot.reorder = Some(Reorder {

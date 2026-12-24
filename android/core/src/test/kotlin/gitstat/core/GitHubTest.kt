@@ -93,7 +93,9 @@ class GitHubTest {
         // aren't this repo's branches.
         assertFalse(hanging.branches[1].mergedByPr)
         assertEquals(null, hanging.branches[1].pr)
-        assertEquals(listOf(7), hanging.openPrs.map { it.number })
+        // It is open all the same.
+        assertEquals(listOf(7, 8), hanging.openPrs.map { it.number })
+        assertEquals("reused (fork)", hanging.openPrs[1].from)
         val pr = hanging.openPrs[0]
         assertEquals("olex", pr.author)
         assertEquals(Review.CHANGES_REQUESTED, pr.reviewState)
@@ -123,9 +125,52 @@ class GitHubTest {
 
     @Test
     fun aBatchThatFailsMarksOnlyItsRepos() {
-        val (gh, _) = fake(reposPage, """{"errors":[{"message":"Something went wrong"}]}""")
+        val wrong = """{"errors":[{"message":"Something went wrong"}]}"""
+        val (gh, _) = fake(reposPage, wrong, wrong, wrong)
         val snap = gh.read()
         assertEquals(listOf("Something went wrong", "Something went wrong"), snap.repos.map { it.problem })
+    }
+
+    @Test
+    fun aRepoThatFailsKeepsWhatWasReadAndTheRestAreReadWithoutIt() {
+        val (first, _) = fake(reposPage, details.replace("\"target\":{\"statusCheckRollup\"", "\"target\":{\"oid\":\"t\",\"statusCheckRollup\""))
+        val before = first.read()
+        val wrong = """{"errors":[{"message":"Something went wrong"}]}"""
+        val alone = """{"data":{"r0":{"defaultBranchRef":{"target":{"oid":"t"}},"refs":{"totalCount":1,"nodes":[
+            {"name":"main","target":{"oid":"t"},"compare":{"aheadBy":0,"behindBy":0}}]}}}}"""
+        val (gh, asked) = fake(reposPage, wrong, wrong, alone)
+        val snap = gh.read(before = before)
+        assertEquals(4, asked.size)
+        val (tidy, hanging) = snap.repos
+        assertEquals("Something went wrong", tidy.problem)
+        assertEquals(Health.UNKNOWN, tidy.health)
+        assertEquals("couldn't read", tidy.standing)
+        assertEquals(before.repos[0].branches, tidy.branches)
+        assertEquals(Health.GREEN, hanging.health)
+        assertEquals(Health.UNKNOWN, snap.health)
+    }
+
+    @Test
+    fun readsEveryBranchAndNeverCallsUnreadOnesMerged() {
+        val merged = """{"name":"a","target":{"oid":"a1"},"compare":{"aheadBy":1,"behindBy":0}}"""
+        val some = """{"data":{"r0":{"refs":{"totalCount":3,"pageInfo":{"hasNextPage":true,"endCursor":"c1"},"nodes":[
+            {"name":"main","target":{"oid":"m"},"compare":{"aheadBy":0,"behindBy":0}},$merged]}}}}"""
+        fun rest(compare: String) = """{"data":{"repository":{"refs":{"pageInfo":{"hasNextPage":false},"nodes":[
+            {"name":"old","target":{"oid":"o1"},"compare":$compare,"merged":{"nodes":[]}}]}}}}"""
+        val repo = Repo("o/n", "u", false, false, "", "main")
+        fun read(answer: String): Repo {
+            val (gh, asked) = fake(some, answer)
+            return gh.readOne(repo).also { assertTrue("after:\"c1\"" in asked[1], asked[1]) }
+        }
+        val hanging = read(rest("""{"aheadBy":0,"behindBy":2}"""))
+        assertEquals(listOf("a", "old"), hanging.branches.map { it.name })
+        assertEquals("1 not merged", hanging.standing)
+        assertEquals("all merged", read(rest("""{"aheadBy":4,"behindBy":0}""")).standing)
+        // Not compared, or not read at all: nobody knows.
+        for (r in listOf(read(rest("null")), read("""{"errors":[{"message":"timeout"}]}"""))) {
+            assertEquals(Health.UNKNOWN, r.health)
+            assertEquals("1 not read", r.standing)
+        }
     }
 
     @Test

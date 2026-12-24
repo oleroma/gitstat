@@ -211,9 +211,11 @@ fn activity(
     colors: &Colors,
     now: i64,
 ) -> AnyElement {
-    // History loads a page at a time: when the oldest loaded commit is
-    // within the chart, older days may be missing.
-    let act = gitstat_core::health::Activity::of(g.commits.iter().map(|c| c.time), now, g.end);
+    // History loads a page at a time, every branch's newest first: when the
+    // oldest loaded commit is within the chart, older days may be missing.
+    let times = || g.commits.iter().map(|c| c.time);
+    let stops_at = if g.end { None } else { times().min() };
+    let act = gitstat_core::health::Activity::of(times(), now, stops_at);
     let days = act.days;
     let most = days.iter().copied().max().unwrap_or(0).max(1);
     let bars = div()
@@ -344,7 +346,7 @@ fn sync(status: &RepoStatus, g: Option<&RepoGraph>, p: &Palette, colors: &Colors
         );
     }
     if let Some(g) = g {
-        for w in g.info.worktrees.iter().skip(1) {
+        for w in &g.others {
             let at = match &w.branch {
                 Some(b) => format!("on {b}"),
                 None => "detached".to_string(),

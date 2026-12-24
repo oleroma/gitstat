@@ -23,6 +23,7 @@ const TIP_PREFIX: &str = "gitstat:";
 
 pub const SKIP_INELIGIBLE: &str = "not on a local fixed drive, or inside OneDrive";
 pub const SKIP_TRACKED: &str = "desktop.ini is tracked by git";
+pub const SKIP_UNKNOWN: &str = "couldn't ask git whether it tracks desktop.ini";
 pub const SKIP_FOREIGN: &str = "folder already has its own desktop.ini";
 
 #[derive(Serialize, Deserialize, Default, Debug, PartialEq)]
@@ -160,7 +161,9 @@ pub fn key(path: &Path) -> String {
 pub trait Probe {
     /// A local fixed drive, not UNC, not under OneDrive.
     fn eligible(&self, p: &Path) -> bool;
-    fn ini_tracked(&self, p: &Path) -> bool;
+    /// Whether git tracks the folder's desktop.ini; none when git can't
+    /// say.
+    fn ini_tracked(&self, p: &Path) -> Option<bool>;
     /// desktop.ini exists and its icon isn't one of ours.
     fn foreign_ini(&self, p: &Path) -> bool;
     fn exists(&self, p: &Path) -> bool;
@@ -260,7 +263,16 @@ pub fn plan(
             // The git probe is the costly one: skip it for a foreign file
             // we have nothing to undo in.
             let foreign = probe.foreign_ini(path);
-            let tracked = (!foreign || entry.is_some()) && probe.ini_tracked(path);
+            let tracked = if foreign && entry.is_none() {
+                Some(false)
+            } else {
+                probe.ini_tracked(path)
+            };
+            // Left as it is, its entry too, until git answers.
+            let Some(tracked) = tracked else {
+                ops.push(Op::Skip(path.clone(), SKIP_UNKNOWN));
+                continue;
+            };
             let reason = if foreign {
                 Some(SKIP_FOREIGN)
             } else if tracked {
@@ -719,9 +731,8 @@ mod shell {
             })
         }
 
-        fn ini_tracked(&self, p: &Path) -> bool {
-            // Can't tell: leave the folder alone.
-            crate::git::is_tracked(p, Path::new(INI)).unwrap_or(true)
+        fn ini_tracked(&self, p: &Path) -> Option<bool> {
+            crate::git::is_tracked(p, Path::new(INI))
         }
 
         fn foreign_ini(&self, p: &Path) -> bool {

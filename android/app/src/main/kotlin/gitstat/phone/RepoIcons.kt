@@ -30,18 +30,31 @@ import gitstat.core.Repo
  */
 object RepoIcons {
     private val cache = LruCache<String, Bitmap>(96)
+    /** Icons that can't be drawn, by repo and content: tried once, not on every frame that shows them. */
+    private val broken = LruCache<String, Boolean>(96)
     private val CURRENT = Regex("currentColor", RegexOption.IGNORE_CASE)
 
     fun bitmap(repo: Repo, color: Int, px: Int): Bitmap? {
         val text = repo.icon ?: return null
         if (px <= 0) return null
-        val key = "${repo.slug}|${text.hashCode()}|$color|$px"
+        val name = "${repo.slug}|${text.hashCode()}"
+        if (broken.get(name) != null) return null
+        val key = "$name|$color|$px"
         cache.get(key)?.let { return it }
         val bmp = try {
             render(text, color, px)
         } catch (e: Exception) {
             null
-        } ?: return null
+        } catch (e: StackOverflowError) {
+            // Parts nested too deep, or that hold themselves.
+            null
+        } catch (e: OutOfMemoryError) {
+            null
+        }
+        if (bmp == null) {
+            broken.put(name, true)
+            return null
+        }
         cache.put(key, bmp)
         return bmp
     }

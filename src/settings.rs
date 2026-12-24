@@ -264,6 +264,22 @@ pub fn autostart_changed(cx: &mut App) {
     }
 }
 
+/// The categories were put in another order, `from` saying where each was:
+/// the label being typed goes along with its category.
+pub fn categories_moved(from: &[Option<usize>], cx: &mut App) {
+    if let Some(handle) = cx.try_global::<SettingsSlot>().and_then(|s| s.handle) {
+        handle
+            .update(cx, |view, _, cx| {
+                view.editing = view.editing.take().and_then(|(at, text)| {
+                    let now = from.iter().position(|f| *f == Some(at))?;
+                    Some((now, text))
+                });
+                cx.notify();
+            })
+            .ok();
+    }
+}
+
 fn send(action: TrayAction, cx: &mut App) {
     if let Some(ui) = cx.try_global::<Ui>() {
         let _ = ui.input.unbounded_send(Input::Action(action));
@@ -793,9 +809,14 @@ fn notifications(cfg: &Config, p: &Palette) -> AnyElement {
 /// The corner badge: whether it shows, where, and when it hides.
 fn corner_badge(cfg: &Config, p: &Palette) -> AnyElement {
     let on = cfg.overlay.enabled;
+    // Dragged out of its corner it is in none, so each can be picked.
+    let dragged = cfg.overlay.offset_x.is_some() || cfg.overlay.offset_y.is_some();
     let corners = CORNERS
         .iter()
-        .map(|&(c, label)| (label, c == cfg.overlay.corner, TrayAction::SetCorner(c)))
+        .map(|&(c, label)| {
+            let here = c == cfg.overlay.corner && !dragged;
+            (label, here, TrayAction::SetCorner(c))
+        })
         .collect();
     group(
         "Corner badge",

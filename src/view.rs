@@ -126,12 +126,14 @@ fn show_window_as(cloaked: bool, cx: &mut App) {
         let s = state.read(cx);
         (table_width(s), s.has_result)
     };
-    let (place, _) = window_place(table, cx);
+    let place = window_place(table, cx);
+    let restore = place.exact;
     crate::flip::note("big window: asking for it");
     let handle = cx
         .open_window(
             WindowOptions {
-                window_bounds: Some(place),
+                window_bounds: Some(place.bounds),
+                display_id: display_of(&place.monitor, cx),
                 kind: WindowKind::Normal,
                 // gitstat draws the title bar itself (`window_scene`).
                 titlebar: Some(gpui::TitlebarOptions {
@@ -162,6 +164,10 @@ fn show_window_as(cloaked: bool, cx: &mut App) {
                     cx.spawn(async move |_| {
                         // Minimising goes the way closing does.
                         unsafe { win::minimize_closes(h) };
+                        // After GPUI's own placement, queued first.
+                        if let Some((r, maximized)) = restore {
+                            unsafe { win::restore_place(h, r, maximized) };
+                        }
                         // Its rim and title bar in colours the flip draws,
                         // as thick as Windows draws it.
                         seen_rim(h);
@@ -362,6 +368,24 @@ struct Place {
     w: f32,
     h: f32,
     maximized: bool,
+    /// The scale of the monitor it was on, which the logical px are in;
+    /// none in a file from before it was kept.
+    #[serde(default)]
+    scale: Option<f32>,
+    /// The same place as Windows keeps it, physical px: left, top, right,
+    /// bottom.
+    #[serde(default)]
+    normal: Option<[i32; 4]>,
+}
+
+impl Place {
+    /// Its centre on the screen, physical px; `primary` is the primary
+    /// monitor's scale.
+    fn centre(&self, primary: f32) -> (i32, i32) {
+        let scale = self.scale.map_or(primary, sane_scale);
+        let at = |v: f32| (v * scale).round() as i32;
+        (at(self.x + self.w / 2.0), at(self.y + self.h / 2.0))
+    }
 }
 
 /// The last place, kept for this run and in window.json beside config.json.
@@ -388,20 +412,34 @@ fn last_place(cx: &App) -> Option<Place> {
 
 /// Notes where the big window is, as it closes, so it opens there again.
 pub(crate) fn remember_place(window: &Window, cx: &mut App) {
-    let (b, maximized) = match window.window_bounds() {
+    let (b, zoomed) = match window.window_bounds() {
         WindowBounds::Maximized(b) => (b, true),
         WindowBounds::Windowed(b) | WindowBounds::Fullscreen(b) => (b, false),
     };
+    // Minimised (Win+D), GPUI no longer says it was maximised; Windows does.
+    let known = win::hwnd(window).and_then(win::normal_place);
+    let maximized = known.map_or(zoomed, |(_, maximized)| maximized);
     let place = Place {
         x: f32::from(b.origin.x),
         y: f32::from(b.origin.y),
         w: f32::from(b.size.width),
         h: f32::from(b.size.height),
         maximized,
+        scale: Some(window.scale_factor()),
+        normal: known.map(|(r, _)| [r.left, r.top, r.right, r.bottom]),
     };
     cx.default_global::<LastPlace>().0 = Some(Some(place));
     if let (Some(file), Ok(text)) = (place_file(cx), serde_json::to_string(&place)) {
         std::fs::write(file, text).ok();
+    }
+}
+
+/// Notes where the big window is, if it is open, as gitstat quits.
+pub fn remember_open_place(cx: &mut App) {
+    if let Some(handle) = window_handle(cx) {
+        handle
+            .update(cx, |_, window, cx| remember_place(window, cx))
+            .ok();
     }
 }
 
@@ -410,32 +448,46 @@ pub(crate) fn opens_maximized(cx: &App) -> bool {
     let table = cx
         .try_global::<Ui>()
         .map_or(0.0, |ui| table_width(ui.state.read(cx)));
-    matches!(window_place(table, cx).0, WindowBounds::Maximized(_))
+    matches!(window_place(table, cx).bounds, WindowBounds::Maximized(_))
+}
+
+/// Where the big window opens.
+pub(crate) struct Opening {
+    /// In the logical px of `monitor`.
+    pub(crate) bounds: WindowBounds,
+    pub(crate) monitor: win::MonitorInfo,
+    /// On a monitor of another scale than the primary's, where GPUI puts a
+    /// new window in the primary's px: the place as Windows keeps it, and
+    /// whether it is maximised, to put it right with.
+    exact: Option<(crate::layout::Rect, bool)>,
 }
 
 /// Where the big window opens: where it was left (maximised again if it
-/// was), else sized for `repos` columns at the primary monitor's corner.
-/// With the logical px' scale.
-/// Where the big window opens: where it last was, else wide enough for a
-/// `table` this wide (logical px).
-pub(crate) fn window_place(table: f32, cx: &App) -> (WindowBounds, f32) {
+/// was), else wide enough for a `table` this wide (logical px) at the
+/// primary monitor's corner.
+pub(crate) fn window_place(table: f32, cx: &App) -> Opening {
     let mon = win::primary_monitor();
-    let scale = sane_scale(mon.scale);
+    let primary = sane_scale(mon.scale);
     if let Some(p) = last_place(cx) {
         let b = Bounds::new(point(px(p.x), px(p.y)), size(px(p.w), px(p.h)));
         // Still on a monitor: its centre is inside one's area.
-        let at = |v: f32| (v * scale).round() as i32;
-        let (cx_, cy_) = (at(p.x + p.w / 2.0), at(p.y + p.h / 2.0));
-        let on = win::monitor_at(cx_, cy_).rect;
-        if (on.left..on.right).contains(&cx_) && (on.top..on.bottom).contains(&cy_) {
-            return (
-                if p.maximized {
+        let (x, y) = p.centre(primary);
+        let monitor = win::monitor_at(x, y);
+        let on = monitor.rect;
+        if (on.left..on.right).contains(&x) && (on.top..on.bottom).contains(&y) {
+            let elsewhere = (sane_scale(monitor.scale) - primary).abs() > 0.01;
+            return Opening {
+                bounds: if p.maximized {
                     WindowBounds::Maximized(b)
                 } else {
                     WindowBounds::Windowed(b)
                 },
-                scale,
-            );
+                monitor,
+                exact: p
+                    .normal
+                    .filter(|_| elsewhere)
+                    .map(|[l, t, r, b]| (crate::layout::Rect::new(l, t, r, b), p.maximized)),
+            };
         }
     }
     // GPUI places a window in workspace coordinates, which start at the
@@ -443,7 +495,49 @@ pub(crate) fn window_place(table: f32, cx: &App) -> (WindowBounds, f32) {
     let (mut b, s) = default_place(table);
     b.origin.x -= px((mon.work.left - mon.rect.left) as f32 / s);
     b.origin.y -= px((mon.work.top - mon.rect.top) as f32 / s);
-    (WindowBounds::Windowed(b), s)
+    Opening {
+        bounds: WindowBounds::Windowed(b),
+        monitor: mon,
+        exact: None,
+    }
+}
+
+/// GPUI's name for `monitor`: without it, GPUI takes a place on another
+/// monitor than the primary for a mistake, and opens the window elsewhere.
+fn display_of(monitor: &win::MonitorInfo, cx: &App) -> Option<gpui::DisplayId> {
+    let scale = sane_scale(monitor.scale);
+    let near = |v: gpui::Pixels, to: i32| (f32::from(v) * scale - to as f32).abs() < 1.0;
+    cx.displays()
+        .into_iter()
+        .find(|d| {
+            let corner = d.bounds().origin;
+            near(corner.x, monitor.rect.left) && near(corner.y, monitor.rect.top)
+        })
+        .map(|d| d.id())
+}
+
+/// About where the big window's inside will be on the screen, physical px,
+/// before it is open, and whether it opens maximised.
+pub(crate) fn expected_place(cx: &App) -> (crate::layout::Rect, bool) {
+    let table = cx
+        .try_global::<Ui>()
+        .map_or(0.0, |ui| table_width(ui.state.read(cx)));
+    let Opening {
+        bounds, monitor, ..
+    } = window_place(table, cx);
+    let work = monitor.work;
+    let b = match bounds {
+        WindowBounds::Maximized(_) => return (work, true),
+        WindowBounds::Windowed(b) | WindowBounds::Fullscreen(b) => b,
+    };
+    let scale = sane_scale(monitor.scale);
+    let at = |v: gpui::Pixels| (f32::from(v) * scale).round() as i32;
+    // From workspace coordinates, which start at the work area's corner.
+    let left = at(b.origin.x) + work.left - monitor.rect.left;
+    let top = at(b.origin.y) + work.top - monitor.rect.top;
+    let rect =
+        crate::layout::Rect::new(left, top, left + at(b.size.width), top + at(b.size.height));
+    (rect, false)
 }
 
 /// The table's whole width, logical px: its columns and spines, as the
@@ -686,10 +780,14 @@ pub fn panel_rows(state: &AppState) -> usize {
     repos + prs + section(state.remote_statuses.len(), Section::GithubOnly)
 }
 
-/// Folds or opens `section` everywhere, saved in config.json.
+/// Folds or opens `section` everywhere, saved in config.json. Not while
+/// filtering, which shows every section open: nothing would change until
+/// the filter goes.
 fn fold(section: crate::config::Section) -> OnClick {
     Box::new(move |_, _, cx| {
-        if let Some(ui) = cx.try_global::<Ui>() {
+        if let Some(ui) = cx.try_global::<Ui>()
+            && !ui.state.read(cx).filtering()
+        {
             let _ = ui
                 .input
                 .unbounded_send(Input::Action(crate::tray::TrayAction::Fold(section)));
@@ -1065,10 +1163,6 @@ fn filter_key(
         return false;
     }
     let filter = state.read(cx).filter.clone();
-    let typed = k
-        .key_char
-        .as_deref()
-        .filter(|c| c.chars().all(|ch| !ch.is_control()) && !c.is_empty());
     let new = match k.key.as_str() {
         "escape" if !filter.is_empty() => String::new(),
         "backspace" if !filter.is_empty() => {
@@ -1077,13 +1171,14 @@ fn filter_key(
             f
         }
         "enter" if !filter.is_empty() => {
-            let first = {
-                let s = state.read(cx);
-                s.sorted(&s.statuses)
-                    .first()
-                    .or(s.sorted(&s.remote_statuses).first())
-                    .map(|r| r.path.clone())
+            let shown: fn(&Category) -> bool = match mode {
+                Mode::Panel => |c| c.panel,
+                Mode::Window => |c| c.window,
             };
+            let first = state
+                .read(cx)
+                .first_listed(shown, crate::state::unix_now())
+                .map(|r| r.path.clone());
             if let Some(path) = first {
                 open_repo(&path, cx);
                 if mode == Mode::Panel {
@@ -1092,7 +1187,7 @@ fn filter_key(
             }
             return true;
         }
-        _ => match typed {
+        _ => match typed(k) {
             // A space can't start a filter.
             Some(c) if !(filter.is_empty() && c.trim().is_empty()) => format!("{filter}{c}"),
             _ => return false,
@@ -1103,6 +1198,17 @@ fn filter_key(
         cx.notify();
     });
     true
+}
+
+/// The text a key press types. GPUI gives the space bar's a name but no
+/// character.
+pub(crate) fn typed(k: &gpui::Keystroke) -> Option<&str> {
+    if k.key == "space" {
+        return Some(" ");
+    }
+    k.key_char
+        .as_deref()
+        .filter(|c| !c.is_empty() && c.chars().all(|ch| !ch.is_control()))
 }
 
 /// The light rim Windows 11 draws around a window, for where gitstat
@@ -1314,5 +1420,25 @@ impl Palette {
                 button_text: rgb(0xffffff).into(),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_place_is_found_on_a_monitor_of_another_scale() {
+        // As kept from before the scale was: the primary's.
+        let old: Place =
+            serde_json::from_str(r#"{"x":100,"y":50,"w":200,"h":100,"maximized":false}"#).unwrap();
+        assert_eq!(old.centre(1.5), (300, 150));
+        // Left on a monitor of its own scale, whatever the primary's.
+        let place = Place {
+            x: 2000.0,
+            scale: Some(1.0),
+            ..old
+        };
+        assert_eq!(place.centre(1.5), (2100, 100));
     }
 }

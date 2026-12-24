@@ -80,7 +80,7 @@ fun PrRow(repo: Repo, pr: Pr, login: String) {
                 for ((words, tone) in marks) Text(words, color = tone, fontSize = 12.sp, maxLines = 1)
             }
             Text(
-                listOfNotNull(repo.name, pr.headBranch, pr.author.takeIf { it.isNotEmpty() }).joinToString(" · "),
+                listOfNotNull(repo.name, pr.from, pr.author.takeIf { it.isNotEmpty() }).joinToString(" · "),
                 color = c.muted,
                 fontSize = 12.sp,
                 maxLines = 1,

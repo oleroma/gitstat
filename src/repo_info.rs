@@ -72,19 +72,22 @@ impl Info {
 }
 
 /// What `read` depends on that can change while no ref moves: the
-/// worktrees (added, removed, or a detached one committed to) and where
-/// `origin/HEAD` points. Cheap to read, so a check can tell whether `Info`
+/// worktrees (added, removed, or a detached one committed to), where
+/// `origin/HEAD` points, and the config, which holds the origin's address
+/// and each branch's upstream. Cheap to read, so a check can tell whether `Info`
 /// is still good.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Setup {
     worktrees: Option<String>,
     origin_head: Option<String>,
+    config: Option<crate::repo_config::Stamp>,
 }
 
 pub fn setup(repo: &Path) -> Setup {
     Setup {
         worktrees: text(repo, &["worktree", "list", "--porcelain"]),
         origin_head: text(repo, &["symbolic-ref", "-q", "refs/remotes/origin/HEAD"]),
+        config: crate::repo_config::stamp(repo),
     }
 }
 
@@ -415,24 +418,10 @@ pub fn read_origin_web(repo: &Path) -> Result<Option<String>, String> {
     Ok(github_web(String::from_utf8_lossy(&out.stdout).trim()))
 }
 
-/// The GitHub page of a remote URL, from its https, ssh or scp form.
+/// The GitHub page of a remote URL.
 pub fn github_web(url: &str) -> Option<String> {
-    let path = url
-        .strip_prefix("https://github.com/")
-        .or_else(|| url.strip_prefix("http://github.com/"))
-        .or_else(|| url.strip_prefix("ssh://git@github.com/"))
-        .or_else(|| url.strip_prefix("git@github.com:"))?;
-    let path = path.trim_end_matches('/');
-    let path = path.strip_suffix(".git").unwrap_or(path);
-    let mut parts = path.split('/');
-    let (owner, repo) = (parts.next()?, parts.next()?);
-    let ok = |s: &str| {
-        !s.is_empty()
-            && s.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-    };
-    (parts.next().is_none() && ok(owner) && ok(repo))
-        .then(|| format!("https://github.com/{owner}/{repo}"))
+    let slug = gitstat_core::github::slug_of_url(url)?;
+    Some(format!("https://github.com/{slug}"))
 }
 
 fn parse_left_right(out: &str) -> (HashSet<String>, HashSet<String>) {

@@ -6,6 +6,7 @@
 
 use super::card::CardText;
 use super::chrono::{FLIP_NOTCH, diff_blocks};
+use super::column::STATS_RETRY;
 use super::{Colors, Draw, Timelines};
 use crate::history::{self, FileStat};
 use crate::view::Palette;
@@ -59,11 +60,19 @@ impl Timelines {
         }
         let (repo, key, id) = (path.to_path_buf(), id.to_string(), id.to_string());
         let task = cx.background_spawn(async move { history::files(&repo, &key) });
+        let retry = cx.background_executor().clone();
         cx.spawn(async move |this, cx| {
             let result = task.await;
+            // Git failed (busy, timed out): asked again a little later,
+            // rather than none for good.
+            if result.is_err() {
+                retry.timer(STATS_RETRY).await;
+            }
             this.update(cx, |this, cx| {
                 this.files_pending.remove(&id);
-                this.files.insert(id, Arc::new(result.unwrap_or_default()));
+                if let Ok(files) = result {
+                    this.files.insert(id, Arc::new(files));
+                }
                 cx.notify();
             })
             .ok();

@@ -80,19 +80,18 @@ pub struct Activity {
 }
 
 impl Activity {
-    /// From the commit `times` read (Unix seconds); `complete` when they are the whole
-    /// history, so a young repo's chart isn't called partial.
-    pub fn of(times: impl IntoIterator<Item = i64>, now: i64, complete: bool) -> Self {
+    /// From the commit `times` read (Unix seconds). `stops_at` is the time of the newest
+    /// commit whose parents weren't read, none when the whole history was: from there back,
+    /// commits may be missing, however old others are that were read from longer branches.
+    pub fn of(times: impl IntoIterator<Item = i64>, now: i64, stops_at: Option<i64>) -> Self {
         let mut days = [0u32; DAYS];
-        let mut oldest = i64::MAX;
         for t in times {
-            oldest = oldest.min(t);
             let age = (now - t).max(0) / 86_400;
             if (age as usize) < DAYS {
                 days[DAYS - 1 - age as usize] += 1;
             }
         }
-        let partial = !complete && oldest != i64::MAX && now - oldest < (DAYS as i64) * 86_400;
+        let partial = stops_at.is_some_and(|t| now - t < (DAYS as i64) * 86_400);
         Self { days, partial }
     }
 
@@ -127,7 +126,11 @@ mod tests {
     #[test]
     fn counts_commits_by_day_and_says_when_the_read_stops_inside_the_chart() {
         let now = 100 * 86_400;
-        let a = Activity::of([now - 10, now - 20, now - 86_400 - 5], now, false);
+        let a = Activity::of(
+            [now - 10, now - 20, now - 86_400 - 5],
+            now,
+            Some(now - 86_400 - 5),
+        );
         assert_eq!(a.days[DAYS - 1], 2);
         assert_eq!(a.days[DAYS - 2], 1);
         assert!(a.partial);
@@ -135,11 +138,19 @@ mod tests {
             a.words(),
             "3 commits in 30 days, on 2 days (of the commits read so far)"
         );
-        assert!(!Activity::of([now - 10], now, true).partial);
+        assert!(!Activity::of([now - 10], now, None).partial);
         assert_eq!(
-            Activity::of([], now, false).words(),
+            Activity::of([], now, None).words(),
             "0 commits in 30 days, on 0 days"
         );
+    }
+
+    #[test]
+    fn a_branch_cut_short_makes_the_count_partial_though_another_reaches_past_the_chart() {
+        let now = 100 * 86_400;
+        let (cut, old) = (now - 5 * 86_400, now - 60 * 86_400);
+        assert!(Activity::of([now - 10, cut, old], now, Some(cut)).partial);
+        assert!(!Activity::of([now - 10, cut, old], now, Some(old)).partial);
     }
 
     #[test]

@@ -35,6 +35,7 @@ impl Timelines {
         // Open rows push the rows under them down, which time can't: they
         // close as the table turns, either way.
         self.close_all(MORPH, cx);
+        self.maxed = None;
         if open && from <= 0.0 {
             self.fit_table();
         }
@@ -90,6 +91,7 @@ impl Timelines {
             return false;
         }
         let now = Instant::now();
+        self.maxed = None;
         self.table_parked = true;
         self.table_chrono = Chrono {
             open: false,
@@ -116,6 +118,11 @@ impl Timelines {
             return;
         }
         let now = Instant::now();
+        // The first time, its ruler is still to be set.
+        if self.table_ruler.anchor == 0.0 {
+            self.fit_table();
+        }
+        self.open_month(Axis::Table, false);
         self.table_chrono = Chrono {
             open: true,
             from: if glide { 0.0 } else { 1.0 },
@@ -127,9 +134,6 @@ impl Timelines {
         cx.notify();
     }
 
-    /// The table's rows of stacks at `level` for `moments` (newest
-    /// first, all in the interval of the row over them), the open ones
-    /// followed by the rows of the level under them.
     /// The stacks open on axis `a`'s ruler, and a count of their changes.
     pub(super) fn stacks_of(&self, a: Axis) -> (&HashSet<(Level, i64)>, u64) {
         match a {
@@ -138,38 +142,64 @@ impl Timelines {
         }
     }
 
-    /// Whether axis `a`'s stack `key` is open: the newest month starts
-    /// open, into its days, and a click on any stack turns it over.
-    pub(super) fn is_open(&self, a: Axis, key: (Level, i64)) -> bool {
+    /// Opens the newest month on axis `a`'s ruler into its days, the
+    /// first time it is the newest: a month never folds or springs open by
+    /// itself after that. `alone`: its first row opens, so an older month
+    /// than before may be the newest.
+    pub(in crate::timeline) fn open_month(&mut self, a: Axis, alone: bool) {
         let newest = self
             .ruled(a)
             .iter()
             .filter(|(_, g)| !g.commits.is_empty())
             .map(|(_, g)| moment(g, 0))
             .reduce(f64::max);
-        let first = newest
-            .is_some_and(|t| key == (Level::Month, Level::Month.start(t, local_offset()) as i64));
-        self.stacks_of(a).0.contains(&key) != first
+        let Some(month) = newest.map(|t| start_of(Level::Month, t) as i64) else {
+            return;
+        };
+        let (stacks, changes, seen) = match a {
+            Axis::Panel => (
+                &mut self.panel_stacks,
+                &mut self.panel_stacks_gen,
+                &mut self.panel_month,
+            ),
+            Axis::Table => (
+                &mut self.table_stacks,
+                &mut self.table_stacks_gen,
+                &mut self.table_month,
+            ),
+        };
+        let first = match *seen {
+            None => true,
+            Some(m) => month > m || (alone && month != m),
+        };
+        if first {
+            *seen = Some(month);
+            stacks.insert((Level::Month, month));
+            *changes += 1;
+        }
     }
 
+    /// The table's rows of stacks at `level` for `moments` (newest
+    /// first, all in the interval of the row over them), the open ones
+    /// followed by the rows of the level under them.
     pub(super) fn stack_rows(
         &self,
         a: Axis,
         level: Level,
         moments: &[f64],
         depth: u8,
-        offset: i64,
         out: &mut Vec<SlotRow>,
     ) {
         let mut i = 0;
         while i < moments.len() {
-            let start = level.start(moments[i], offset);
+            let start = start_of(level, moments[i]);
             let mut j = i + 1;
-            while j < moments.len() && level.start(moments[j], offset) == start {
+            while j < moments.len() && start_of(level, moments[j]) == start {
                 j += 1;
             }
-            let open =
-                inner(level).is_some() && j - i > 1 && self.is_open(a, (level, start as i64));
+            let open = inner(level).is_some()
+                && j - i > 1
+                && self.stacks_of(a).0.contains(&(level, start as i64));
             out.push(SlotRow {
                 level,
                 start,
@@ -178,7 +208,7 @@ impl Timelines {
                 count: j - i,
             });
             if let (true, Some(under)) = (open, inner(level)) {
-                self.stack_rows(a, under, &moments[i..j], depth + 1, offset, out);
+                self.stack_rows(a, under, &moments[i..j], depth + 1, out);
             }
             i = j;
         }
@@ -386,11 +416,10 @@ impl Timelines {
         };
         // Each stack holding it opens, from the coarsest down, until it
         // is alone in its slot.
-        let offset = local_offset();
         let mut level = base;
         loop {
             let slots = self.slots_for(Axis::Panel, base);
-            let start = level.start(time, offset);
+            let start = start_of(level, time);
             let Some(r) = slots
                 .place
                 .get(&(level, start.to_bits()))
@@ -404,9 +433,7 @@ impl Timelines {
             }
             let key = (level, start as i64);
             if !r.open {
-                if !self.panel_stacks.remove(&key) {
-                    self.panel_stacks.insert(key);
-                }
+                self.panel_stacks.insert(key);
                 self.panel_stacks_gen += 1;
             }
             if !self
@@ -523,12 +550,10 @@ impl Timelines {
             Axis::Panel => (&mut self.panel_stacks, &mut self.panel_stacks_gen),
             Axis::Table => (&mut self.table_stacks, &mut self.table_stacks_gen),
         };
-        // The set holds the stacks not as they start: the newest month
-        // starts open.
-        if !stacks.remove(&key) {
+        if !row.open {
             stacks.insert(key);
-        }
-        if row.open {
+        } else {
+            stacks.remove(&key);
             // What was open inside it closes with it.
             stacks.retain(|&(l, t)| !((l as u8) < (level as u8) && holds(&row, t as f64)));
         }
@@ -576,6 +601,10 @@ impl Timelines {
                 over: MORPH,
             },
         });
+        // Folded, the strip may end short of where it was scrolled to.
+        let (lo, hi) = self.pan_bounds(a);
+        let r = self.ruler_mut(a);
+        r.pan = r.pan.clamp(lo, hi);
         self.chrono_more(a, cx);
         self.unhover();
         cx.notify();

@@ -9,7 +9,7 @@ pub(in crate::timeline) struct Glance {
     pub(super) trunk: String,
     pub(super) local: usize,
     pub(super) remote: usize,
-    /// Other worktrees than the main one, as their lines.
+    /// Other worktrees than this repo's own folder, as their lines.
     pub(super) worktrees: Vec<String>,
     /// How long ago the last merge into the default branch was, and its line.
     pub(super) merge: Option<(String, String)>,
@@ -28,20 +28,10 @@ impl Glance {
             .as_deref()
             .map(|d| d.split_once('/').map_or(d, |(_, n)| n).to_string())
             .unwrap_or_else(|| "the default branch".to_string());
-        let worktrees = i
-            .worktrees
+        let worktrees = g
+            .others
             .iter()
-            .skip(1)
-            .map(|w| {
-                let name = w.path.file_name().map_or_else(
-                    || w.path.display().to_string(),
-                    |n| n.to_string_lossy().into(),
-                );
-                match &w.branch {
-                    Some(b) => format!("{name} on {b}"),
-                    None => format!("{name}, detached"),
-                }
-            })
+            .map(crate::repo_graph::worktree_line)
             .collect();
         let merge = match (&i.last_merge, &i.default_branch) {
             (Some(m), Some(b)) => {

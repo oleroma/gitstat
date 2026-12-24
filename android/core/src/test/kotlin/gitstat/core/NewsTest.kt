@@ -33,6 +33,27 @@ class NewsTest {
     }
 
     @Test
+    fun aFailedReadHoldsTheNewsForTheNext() {
+        fun read(vararg prs: Pr) = repo(prs = prs.toList()).copy(defaultTip = "t")
+        val one = Pr(1, "One", "u", false, "one")
+        val before = read(one)
+        val failed = before.copy(problem = "timeout")
+        val after = read(one, Pr(2, "Two", "u", false, "two"))
+        assertEquals(emptyList(), news(snap(before), snap(failed)))
+        assertEquals(listOf("a: #2 opened"), news(snap(failed), snap(after)).map { it.title })
+        // Never read before: its first read tells nothing.
+        assertEquals(emptyList(), news(snap(repo().copy(problem = "timeout")), snap(after)))
+    }
+
+    @Test
+    fun branchesReadForTheFirstTimeArentNew() {
+        val a = Branch("a", "u", notInMain = 0, mainAhead = 1)
+        val now = snap(repo(branches = listOf(a, a.copy(name = "b"))).copy(branchCount = 3))
+        assertEquals(emptyList(), news(snap(repo(branches = listOf(a)).copy(branchCount = 3)), now))
+        assertEquals(listOf("a: new branch b"), news(snap(repo(branches = listOf(a)).copy(branchCount = 2)), now).map { it.title })
+    }
+
+    @Test
     fun tellsEachKindOnce() {
         val before = snap(repo(
             prs = listOf(Pr(1, "Old", "u", false, "old", checks = Checks.PASSING.name)),

@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# Makes the phone app's private signing key, once:
+#   bash tools/phone-key
+# It writes the key to ~/.android-keys/gitstat.jks, its settings and random password to
+# gitstat.env beside it, and android/app/gitstat-phone.lineage, in which the committed key
+# hands over to the new one. Commit the lineage; keep the other two private and backed up:
+# from the first build signed with the key on, no other can update the app on a phone that
+# has it. Builds then sign with it (.agents/hooks/phone-sign); in CI it comes from secrets.
+# Needs openssl, Java's keytool and the Android SDK (ANDROID_HOME).
+#   bash tools/phone-key --apksigner   prints the path of the SDK's newest apksigner
+set -euo pipefail
+
+apksigner() {
+  local sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}" found=""
+  if command -v cygpath >/dev/null && [ -n "$sdk" ]; then sdk="$(cygpath -u "$sdk")"; fi
+  # A Windows SDK has apksigner.bat.
+  found="$(ls -d "$sdk"/build-tools/*/apksigner "$sdk"/build-tools/*/apksigner.bat 2>/dev/null | sort -V | tail -n 1 || true)"
+  if [ -z "$found" ]; then
+    echo "No apksigner in the Android SDK: set ANDROID_HOME to an SDK with its build tools." >&2
+    exit 1
+  fi
+  echo "$found"
+}
+
+if [ "${1:-}" = --apksigner ]; then
+  apksigner
+  exit 0
+fi
+
+cd "$(dirname "$0")/.."
+keys="$HOME/.android-keys"
+lineage=android/app/gitstat-phone.lineage
+for file in "$keys/gitstat.jks" "$keys/gitstat.env" "$lineage"; do
+  if [ -e "$file" ]; then
+    echo "$file is already there: a second key would lock out phones that have the first." >&2
+    exit 1
+  fi
+done
+signer="$(apksigner)"
+mkdir -p "$keys"
+# As Windows writes it, which Java there reads without Git Bash converting it.
+store="$(if command -v cygpath >/dev/null; then cygpath -m "$keys"; else echo "$keys"; fi)/gitstat.jks"
+password="$(openssl rand -hex 24 | tr -d '\r\n')"
+[ "${#password}" = 48 ] || { echo "openssl made no password." >&2; exit 1; }
+(
+  umask 077
+  cat >"$keys/gitstat.env" <<ENV
+export ANDROID_KEYSTORE="$store"
+export ANDROID_KEYSTORE_PASSWORD=$password
+export ANDROID_KEY_ALIAS=gitstat
+export ANDROID_KEY_PASSWORD=$password
+ENV
+)
+. "$keys/gitstat.env"
+
+keytool -genkeypair -keystore "$store" -storetype PKCS12 -storepass:env ANDROID_KEYSTORE_PASSWORD \
+  -alias gitstat -keyalg RSA -keysize 4096 -validity 20000 -dname "CN=gitstat phone"
+"$signer" rotate --out "$lineage" \
+  --old-signer --ks android/app/gitstat-phone.keystore --ks-key-alias gitstat --ks-pass pass:gitstat-phone \
+  --new-signer --ks "$store" --ks-key-alias gitstat --ks-pass env:ANDROID_KEYSTORE_PASSWORD
+echo "Made gitstat.jks and gitstat.env in $keys (keep both private, with a backup) and $lineage (commit it)."

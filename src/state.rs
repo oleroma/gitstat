@@ -153,7 +153,10 @@ impl AppState {
 
     /// Whether `s` passes `filter`, in a category that looks back `days`.
     pub fn passes(&self, filter: Filter, s: &RepoStatus, days: f64, now: i64) -> bool {
-        let prs = || self.prs.get(&s.path).into_iter().flatten();
+        let prs = || {
+            let all = self.prs.get(&s.path).into_iter().flatten();
+            all.filter(|p| p.is_open())
+        };
         let within = (days.max(0.0) * 86_400.0) as i64;
         match filter {
             Filter::Unsynced => !s.is_synced(),
@@ -424,7 +427,13 @@ impl AppState {
     /// mode share it, and config.json keeps it.
     #[cfg_attr(not(windows), allow(dead_code))]
     pub fn folded(&self, section: crate::config::Section) -> bool {
-        self.filter.trim().is_empty() && self.config.folded(section)
+        !self.filtering() && self.config.folded(section)
+    }
+
+    /// Whether a filter is typed.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn filtering(&self) -> bool {
+        !self.filter.trim().is_empty()
     }
 
     /// The listed repos' open pull requests, most pressing first.
@@ -483,8 +492,7 @@ impl AppState {
             .map(|(i, _)| i)
             .collect();
         if !pinned_categories.is_empty() {
-            let sorted = self.sorted(&self.statuses);
-            let sorted = self.categorized(sorted, now);
+            let sorted = self.categorized(self.in_order(), now);
             for i in pinned_categories {
                 for s in &sorted[i] {
                     let name = Self::listed_name(s);
@@ -568,8 +576,7 @@ impl AppState {
     /// category, each in its own order, then those no category picks. The
     /// filter box is left out, so typing in it reorders nothing.
     pub fn panel_order(&self) -> Vec<PathBuf> {
-        let mut all: Vec<&RepoStatus> = self.statuses.iter().collect();
-        self.sort_by(&mut all, self.config.sort, false);
+        let all = self.in_order();
         let grouped = self.categorized(all.clone(), unix_now());
         let mut out: Vec<PathBuf> = grouped.iter().flatten().map(|s| s.path.clone()).collect();
         let picked: HashSet<&Path> = grouped.iter().flatten().map(|s| s.path.as_path()).collect();
@@ -579,6 +586,26 @@ impl AppState {
                 .map(|s| s.path.clone()),
         );
         out
+    }
+
+    /// Every cloned repo in the configured order, whatever the filter box
+    /// says: for what isn't filtered by it.
+    pub fn in_order(&self) -> Vec<&RepoStatus> {
+        let mut all: Vec<&RepoStatus> = self.statuses.iter().collect();
+        self.sort_by(&mut all, self.config.sort, false);
+        all
+    }
+
+    /// The first repo on screen, by the filter box: in the first category
+    /// `shown` says is there, else on GitHub only.
+    pub fn first_listed(&self, shown: fn(&Category) -> bool, now: i64) -> Option<&RepoStatus> {
+        let categories = self.config.categories();
+        self.categorized(self.sorted_for_panel(), now)
+            .into_iter()
+            .zip(&categories)
+            .filter(|(_, c)| shown(c))
+            .find_map(|(repos, _)| repos.first().copied())
+            .or_else(|| self.sorted(&self.remote_statuses).first().copied())
     }
 
     /// The cloned repos in the configured order; the panel splits them
@@ -724,6 +751,49 @@ impl FloatLists {
             order: float.order.clone(),
         }
     }
+
+    /// These lists with one change undone, the one that made `after` of
+    /// `before`: what else has changed since stays.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn undone(&self, before: &Self, after: &Self) -> Self {
+        let mut taken_out = self.taken_out.clone();
+        for name in before.taken_out.keys().chain(after.taken_out.keys()) {
+            let (was, became) = (before.taken_out.get(name), after.taken_out.get(name));
+            if was == became || self.taken_out.get(name) != became {
+                continue;
+            }
+            match was {
+                Some(at) => taken_out.insert(name.clone(), *at),
+                None => taken_out.remove(name),
+            };
+        }
+        Self {
+            pinned: undone_names(&self.pinned, &before.pinned, &after.pinned),
+            hidden: undone_names(&self.hidden, &before.hidden, &after.hidden),
+            taken_out,
+            order: undone_names(&self.order, &before.order, &after.order),
+        }
+    }
+}
+
+/// `now` without the names a change from `before` to `after` added, and
+/// with the ones it took away, each back near where it was.
+fn undone_names(now: &[String], before: &[String], after: &[String]) -> Vec<String> {
+    if now == after {
+        return before.to_vec();
+    }
+    let has = |list: &[String], name: &str| list.iter().any(|n| crate::config::same_name(n, name));
+    let mut names: Vec<String> = now
+        .iter()
+        .filter(|n| has(before, n) || !has(after, n))
+        .cloned()
+        .collect();
+    for (i, name) in before.iter().enumerate() {
+        if !has(after, name) && !has(&names, name) {
+            names.insert(i.min(names.len()), name.clone());
+        }
+    }
+    names
 }
 
 /// What happened in a repo, between its last status and `new`, that
@@ -808,6 +878,39 @@ pub fn unix_now() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn undoing_a_change_to_the_floating_view_keeps_what_came_after() {
+        let names = |list: &[&str]| list.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        let before = FloatLists {
+            pinned: names(&["a", "b", "c"]),
+            order: names(&["c", "b", "a"]),
+            ..Default::default()
+        };
+        // "b" is taken out.
+        let after = FloatLists {
+            pinned: names(&["a", "c"]),
+            hidden: names(&["b"]),
+            taken_out: [("b".to_string(), 5)].into(),
+            order: names(&["c", "a"]),
+        };
+        assert_eq!(after.undone(&before, &after), before);
+        // "d" is pinned from its menu, and "e" taken out, before the undo.
+        let mut now = after.clone();
+        now.pinned.push("d".into());
+        now.hidden.push("e".into());
+        now.taken_out.insert("e".into(), 9);
+        now.order.push("d".into());
+        assert_eq!(
+            now.undone(&before, &after),
+            FloatLists {
+                pinned: names(&["a", "b", "c", "d"]),
+                hidden: names(&["e"]),
+                taken_out: [("e".to_string(), 9)].into(),
+                order: names(&["c", "b", "a", "d"]),
+            }
+        );
+    }
 
     fn repo(name: &str) -> RepoStatus {
         RepoStatus {
@@ -921,6 +1024,51 @@ mod tests {
         state.statuses = statuses;
         state.has_result = true;
         state
+    }
+
+    #[test]
+    fn the_filter_box_leaves_the_floating_view_alone() {
+        let mut s = state(vec![repo("a"), repo("b")]);
+        s.config.float.recent_days = 0.0;
+        s.config.categories = vec![Category {
+            float: true,
+            ..Default::default()
+        }];
+        s.filter = "a".into();
+        let listed = s.float_repos_of(&FloatLists::of(&s.config), 0);
+        assert_eq!(listed.len(), 2);
+    }
+
+    #[test]
+    fn enter_opens_the_first_repo_on_screen() {
+        let mut dirty = repo("z-api");
+        dirty.dirty = true;
+        let mut s = state(vec![repo("a-api"), dirty]);
+        s.filter = "api".into();
+        let first = |s: &AppState, shown| s.first_listed(shown, 0).map(|r| r.name.clone());
+        // "need you" is above "synced".
+        assert_eq!(first(&s, |c| c.panel).as_deref(), Some("z-api"));
+        let mut categories = s.config.categories();
+        categories[0].panel = false;
+        s.config.categories = categories;
+        assert_eq!(first(&s, |c| c.panel).as_deref(), Some("a-api"));
+        assert_eq!(first(&s, |c| c.window).as_deref(), Some("z-api"));
+    }
+
+    #[test]
+    fn closed_pull_requests_pass_no_filter() {
+        let mut s = state(vec![repo("a")]);
+        let mut pr = crate::github::tests_pr();
+        pr.review_requested = true;
+        pr.state = crate::github::PrState::Merged;
+        let passes = |s: &AppState, f| s.passes(f, &s.statuses[0], 1.0, 0);
+        s.prs.insert(PathBuf::from("a"), vec![pr.clone()]);
+        assert!(!passes(&s, Filter::PullRequests));
+        assert!(!passes(&s, Filter::ReviewRequests));
+        pr.state = crate::github::PrState::Open;
+        s.prs.insert(PathBuf::from("a"), vec![pr]);
+        assert!(passes(&s, Filter::PullRequests));
+        assert!(passes(&s, Filter::ReviewRequests));
     }
 
     #[test]

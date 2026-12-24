@@ -865,7 +865,14 @@ impl StatusView {
             })
             .track_focus(&self.focus)
             // The panel's edge, held, follows the mouse anywhere.
-            .on_mouse_move(|_, window, cx| {
+            .on_mouse_move(|e: &gpui::MouseMoveEvent, window, cx| {
+                // Let go where this window didn't hear of it: over the
+                // taskbar, or on another monitor.
+                if e.pressed_button != Some(gpui::MouseButton::Left) {
+                    panel::end_resize(cx);
+                    panel::end_split(cx);
+                    return;
+                }
                 if panel::resizing(cx) && panel::drag_resize(cx)
                     || panel::splitting(cx) && panel::drag_split(cx)
                 {

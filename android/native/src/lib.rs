@@ -52,6 +52,26 @@ pub extern "system" fn Java_gitstat_core_Native_status<'a>(
     call(&mut env, input, gitstat_core::phone::status_json)
 }
 
+/// `Native.guard(input)`: what may run in a clone, from its config.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_gitstat_core_Native_guard<'a>(
+    mut env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    input: JString<'a>,
+) -> jstring {
+    call(&mut env, input, gitstat_core::phone::guard_json)
+}
+
+/// `Native.slug(url)`: `owner/name` of an address on GitHub, or an empty string.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_gitstat_core_Native_slug<'a>(
+    mut env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    url: JString<'a>,
+) -> jstring {
+    call(&mut env, url, gitstat_core::phone::slug)
+}
+
 /// `Native.health(input)`: a repo's health.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_gitstat_core_Native_health<'a>(
@@ -119,5 +139,31 @@ pub extern "system" fn Java_gitstat_core_Native_more<'a>(
     let count = usize::try_from(count).unwrap_or(0);
     call_with(&mut env, response, |r| {
         Ok(gitstat_core::phone_github::more_json(r, count))
+    })
+}
+
+/// `Native.restQuery(input)`: the query reading more of a repo's branches.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_gitstat_core_Native_restQuery<'a>(
+    mut env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    input: JString<'a>,
+) -> jstring {
+    call(&mut env, input, gitstat_core::phone_github::rest_query)
+}
+
+/// `Native.rest(input, response)`: the branches read from GitHub's answer.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_gitstat_core_Native_rest<'a>(
+    mut env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    input: JString<'a>,
+    response: JString<'a>,
+) -> jstring {
+    let Ok(response) = env.get_string(&response).map(String::from) else {
+        return std::ptr::null_mut();
+    };
+    call_with(&mut env, input, |input| {
+        gitstat_core::phone_github::rest_json(input, &response)
     })
 }

@@ -11,8 +11,10 @@ use crate::github::{
 use serde_json::{Map, Value, json};
 use std::collections::HashSet;
 
-/// Branches read per repo besides the default one, newest first.
+/// Branches read per repo with their commits, newest first.
 pub const MAX_BRANCHES: usize = 30;
+/// Branches a page of the rest of them reads, without their commits.
+pub const REST_BRANCHES: usize = 50;
 /// Commits read from the default branch, and from each other branch, for the trees.
 pub const MAIN_DEPTH: usize = 60;
 pub const BRANCH_DEPTH: usize = 25;
@@ -49,7 +51,7 @@ pub fn details_query(input: &str) -> Result<String, String> {
              defaultBranchRef{{target{{oid ...on Commit{{statusCheckRollup{{state}} \
              history(first:{MAIN_DEPTH}){{nodes{{{COMMIT_FIELDS}}}}}}}}}}} \
              refs(refPrefix:\"refs/heads/\",first:{MAX_BRANCHES},\
-             orderBy:{{field:TAG_COMMIT_DATE,direction:DESC}}){{totalCount \
+             orderBy:{{field:TAG_COMMIT_DATE,direction:DESC}}){{totalCount pageInfo{{hasNextPage endCursor}} \
              nodes{{name target{{oid ...on Commit{{committedDate \
              history(first:{BRANCH_DEPTH}){{nodes{{{COMMIT_FIELDS}}}}}}}}} \
              compare(headRef:{}){{aheadBy behindBy}}}}}} \
@@ -90,8 +92,9 @@ fn data(response: &str) -> Result<Map<String, Value>, String> {
 /// Output: `{"error": why}` when GitHub sent nothing to read, else `{"repos": [...]}`, one
 /// per repo in order: `{"problem": why}` when GitHub had nothing for it, else its `pushedAt`,
 /// `icon`, `defaultTip`, `commits` (newest first, children before parents), `checks`,
-/// `branches` (all but the default one, newest first), `branchCount` and `openPrs`, named as
-/// the phone's `Repo` names them.
+/// `branches` (all but the default one, newest first), `branchCount`, `branchesAfter` (where
+/// the branches not read start, for [`rest_query`], or null) and `openPrs`, named as the
+/// phone's `Repo` names them.
 pub fn details_json(repos: &str, response: &str) -> Result<String, String> {
     let repos: Vec<(String, String, String)> =
         serde_json::from_str(repos).map_err(|e| e.to_string())?;
@@ -103,7 +106,10 @@ pub fn details_json(repos: &str, response: &str) -> Result<String, String> {
         .iter()
         .enumerate()
         .map(|(i, (_, url, default))| match data.get(&format!("r{i}")) {
-            Some(o @ Value::Object(_)) => repo(o, url, default),
+            Some(o) if o["refs"].is_object() => repo(o, url, default),
+            Some(Value::Object(_)) => {
+                json!({ "problem": "GitHub didn't say what branches this repo has" })
+            }
             _ => json!({ "problem": "GitHub returned nothing for this repo" }),
         })
         .collect();
@@ -115,7 +121,7 @@ fn repo(o: &Value, url: &str, default: &str) -> Value {
     let head = &o["defaultBranchRef"]["target"];
     let open: Vec<Value> = nodes(&o["open"])
         .filter_map(|n| pr(n, ""))
-        .filter(|p| !p.cross_repo && p.is_open() && !p.url.is_empty())
+        .filter(|p| p.is_open() && !p.url.is_empty())
         .map(|p| {
             json!({
                 "number": p.number, "title": p.title, "url": p.url,
@@ -123,6 +129,7 @@ fn repo(o: &Value, url: &str, default: &str) -> Value {
                 "author": p.author, "updatedAt": p.updated_at, "review": p.review.name(),
                 "reviewers": p.reviewers, "checks": p.checks.name(),
                 "conflicts": p.mergeable == Mergeable::Conflicts, "head": p.head_oid,
+                "fork": p.cross_repo,
             })
         })
         .collect();
@@ -136,29 +143,17 @@ fn repo(o: &Value, url: &str, default: &str) -> Value {
         })
         .collect();
     let refs = &o["refs"];
-    let mut branches = Vec::new();
-    for b in nodes(refs) {
-        let Some(name) = b["name"].as_str() else {
-            continue;
-        };
-        if name == default {
-            continue;
-        }
-        let tip = b["target"]["oid"].as_str().unwrap_or("");
-        let mut branch = json!({
-            "name": name,
-            "url": format!("{url}/tree/{}", name.split('/').map(encode).collect::<Vec<_>>().join("/")),
-            "notInMain": b["compare"]["behindBy"].as_u64().unwrap_or(0),
-            "mainAhead": b["compare"]["aheadBy"].as_u64().unwrap_or(0),
-            "committedAt": b["target"]["committedDate"].as_str().unwrap_or(""),
-            "mergedByPr": !tip.is_empty() && merged.contains(&(name, tip)),
-            "tip": tip,
-        });
-        if let Some(p) = open.iter().find(|p| p["headBranch"] == name) {
-            branch["pr"] = p.clone();
-        }
-        branches.push(branch);
-    }
+    let branches: Vec<Value> = nodes(refs)
+        .filter_map(|b| {
+            let mut branch = branch(b, url, default, |name, tip| merged.contains(&(name, tip)))?;
+            // A fork's branch can have the same name; it isn't this one.
+            let own = |p: &&Value| p["headBranch"] == branch["name"] && p["fork"] == false;
+            if let Some(p) = open.iter().find(own) {
+                branch["pr"] = p.clone();
+            }
+            Some(branch)
+        })
+        .collect();
     let mut seen = HashSet::new();
     let mut commits = Vec::new();
     commits_of(&head["history"], &mut seen, &mut commits);
@@ -177,12 +172,88 @@ fn repo(o: &Value, url: &str, default: &str) -> Value {
         "checks": Checks::of(head["statusCheckRollup"]["state"].as_str()).name(),
         "branchCount": refs["totalCount"].as_u64().unwrap_or(branches.len() as u64 + 1),
         "branches": branches,
+        "branchesAfter": after(refs),
         "openPrs": open,
     });
     if let Some(at) = o["pushedAt"].as_str() {
         out["pushedAt"] = at.into();
     }
     out
+}
+
+/// The branch `b` as the phone's `Branch` holds it, or none for the default one; `merged`
+/// says whether a merged pull request took in a branch's tip. `compared` is false when GitHub
+/// didn't compare it with the default branch, so nothing tells whether it is merged.
+fn branch(
+    b: &Value,
+    url: &str,
+    default: &str,
+    merged: impl Fn(&str, &str) -> bool,
+) -> Option<Value> {
+    let name = b["name"].as_str().filter(|&n| n != default)?;
+    let tip = b["target"]["oid"].as_str().unwrap_or("");
+    let not_in_main = b["compare"]["behindBy"].as_u64();
+    Some(json!({
+        "name": name,
+        "url": format!("{url}/tree/{}", name.split('/').map(encode).collect::<Vec<_>>().join("/")),
+        "notInMain": not_in_main.unwrap_or(0),
+        "mainAhead": b["compare"]["aheadBy"].as_u64().unwrap_or(0),
+        "compared": not_in_main.is_some(),
+        "committedAt": b["target"]["committedDate"].as_str().unwrap_or(""),
+        "mergedByPr": !tip.is_empty() && merged(name, tip),
+        "tip": tip,
+    }))
+}
+
+/// Where the page after `refs` starts, when there is one.
+fn after(refs: &Value) -> Option<&str> {
+    let page = &refs["pageInfo"];
+    page["endCursor"]
+        .as_str()
+        .filter(|_| page["hasNextPage"] == true)
+}
+
+/// The query reading a page of the branches a [`details_query`] left out, of `{"slug": slug,
+/// "default": default branch, "after": where the page starts}`: each compared with the default
+/// branch, with the heads of its own merged pull requests, and without its commits.
+pub fn rest_query(input: &str) -> Result<String, String> {
+    let v: Value = serde_json::from_str(input).map_err(|e| e.to_string())?;
+    let text = |key: &str| v[key].as_str().ok_or_else(|| format!("no {key}"));
+    let (owner, name) = split(text("slug")?);
+    Ok(format!(
+        "query{{repository(owner:{},name:{}){{refs(refPrefix:\"refs/heads/\",first:{REST_BRANCHES},\
+         after:{},orderBy:{{field:TAG_COMMIT_DATE,direction:DESC}}){{pageInfo{{hasNextPage endCursor}} \
+         nodes{{name target{{oid ...on Commit{{committedDate}}}} \
+         compare(headRef:{}){{aheadBy behindBy}} \
+         merged:associatedPullRequests(states:MERGED,last:5){{nodes{{headRefOid isCrossRepository}}}}}}}}}}}}",
+        quote(owner),
+        quote(name),
+        quote(text("after")?),
+        quote(text("default")?),
+    ))
+}
+
+/// Reads [`rest_query`]'s `response` for the repo `{"url": url, "default": default branch}`:
+/// `{"error": why}`, or `{"branches": [...], "after": where the next page starts or null}`.
+pub fn rest_json(input: &str, response: &str) -> Result<String, String> {
+    let v: Value = serde_json::from_str(input).map_err(|e| e.to_string())?;
+    let text = |key: &str| v[key].as_str().ok_or_else(|| format!("no {key}"));
+    let (url, default) = (text("url")?, text("default")?);
+    let data = match data(response) {
+        Ok(d) => d,
+        Err(e) => return Ok(json!({ "error": e }).to_string()),
+    };
+    let refs = &data.get("repository").unwrap_or(&Value::Null)["refs"];
+    let branches: Vec<Value> = nodes(refs)
+        .filter_map(|b| {
+            let merged = |_: &str, tip: &str| {
+                nodes(&b["merged"])
+                    .any(|p| p["headRefOid"] == tip && p["isCrossRepository"] != true)
+            };
+            branch(b, url, default, merged)
+        })
+        .collect();
+    Ok(json!({ "branches": branches, "after": after(refs) }).to_string())
 }
 
 /// Commits as the phone's `Commit` holds them.
@@ -354,7 +425,59 @@ mod tests {
             squashed.get("pr").is_none(),
             "a fork's PR isn't this repo's branch's"
         );
-        assert_eq!(r["openPrs"].as_array().unwrap().len(), 1);
+        // It is open all the same, so it is listed.
+        let open: Vec<_> = r["openPrs"].as_array().unwrap().iter().collect();
+        assert_eq!(open.len(), 2);
+        assert_eq!(open[0]["fork"], false);
+        assert_eq!(
+            (&open[1]["number"], &open[1]["fork"]),
+            (&json!(8), &json!(true))
+        );
+    }
+
+    #[test]
+    fn says_when_branches_were_not_read_or_compared() {
+        let read = |refs: Value| -> Value {
+            let response = json!({"data": {"r0": {"refs": refs}}}).to_string();
+            let out = details_json(r#"[["o/n", "u", "main"]]"#, &response).unwrap();
+            serde_json::from_str::<Value>(&out).unwrap()["repos"][0].clone()
+        };
+        let r = read(json!({"totalCount": 40,
+            "pageInfo": {"hasNextPage": true, "endCursor": "abc"},
+            "nodes": [{"name": "a", "target": {"oid": "a1"}, "compare": null}]}));
+        assert_eq!(r["branches"][0]["compared"], false);
+        assert_eq!(r["branchesAfter"], "abc");
+        assert!(read(Value::Null)["problem"].is_string());
+    }
+
+    #[test]
+    fn reads_the_rest_of_the_branches() {
+        let q = rest_query(r#"{"slug": "o/n", "default": "main", "after": "abc"}"#).unwrap();
+        balanced(&q);
+        assert!(q.contains("after:\"abc\""), "{q}");
+        assert!(q.contains("compare(headRef:\"main\")"), "{q}");
+        let response = json!({"data": {"repository": {"refs": {
+            "pageInfo": {"hasNextPage": false, "endCursor": "z"},
+            "nodes": [
+                {"name": "main", "target": {"oid": "m"}, "compare": {"aheadBy": 0, "behindBy": 0}},
+                {"name": "squashed", "target": {"oid": "s1"}, "compare": {"aheadBy": 3, "behindBy": 4},
+                 "merged": {"nodes": [{"headRefOid": "s1", "isCrossRepository": false}]}},
+                {"name": "old", "target": {"oid": "o1"}, "compare": {"aheadBy": 3, "behindBy": 2},
+                 "merged": {"nodes": [{"headRefOid": "o0", "isCrossRepository": false}]}}]}}}});
+        let out: Value = serde_json::from_str(
+            &rest_json(r#"{"url": "u", "default": "main"}"#, &response.to_string()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(out["after"], Value::Null);
+        let of = |i: usize| {
+            (
+                &out["branches"][i]["name"],
+                &out["branches"][i]["mergedByPr"],
+            )
+        };
+        assert_eq!(of(0), (&json!("squashed"), &json!(true)));
+        assert_eq!(of(1), (&json!("old"), &json!(false)));
+        assert_eq!(out["branches"][1]["notInMain"], 2);
     }
 
     #[test]

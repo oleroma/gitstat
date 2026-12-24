@@ -186,6 +186,29 @@ struct Reorder {
     dy: i32,
 }
 
+impl Reorder {
+    /// The view now lists `rows`, each `strip` px tall: the row goes on
+    /// from the place it has there, staying under the mouse. False when it
+    /// is no longer listed.
+    fn follow(&mut self, rows: &[&Path], strip: i32) -> bool {
+        let Some(at) = rows.iter().position(|path| *path == self.path) else {
+            return false;
+        };
+        let moved = (at as i32 - self.from as i32) * strip;
+        self.from = at;
+        self.start += moved;
+        self.dy -= moved;
+        self.to = self.to.min(rows.len() - 1);
+        true
+    }
+}
+
+/// One change made to the view's lists here, to undo.
+struct Change {
+    before: FloatLists,
+    after: FloatLists,
+}
+
 /// Where the mouse finds what, in the frame drawn last: device px from
 /// the window's corner.
 #[derive(Default)]
@@ -359,6 +382,14 @@ impl Render for OverlayView {
         let strip = place::px(place::STRIP, window.scale_factor());
         let slot = cx.default_global::<OverlaySlot>();
         let paths: Vec<&Path> = names.iter().map(|(path, _)| path.as_path()).collect();
+        // The rows can change while one of them is held.
+        if slot
+            .reorder
+            .as_mut()
+            .is_some_and(|r| !r.follow(&paths, strip))
+        {
+            slot.reorder = None;
+        }
         let rows_moving = slot.settle(&paths, strip);
         let plate_moving = slot.plate_fading();
         for (row, (path, _)) in rows.iter_mut().zip(&names) {
@@ -487,12 +518,12 @@ pub struct OverlaySlot {
     names: Vec<(PathBuf, String)>,
     strip: i32,
     /// The lists before each change made here, the latest last.
-    undo: Vec<FloatLists>,
+    undo: Vec<Change>,
     /// The plate that holds the undo button, while there is one.
     plate: Option<Plate>,
     /// A left press on a row's icon, and where the cursor was: a click
     /// opens the repo, a drag takes the row to another place.
-    icon_press: Option<(usize, (i32, i32))>,
+    icon_press: Option<(PathBuf, (i32, i32))>,
     /// The press on the view under way is a click that opens the panel
     /// (on the sheet), or none (on a tree).
     press_opens: bool,
@@ -943,6 +974,7 @@ pub fn close(cx: &mut App) {
     slot.resize = None;
     slot.reorder = None;
     slot.plate = None;
+    slot.undo.clear();
     slot.placed = None;
     slot.visible = false;
     slot.drag = None;
@@ -1142,6 +1174,27 @@ fn tick(id: u64, cx: &mut App) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_held_row_stays_itself_as_the_rows_change() {
+        let paths = ["a", "b", "c", "new"].map(PathBuf::from);
+        let [a, b, c, new] = paths.each_ref().map(PathBuf::as_path);
+        // "b", second of three, held 10 px below its place.
+        let mut held = Reorder {
+            path: b.to_path_buf(),
+            from: 1,
+            to: 1,
+            start: 100,
+            dy: 10,
+        };
+        assert!(held.follow(&[a, b, c], 30));
+        assert_eq!((held.from, held.start, held.dy), (1, 100, 10));
+        // Another comes in above it: still where the mouse has it.
+        assert!(held.follow(&[new, a, b, c], 30));
+        assert_eq!((held.from, held.start, held.dy), (2, 130, -20));
+        // It goes itself.
+        assert!(!held.follow(&[new, a, c], 30));
+    }
 
     #[test]
     fn nothing_fades_while_the_sheet_moves() {

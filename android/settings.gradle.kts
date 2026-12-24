@@ -4,7 +4,7 @@
 // Android SDK or Google's Maven.
 pluginManagement {
     repositories {
-        google()
+        if (System.getenv("GITSTAT_CORE_ONLY") == null) google()
         mavenCentral()
         gradlePluginPortal()
     }
@@ -20,7 +20,7 @@ pluginManagement {
 dependencyResolutionManagement {
     repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
     repositories {
-        google()
+        if (System.getenv("GITSTAT_CORE_ONLY") == null) google()
         mavenCentral()
     }
 }

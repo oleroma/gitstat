@@ -2,7 +2,6 @@
 
 use super::*;
 
-/// The categories with `change` made to them, to send as one action.
 /// Steps through the orders a category or the floating view can have:
 /// the panel's (`None`), then each of `SORTS`. `set` makes the action
 /// that picks one.
@@ -32,10 +31,26 @@ pub(super) fn sort_stepper(
     )
 }
 
+/// The categories with `change` made to them, to send as one action.
+/// Their order stays; one more may be added at the end.
 pub(super) fn edited(cfg: &Config, change: impl FnOnce(&mut Vec<Category>)) -> TrayAction {
     let mut categories = cfg.categories();
+    let before = categories.len();
     change(&mut categories);
-    TrayAction::SetCategories(categories)
+    let from = (0..categories.len())
+        .map(|i| (i < before).then_some(i))
+        .collect();
+    TrayAction::SetCategories(categories, from)
+}
+
+/// The categories put in the order `place` leaves their places in, to
+/// send as one action; one it takes out is removed.
+fn placed(cfg: &Config, place: impl FnOnce(&mut Vec<usize>)) -> TrayAction {
+    let categories = cfg.categories();
+    let mut from: Vec<usize> = (0..categories.len()).collect();
+    place(&mut from);
+    let placed = from.iter().map(|&i| categories[i].clone()).collect();
+    TrayAction::SetCategories(placed, from.into_iter().map(Some).collect())
 }
 
 /// The Categories page: one card per category, top to bottom in the
@@ -72,7 +87,11 @@ pub(super) fn categories_page(
             }))
             .child(
                 text_button("category-reset", "Back to the defaults", p).on_click({
-                    let action = TrayAction::SetCategories(Category::defaults(&cfg.folds));
+                    let action = {
+                        let defaults = Category::defaults(&cfg.folds);
+                        let from = vec![None; defaults.len()];
+                        TrayAction::SetCategories(defaults, from)
+                    };
                     move |_, _, cx| send(action.clone(), cx)
                 }),
             )
@@ -107,7 +126,10 @@ pub(super) fn category_card(
     ];
     rows.extend(category_rows(cfg, i, c, p));
     let count = rows.len();
+    // Its place names it, and so everything in it: the cards' buttons and
+    // rows have the same ids.
     let mut card = div()
+        .id(("category-card", i))
         .flex()
         .flex_col()
         .rounded_lg()
@@ -212,20 +234,20 @@ pub(super) fn category_place(cfg: &Config, i: usize, n: usize, p: &Palette) -> g
         .child(step_button(
             ("category-up", i),
             "↑",
-            (i > 0).then(|| edited(cfg, |v| v.swap(i, i - 1))),
+            (i > 0).then(|| placed(cfg, |v| v.swap(i, i - 1))),
             p,
         ))
         .child(step_button(
             ("category-down", i),
             "↓",
-            (i + 1 < n).then(|| edited(cfg, |v| v.swap(i, i + 1))),
+            (i + 1 < n).then(|| placed(cfg, |v| v.swap(i, i + 1))),
             p,
         ))
         .child(step_button(
             ("category-remove", i),
             "✕",
             (n > 1).then(|| {
-                edited(cfg, |v| {
+                placed(cfg, |v| {
                     v.remove(i);
                 })
             }),
@@ -433,13 +455,13 @@ pub(super) fn label_key(
                 );
             }
         }
-        _ => match k.key_char.as_deref() {
-            Some(c) if !c.is_empty() && c.chars().all(|ch| !ch.is_control()) => {
+        _ => match crate::view::typed(k) {
+            Some(c) => {
                 if text.chars().count() < 40 {
                     text.push_str(c);
                 }
             }
-            _ => return false,
+            None => return false,
         },
     }
     true

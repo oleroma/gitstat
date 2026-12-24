@@ -18,7 +18,7 @@
 //! is cut only by the sheet it is drawn in, and settles back to the
 //! column's box at the end (and the other way round, closing).
 
-use super::column::{self, ColumnGeo};
+use super::column::{self, ColumnGeo, bend_start};
 use super::{Colors, StripGeo, ink};
 use crate::graph::{self, Class, Seg};
 use crate::repo_graph::RepoGraph;
@@ -291,7 +291,18 @@ fn turn(t: &Turning, e: f32, reach: f32, colors: &Colors, batch: &mut ink::Batch
             let color = ink::over(base.opacity(alpha), colors.bg);
             let (pa, pb) = (at(a.row, a.lane), at(b.row, b.lane));
             if curve {
-                if let Some(c) = cut(graph::noodle(pa, pb, (-1.0, 0.0)), -f.len) {
+                // The strip bends all the way between the two dots, the
+                // column maybe only next to the lower one: the bend's
+                // start goes from the one to the other.
+                let upper = cg.at(a.row, a.lane);
+                let bend = bend_start(s, upper, cg.at(b.row, b.lane));
+                let start = f.local((sg.x(a.row), sg.y(a.lane)), bend);
+                if bend != upper
+                    && let Some((from, to)) = cut_run(pa, start, -f.len)
+                {
+                    batch.line(f.screen(from), f.screen(to), stroke, color);
+                }
+                if let Some(c) = cut(graph::noodle(start, pb, (-1.0, 0.0)), -f.len) {
                     batch.cubic(c.map(|p| f.screen(p)), stroke, color, None);
                 }
             } else if let Some((from, to)) = cut_run(pa, pb, -f.len) {

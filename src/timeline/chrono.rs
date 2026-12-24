@@ -19,13 +19,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub use gitstat_core::chrono::{
-    Level, days_from_civil, slot_words, snap, tiers, unit, unit_words, weekday,
+    Level, civil, days_from_civil, slot_words, snap, tiers, unit, unit_words, weekday,
 };
 mod cards;
 pub(in crate::timeline) use cards::{Group, diff_blocks, groups, slot_groups};
 use cards::{STACK_HEAD, STACK_LINE};
 mod stacks;
 mod view;
+pub(in crate::timeline) use view::Before;
 
 /// When the commit at `row` of `g` was made: see [`gitstat_core::chrono::moment`].
 pub(super) fn moment(g: &RepoGraph, row: usize) -> f64 {
@@ -316,7 +317,35 @@ fn same(a: &SlotRow, b: &SlotRow) -> bool {
 
 /// Whether `row`'s interval holds the moment `time`.
 fn holds(row: &SlotRow, time: f64) -> bool {
-    row.level.start(time, local_offset()) == row.start
+    start_of(row.level, time) == row.start
+}
+
+/// Where the slot at `level` holding `time` starts, in local time.
+pub(super) fn start_of(level: Level, time: f64) -> f64 {
+    level.start_local(time, offset_at)
+}
+
+/// Seconds local time was ahead of UTC at `time`, which differs over the
+/// year where clocks change. Kept by the quarter hour, on which they do,
+/// and read again now and then in case the time zone is changed.
+pub(super) fn offset_at(time: f64) -> i64 {
+    const QUARTER: i64 = 900;
+    const KEPT_FOR: Duration = Duration::from_secs(600);
+    type Kept = Option<(Instant, HashMap<i64, i64>)>;
+    thread_local! {
+        static KEPT: std::cell::RefCell<Kept> = const { std::cell::RefCell::new(None) };
+    }
+    let quarter = (time.floor() as i64).div_euclid(QUARTER);
+    KEPT.with(|kept| {
+        let mut kept = kept.borrow_mut();
+        if kept.as_ref().is_none_or(|(at, _)| at.elapsed() > KEPT_FOR) {
+            *kept = Some((Instant::now(), HashMap::new()));
+        }
+        let (_, offsets) = kept.get_or_insert_with(|| (Instant::now(), HashMap::new()));
+        *offsets
+            .entry(quarter)
+            .or_insert_with(|| zone_offset(quarter * QUARTER))
+    })
 }
 
 /// An open row's band on the table's ruler: its bar's left, px from the
@@ -689,6 +718,20 @@ impl Ruler {
         (s, true)
     }
 
+    /// Measures from `top` instead, everything staying where it shows.
+    fn anchor_at(&mut self, top: f64) {
+        let by = (top - self.anchor) / self.spp as f64;
+        self.pan += by;
+        if let Some((spp, pan, anchor, ..)) = &mut self.glide {
+            *pan += (top - *anchor) / *spp as f64;
+            *anchor = top;
+        }
+        if let Some(shift) = self.shift.as_mut().filter(|s| s.from.is_none()) {
+            shift.pan += by;
+        }
+        self.anchor = top;
+    }
+
     fn glide_from(&mut self, now: Instant, over: Duration) {
         let (s, _) = self.shown(now);
         self.glide = Some((s.spp, s.pan, s.anchor, now, over));
@@ -781,27 +824,36 @@ const FOCUS_GLOW: Duration = Duration::from_millis(1600);
 /// Px inside a card's edge.
 const CARD_PAD: f32 = 8.0;
 
-/// Seconds local time is ahead of UTC now.
+/// Seconds the PC's time zone is ahead of UTC at `time`, Unix seconds; 0
+/// for a time Windows can't say it for (before 1601).
 #[cfg(windows)]
-pub(super) fn local_offset() -> i64 {
-    use windows_sys::Win32::System::SystemInformation::{GetLocalTime, GetSystemTime};
-    let mut l = unsafe { std::mem::zeroed() };
-    let mut u = unsafe { std::mem::zeroed() };
-    unsafe {
-        GetLocalTime(&mut l);
-        GetSystemTime(&mut u);
-    }
-    let secs = |t: &windows_sys::Win32::Foundation::SYSTEMTIME| {
-        days_from_civil(t.wYear as i64, t.wMonth as i64, t.wDay as i64) * 86_400
-            + t.wHour as i64 * 3_600
-            + t.wMinute as i64 * 60
+fn zone_offset(time: i64) -> i64 {
+    use windows_sys::Win32::Foundation::SYSTEMTIME;
+    use windows_sys::Win32::System::Time::SystemTimeToTzSpecificLocalTimeEx;
+    let (year, month, day) = civil(time.div_euclid(86_400));
+    let secs = time.rem_euclid(86_400);
+    let utc = SYSTEMTIME {
+        wYear: u16::try_from(year).unwrap_or(0),
+        wMonth: month as u16,
+        wDayOfWeek: 0,
+        wDay: day as u16,
+        wHour: (secs / 3_600) as u16,
+        wMinute: (secs % 3_600 / 60) as u16,
+        wSecond: (secs % 60) as u16,
+        wMilliseconds: 0,
     };
-    // To the quarter hour, which every zone keeps to.
-    ((secs(&l) - secs(&u)) as f64 / 900.0).round() as i64 * 900
+    let mut local = utc;
+    let read = unsafe { SystemTimeToTzSpecificLocalTimeEx(std::ptr::null(), &utc, &mut local) };
+    if read == 0 {
+        return 0;
+    }
+    let days = days_from_civil(local.wYear as i64, local.wMonth as i64, local.wDay as i64);
+    let clock = local.wHour as i64 * 3_600 + local.wMinute as i64 * 60 + local.wSecond as i64;
+    days * 86_400 + clock - time
 }
 
 #[cfg(not(windows))]
-pub(super) fn local_offset() -> i64 {
+fn zone_offset(_: i64) -> i64 {
     0
 }
 
@@ -845,6 +897,22 @@ mod tests {
             e: 0.5,
         });
         assert_eq!(s.slotted(), 0.5);
+    }
+
+    #[test]
+    fn a_newer_commit_moves_nothing_that_shows() {
+        let mut r = Ruler {
+            spp: 60.0,
+            pan: 50.0,
+            anchor: 1_000_000.0,
+            level: None,
+            ..Ruler::default()
+        };
+        let x = |r: &Ruler| r.at(r.spp, r.pan).x(400.0, 990_000.0);
+        let before = x(&r);
+        r.anchor_at(1_006_000.0);
+        assert_eq!(r.anchor, 1_006_000.0);
+        assert!((x(&r) - before).abs() < 1e-3);
     }
 
     #[test]

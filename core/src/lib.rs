@@ -9,4 +9,5 @@ pub mod health;
 pub mod news;
 pub mod phone;
 pub mod phone_github;
+pub mod repo_config;
 pub mod status;

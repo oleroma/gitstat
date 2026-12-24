@@ -78,6 +78,18 @@ impl Level {
         };
         (day * 86_400 - offset) as f64
     }
+
+    /// [`Level::start`] where clocks change over the year: `offset_at`
+    /// says how many seconds local time was ahead of UTC at a moment. A
+    /// month the clocks change in still starts at its own midnight.
+    pub fn start_local(self, time: f64, offset_at: impl Fn(f64) -> i64) -> f64 {
+        if self == Level::Each {
+            return time;
+        }
+        let offset = offset_at(time);
+        let start = self.start(time, offset);
+        start + (offset - offset_at(start)) as f64
+    }
 }
 
 /// What a slot of `level` starting at `start` (local time `offset`
@@ -424,6 +436,21 @@ pub fn column_ys(commits: &[Commit], place: impl Fn(f64) -> f32) -> Vec<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slots_start_at_midnight_across_a_clock_change() {
+        // Clocks go back an hour on 25 October 2026, 01:00 UTC.
+        let change = (days_from_civil(2026, 10, 25) * 86_400 + 3_600) as f64;
+        let offset = |t: f64| if t < change { 7_200 } else { 3_600 };
+        let october = (days_from_civil(2026, 10, 1) * 86_400 - 7_200) as f64;
+        let day = 86_400.0;
+        for t in [change - 5.0 * day, change + 2.0 * day] {
+            assert_eq!(Level::Month.start_local(t, offset), october);
+        }
+        let today = (days_from_civil(2026, 10, 25) * 86_400 - 7_200) as f64;
+        assert_eq!(Level::Day.start_local(change + 3_600.0, offset), today);
+        assert_eq!(Level::Hour.start_local(change + 60.0, offset), change);
+    }
 
     #[test]
     fn ruler_tiers() {

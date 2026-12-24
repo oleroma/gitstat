@@ -108,8 +108,9 @@ fun StackView(state: ChronoState, trees: Map<String, Tree>, width: Dp) {
     val inks = remember(dark) { TreeInks(dark) }
     BackHandler(enabled = big.morph.open) { state.shutBig() }
     // The commit dived into from the open card, and the last one, shown while it fades out.
-    var focus by remember(big.slug, big.start) { mutableStateOf<Int?>(null) }
-    var lastFocus by remember(big.slug, big.start) { mutableStateOf<Int?>(null) }
+    // By id: a refresh adds commits, and the rows below them move.
+    var focus by remember(big.slug, big.start) { mutableStateOf<String?>(null) }
+    var lastFocus by remember(big.slug, big.start) { mutableStateOf<String?>(null) }
     LaunchedEffect(focus) { if (focus != null) lastFocus = focus }
     val level = state.layout
     val offset = localOffset()
@@ -148,7 +149,7 @@ fun StackView(state: ChronoState, trees: Map<String, Tree>, width: Dp) {
             )
         }
         // The commit dived into, over the stack; back returns to the stack first.
-        val shownFocus = focus ?: lastFocus
+        val shownFocus = (focus ?: lastFocus)?.let { id -> repo.commits.indexOfFirst { it.id == id } }?.takeIf { it >= 0 }
         val fe by animateFloatAsState(if (focus != null) 1f else 0f, tween(200, easing = FastOutSlowInEasing), label = "focus")
         if (shownFocus != null && fe > 0f) FocusView(repo, tree, inks, shownFocus, fe) { focus = null }
     }
@@ -165,7 +166,7 @@ private fun StackColumn(
     main: Boolean,
     title: String,
     modifier: Modifier,
-    onFocus: (Int) -> Unit,
+    onFocus: (String) -> Unit,
 ) {
     val c = LocalColors.current
     val rows = pile.ids.mapNotNull { id -> repo.commits.indexOfFirst { it.id == id }.takeIf { it >= 0 } }
@@ -244,7 +245,7 @@ private fun Deck(
     rows: List<Int>,
     lead: String,
     pick: Int,
-    onFocus: (Int) -> Unit,
+    onFocus: (String) -> Unit,
 ) {
     val density = LocalDensity.current
     val haptics = LocalHapticFeedback.current
@@ -316,7 +317,7 @@ private fun Deck(
             repo, tree, inks, row, details[pick], biggest, n,
             top = top, shown = shown, cut = natural > cap + 0.5f,
             onNatural = { natural = it },
-            onFocus = { onFocus(row) },
+            onFocus = { onFocus(repo.commits[row].id) },
         )
     }
 }

@@ -205,6 +205,6 @@ fun Repo.tree(): Tree {
     val tips = mutableMapOf<String, MutableList<String>>()
     for (b in branches) if (b.tip.isNotEmpty()) tips.getOrPut(b.tip) { mutableListOf() } += b.name
     if (defaultTip.isNotEmpty()) tips.getOrPut(defaultTip) { mutableListOf() }.add(0, defaultBranch)
-    val prs = openPrs.associateBy { it.headBranch }
+    val prs = openPrs.filter { !it.fork }.associateBy { it.headBranch }
     return Tree.layout(commits, tips, defaultBranch, defaultTip.ifEmpty { null }, prs)
 }

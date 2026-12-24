@@ -17,6 +17,14 @@ object Native {
     @JvmStatic
     external fun status(input: String): String
 
+    /** What may run in a clone, from its config, of `gitstat_core::phone::guard_json`: JSON in, JSON out. */
+    @JvmStatic
+    external fun guard(input: String): String
+
+    /** `owner/name` of an address on GitHub, or an empty string, of `gitstat_core::phone::slug`. */
+    @JvmStatic
+    external fun slug(url: String): String
+
     /** A repo's health, of `gitstat_core::phone::health_json`: JSON in, JSON out. */
     @JvmStatic
     external fun health(input: String): String
@@ -32,6 +40,14 @@ object Native {
     /** The repos read from GitHub's [response], of `gitstat_core::phone_github::details_json`. */
     @JvmStatic
     external fun details(repos: String, response: String): String
+
+    /** The query reading more of a repo's branches, of `gitstat_core::phone_github::rest_query`. */
+    @JvmStatic
+    external fun restQuery(input: String): String
+
+    /** The branches read from GitHub's [response], of `gitstat_core::phone_github::rest_json`. */
+    @JvmStatic
+    external fun rest(input: String, response: String): String
 
     /** The query reading older history, of `gitstat_core::phone_github::more_query`. */
     @JvmStatic

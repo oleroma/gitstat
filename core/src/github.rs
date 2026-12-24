@@ -235,6 +235,34 @@ pub fn quote(s: &str) -> String {
     Value::from(s).to_string()
 }
 
+/// `owner/name` of a remote's address on GitHub, in any form git takes: `https://`, with or
+/// without a user name in it, `ssh://` or `git@github.com:owner/name`. `None` for any other
+/// host, whatever its name holds.
+pub fn slug_of_url(url: &str) -> Option<String> {
+    let url = url.trim();
+    let (authority, path) = match url.split_once("://") {
+        Some((_, rest)) => rest.split_once('/')?,
+        None => url.split_once(':')?,
+    };
+    let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let host = host.split_once(':').map_or(host, |(h, _)| h);
+    // The last is GitHub's ssh over the https port.
+    if !["github.com", "www.github.com", "ssh.github.com"]
+        .iter()
+        .any(|h| host.eq_ignore_ascii_case(h))
+    {
+        return None;
+    }
+    let path = path.trim_matches('/');
+    let (owner, name) = path.strip_suffix(".git").unwrap_or(path).split_once('/')?;
+    let plain = |s: &str| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    };
+    (plain(owner) && plain(name)).then(|| format!("{owner}/{name}"))
+}
+
 /// Seconds since 1970 for an ISO 8601 UTC time as GitHub writes it:
 /// `2026-11-01T14:05:00Z`.
 pub fn unix_time(s: &str) -> Option<i64> {
@@ -445,5 +473,36 @@ mod tests {
         ]);
         let ids: Vec<&str> = out.iter().map(|c| c.id.as_str()).collect();
         assert_eq!(ids, ["f1", "m2", "m1", "root"]);
+    }
+
+    #[test]
+    fn knows_githubs_addresses_from_others() {
+        for url in [
+            "https://github.com/a/b",
+            "https://github.com/a/b.git/",
+            "https://olex@github.com/a/b.git",
+            "https://olex:x@GitHub.com/a/b",
+            "ssh://git@github.com/a/b.git",
+            "ssh://git@ssh.github.com:443/a/b.git",
+            "git@github.com:a/b.git",
+            "github.com:/a/b",
+            "git://github.com/a/b",
+        ] {
+            assert_eq!(slug_of_url(url).as_deref(), Some("a/b"), "{url}");
+        }
+        for url in [
+            "https://notgithub.com/a/b",
+            "https://github.com.evil.com/a/b",
+            "https://github.com@evil.com/a/b",
+            "https://evil.com/github.com/a/b",
+            "git@gitlab.com:a/b.git",
+            "https://github.com/a",
+            "https://github.com/a/b/c",
+            "https://github.com/a/b?c",
+            "/home/x/github.com/a/b",
+            "",
+        ] {
+            assert_eq!(slug_of_url(url), None, "{url}");
+        }
     }
 }
