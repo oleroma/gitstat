@@ -1,0 +1,825 @@
+//! What a fleet of agents did and what waits for you, across all repos: the in flight list,
+//! what came in since you looked, the day's bars, the runs of work, and red default branches.
+//!
+//! One thread keeps the journal and works all of it out; the app gets a finished [`Fleet`] when
+//! something in it changed, and the views read that as it is. Nothing here writes to a repo or to
+//! GitHub, and it wakes up by itself only when time alone changes what is shown.
+
+use crate::clash::{Ask, Clashes, Found};
+use crate::flight::{self, Flight, Repo, Row, Sources};
+use crate::git::RepoStatus;
+use crate::github::{Checks, Pr, Report, Trunk};
+use crate::journal::{Place, Store, load_json, save};
+use crate::state::unix_now;
+use gitstat_core::checks::{Past, Progress};
+use gitstat_core::day::{Day, Work};
+use gitstat_core::digest::{Digest, Seen};
+use gitstat_core::flight::Memory;
+use gitstat_core::journal::{Kind, plain};
+use gitstat_core::runs::{self, Merge, Run, runs};
+use gitstat_core::who::Who;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::thread;
+use std::time::Duration;
+
+/// How far back the runs of work go, and how many there are at most.
+const RUNS_SECS: i64 = 2 * 86_400;
+const MAX_RUNS: usize = 200;
+/// The least time between two looks for clashes in one repo.
+const CLASH_EVERY: i64 = 60;
+
+/// A default branch whose checks fail.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MainFailing {
+    pub branch: String,
+    /// The first commit seen failing, and when it was seen.
+    pub began: String,
+    pub since: i64,
+    /// The failed job's name and page, once known.
+    pub job: Option<(String, Option<String>)>,
+}
+
+/// A run of work with what the views show beside it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunRow {
+    pub run: Run,
+    pub repo: PathBuf,
+    pub repo_name: String,
+    /// Its pull request's title, else its branch, else its newest subject.
+    pub title: String,
+    pub url: Option<String>,
+}
+
+/// Everything worked out, ready to draw. Compared whole, so the app hears only of changes.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Fleet {
+    pub flight: Flight,
+    /// What came in since the last look, and since the one before it: see [`Fleet::digest`].
+    digests: [Digest; 2],
+    seen: Seen,
+    /// Each repo of `digest().repos` and the runs: its folder and name, by key.
+    pub places: HashMap<String, (PathBuf, String)>,
+    pub day: Day,
+    /// The last to end first.
+    pub runs: Vec<RunRow>,
+    /// By folder.
+    pub main_failing: HashMap<PathBuf, MainFailing>,
+}
+
+// What the UI's builder connects next.
+#[allow(dead_code)]
+impl Fleet {
+    /// What a view that opened at `opened` shows as new: against the last look, or the one
+    /// before when that was a moment ago. Show the line when it is
+    /// [`worth_showing`](Digest::worth_showing); its `unseen` commits glow either way.
+    pub fn digest(&self, opened: i64) -> &Digest {
+        let last = self.seen.against(opened) == &self.seen.last;
+        &self.digests[usize::from(!last)]
+    }
+
+    /// When you last looked, for the line in the day's bars.
+    pub fn last_looked(&self) -> i64 {
+        self.seen.last.closed
+    }
+
+    /// The runs that ended after `since` as Markdown, for the clipboard.
+    pub fn markdown(&self, since: i64) -> String {
+        let rows: Vec<&RunRow> = self.runs.iter().filter(|r| r.run.end >= since).collect();
+        let titled: Vec<Run> = rows
+            .iter()
+            .map(|r| Run {
+                subject: r.title.clone(),
+                ..r.run.clone()
+            })
+            .collect();
+        let name = |key: &str| self.places.get(key).map_or(key.into(), |p| p.1.clone());
+        runs::markdown(&titled, name, |run| {
+            let same = |r: &&&RunRow| r.run.ids == run.ids && r.run.end == run.end;
+            rows.iter().find(same).and_then(|r| r.url.clone())
+        })
+    }
+}
+
+enum Cmd {
+    Status(Box<RepoStatus>),
+    /// The repos there are.
+    Keep(Vec<PathBuf>),
+    Github(Box<Report>),
+    Prs(bool),
+    Opened(i64),
+    Closed(i64),
+    Aside(String, bool),
+    Shutdown,
+}
+
+/// The fleet's thread.
+pub struct Worker {
+    tx: mpsc::Sender<Cmd>,
+}
+
+// `opened`, `closed` and `set_aside` are what the UI's builder connects next.
+#[allow(dead_code)]
+impl Worker {
+    /// `sink` gets each new state and the lines of what became ready for you since the last.
+    /// `dir` is gitstat's data folder.
+    pub fn start(dir: PathBuf, sink: impl Fn(Arc<Fleet>, Vec<String>) + Send + 'static) -> Worker {
+        let (tx, rx) = mpsc::channel();
+        let _ = thread::Builder::new()
+            .name("gitstat-fleet".into())
+            .spawn(move || run(Desk::open(&dir, unix_now()), rx, sink));
+        Worker { tx }
+    }
+
+    /// A repo's status that isn't the one it had.
+    pub fn status(&self, status: RepoStatus) {
+        let _ = self.tx.send(Cmd::Status(Box::new(status)));
+    }
+
+    pub fn keep(&self, repos: Vec<PathBuf>) {
+        let _ = self.tx.send(Cmd::Keep(repos));
+    }
+
+    pub fn github(&self, report: Report) {
+        let _ = self.tx.send(Cmd::Github(Box::new(report)));
+    }
+
+    /// Whether pull requests are read at all.
+    pub fn prs(&self, on: bool) {
+        let _ = self.tx.send(Cmd::Prs(on));
+    }
+
+    /// The panel or the window opened, the first of them.
+    pub fn opened(&self, at: i64) {
+        let _ = self.tx.send(Cmd::Opened(at));
+    }
+
+    /// The last of them closed.
+    pub fn closed(&self, at: i64) {
+        let _ = self.tx.send(Cmd::Closed(at));
+    }
+
+    /// Sets a row (its `id`) aside until it changes, or brings it back.
+    pub fn set_aside(&self, id: String, aside: bool) {
+        let _ = self.tx.send(Cmd::Aside(id, aside));
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        let _ = self.tx.send(Cmd::Shutdown);
+    }
+}
+
+fn run(mut desk: Desk, rx: mpsc::Receiver<Cmd>, sink: impl Fn(Arc<Fleet>, Vec<String>)) {
+    let mut last = Fleet::default();
+    let mut wait = Duration::MAX;
+    loop {
+        let mut cmd = match wait {
+            Duration::MAX => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            wait => rx.recv_timeout(wait),
+        };
+        // Everything that is waiting, then one state for all of it.
+        loop {
+            match cmd {
+                Ok(Cmd::Shutdown) | Err(RecvTimeoutError::Disconnected) => {
+                    desk.flush(unix_now());
+                    return;
+                }
+                Ok(c) => desk.take(c, unix_now()),
+                Err(RecvTimeoutError::Timeout) => break,
+            }
+            cmd = rx.try_recv().map_err(|_| RecvTimeoutError::Timeout);
+        }
+        let now = unix_now();
+        let (fleet, ready) = desk.build(now);
+        if fleet != last || !ready.is_empty() {
+            sink(Arc::new(fleet.clone()), ready);
+            last = fleet;
+        }
+        desk.flush(now);
+        // The slowest part last, one repo at a time, so a commit that lands meanwhile waits for
+        // no more than that.
+        wait = match desk.look_for_clashes(now) {
+            true => Duration::ZERO,
+            false => desk.wait(unix_now()),
+        };
+    }
+}
+
+/// What the thread works with.
+struct Desk {
+    dir: PathBuf,
+    store: Store,
+    seen: Seen,
+    /// The view that is open: the journal's place when it opened, and when.
+    open: Option<(u64, i64)>,
+    memory: Memory,
+    /// Each red default branch by repo key: the commit it began at, and when.
+    red: BTreeMap<String, (String, i64)>,
+    past: Past,
+    /// By folder.
+    repos: HashMap<PathBuf, Repo>,
+    places: HashMap<PathBuf, (Option<crate::repo_config::Stamp>, Place)>,
+    prs: HashMap<PathBuf, Vec<Pr>>,
+    trunks: HashMap<PathBuf, Trunk>,
+    prs_on: bool,
+    /// Pull requests are off, or GitHub can't be read: a branch isn't held back for them.
+    prs_failed: bool,
+    /// By repo key and pull request, with the head they are of.
+    checks: HashMap<(String, u64), (String, Progress)>,
+    /// The failed job of each default branch, by repo key, with its commit.
+    trunk_job: HashMap<String, (String, (String, Option<String>))>,
+    clashes: Clashes,
+    /// By repo key: what was compared, and when.
+    compared: HashMap<String, (Ask, i64)>,
+    asks: Vec<(PathBuf, String, Ask)>,
+    found: HashMap<String, HashMap<String, Found>>,
+    rows: Vec<Row>,
+    /// When time alone next changes something.
+    next: Option<i64>,
+    /// `inflight.json` as it was last written.
+    saved: String,
+}
+
+const INFLIGHT: &str = "inflight.json";
+const SEEN: &str = "seen.json";
+const CHECKS: &str = "checks.json";
+
+impl Desk {
+    /// Anything missing or unreadable starts afresh, with everything seen.
+    fn open(dir: &Path, now: i64) -> Desk {
+        let mut store = Store::open(dir, now);
+        let seen = load_json(&dir.join(SEEN)).and_then(|v| Seen::from_json(&v));
+        let seen = seen.unwrap_or_else(|| {
+            let seen = Seen::new(store.journal.next_at_least(0), now);
+            save(&dir.join(SEEN), seen.to_json().to_string().as_bytes());
+            seen
+        });
+        store.journal.next_at_least(seen.last.place);
+        let inflight = load_json(&dir.join(INFLIGHT)).unwrap_or_default();
+        let red = inflight["red"].as_object().into_iter().flatten();
+        Desk {
+            dir: dir.to_path_buf(),
+            store,
+            seen,
+            open: None,
+            memory: Memory::from_json(&inflight["rows"]),
+            red: red
+                .filter_map(|(k, v)| {
+                    Some((k.clone(), (v[0].as_str()?.to_string(), v[1].as_i64()?)))
+                })
+                .collect(),
+            past: load_json(&dir.join(CHECKS)).map_or_else(Past::default, |v| Past::from_json(&v)),
+            repos: HashMap::new(),
+            places: HashMap::new(),
+            prs: HashMap::new(),
+            trunks: HashMap::new(),
+            prs_on: false,
+            prs_failed: false,
+            checks: HashMap::new(),
+            trunk_job: HashMap::new(),
+            clashes: Clashes::new(dir.join("merge")),
+            compared: HashMap::new(),
+            asks: Vec::new(),
+            found: HashMap::new(),
+            rows: Vec::new(),
+            next: None,
+            saved: String::new(),
+        }
+    }
+
+    fn take(&mut self, cmd: Cmd, now: i64) {
+        match cmd {
+            Cmd::Status(status) => self.status(&status, now),
+            Cmd::Keep(repos) => {
+                let keep = |p: &Path| repos.iter().any(|r| r == p);
+                self.repos.retain(|p, _| keep(p));
+                self.places.retain(|p, _| keep(p));
+                self.prs.retain(|p, _| keep(p));
+                self.trunks.retain(|p, _| keep(p));
+                self.clashes.forget(keep);
+            }
+            Cmd::Github(report) => self.github(&report, now),
+            Cmd::Prs(on) => {
+                self.prs_on = on;
+                if !on {
+                    self.prs.clear();
+                    self.trunks.clear();
+                    self.checks.clear();
+                }
+            }
+            Cmd::Opened(at) => {
+                let place = self.store.journal.next_at_least(0);
+                self.open.get_or_insert((place, at));
+            }
+            Cmd::Closed(at) => {
+                if let Some((place, opened)) = self.open.take()
+                    && self.seen.looked(place, opened, at)
+                {
+                    let text = self.seen.to_json().to_string();
+                    save(&self.dir.join(SEEN), text.as_bytes());
+                }
+            }
+            Cmd::Aside(id, aside) => {
+                if let Some(row) = self.rows.iter().find(|r| r.id == id) {
+                    let prs = self.prs.get(&row.repo).into_iter().flatten();
+                    let pr = prs.into_iter().find(|p| Some(p.number) == row.number);
+                    flight::set_aside(row, pr, aside, &mut self.memory);
+                }
+            }
+            Cmd::Shutdown => {}
+        }
+    }
+
+    fn place(&mut self, status: &RepoStatus) -> Option<Place> {
+        let stamp = crate::repo_config::stamp(&status.path);
+        if let Some((seen, place)) = self.places.get(&status.path)
+            && stamp.is_some()
+            && *seen == stamp
+            && place.name == status.name
+        {
+            return Some(place.clone());
+        }
+        let place = Place::of(status)?;
+        self.places
+            .insert(status.path.clone(), (stamp, place.clone()));
+        Some(place)
+    }
+
+    fn status(&mut self, status: &RepoStatus, now: i64) {
+        // One that couldn't be read keeps what it had.
+        if status.remote_only || status.tips.is_empty() {
+            return;
+        }
+        let Some(place) = self.place(status) else {
+            return;
+        };
+        self.store.arrived(&place, status, now);
+        // Pull requests that came in before the repo's first status.
+        if let Some(prs) = self.prs.get(&status.path) {
+            self.store.pulls(&place.key, prs, now);
+        }
+        self.repos
+            .insert(status.path.clone(), Repo::new(place, status));
+    }
+
+    fn github(&mut self, report: &Report, now: i64) {
+        if !self.prs_on {
+            return;
+        }
+        report.merge(&report.prs, &mut self.prs);
+        report.merge(&report.trunks, &mut self.trunks);
+        if report.last {
+            self.prs_failed = report.problem.is_some();
+        }
+        for (path, prs) in &report.prs {
+            if let Some(repo) = self.repos.get(path) {
+                self.store.pulls(&repo.place.key, prs, now);
+            }
+        }
+        let mut learned = false;
+        for live in &report.live {
+            let Some(repo) = self.repos.get(&live.repo) else {
+                continue;
+            };
+            let key = &repo.place.key;
+            learned |= self.past.learn(key, &live.runs);
+            let progress = Progress::of(&live.runs, &self.past, key, now);
+            match (live.number, progress.failed.clone()) {
+                (Some(n), _) => {
+                    self.checks
+                        .insert((key.clone(), n), (live.head.clone(), progress));
+                }
+                (None, Some(job)) => {
+                    self.trunk_job.insert(key.clone(), (live.head.clone(), job));
+                }
+                (None, None) => {}
+            }
+        }
+        if learned {
+            save(
+                &self.dir.join(CHECKS),
+                self.past.to_json().to_string().as_bytes(),
+            );
+        }
+    }
+
+    /// Works everything out. Also gives the lines of what became ready for you.
+    fn build(&mut self, now: i64) -> (Fleet, Vec<String>) {
+        let mut repos: Vec<&Repo> = self.repos.values().collect();
+        repos.sort_by_cached_key(|r| (r.place.name.to_lowercase(), r.place.path.clone()));
+        let open: HashSet<(&str, u64)> = repos
+            .iter()
+            .flat_map(|r| {
+                let prs = self.prs.get(&r.place.path).into_iter().flatten();
+                prs.filter(|p| p.is_open())
+                    .map(|p| (r.place.key.as_str(), p.number))
+            })
+            .collect();
+        self.checks.retain(|(k, n), _| open.contains(&(k, *n)));
+        let src = Sources {
+            repos: repos.clone(),
+            prs: &self.prs,
+            prs_on: self.prs_on && !self.prs_failed,
+            checks: &self.checks,
+            journal: &self.store.journal,
+            clashes: &self.found,
+            now,
+        };
+        let built = flight::build(&src, &mut self.memory, &self.rows);
+        let main_failing = main_failing(&repos, &self.trunks, &mut self.red, &self.trunk_job, now);
+
+        let mut places: HashMap<String, (PathBuf, String)> = HashMap::new();
+        for r in &repos {
+            let place = (r.place.path.clone(), r.place.name.clone());
+            places.entry(r.place.key.clone()).or_insert(place);
+        }
+        let merges = self.store.journal.merge_oids();
+        // Repos no longer listed (hidden, removed) say nothing.
+        let entries: Vec<_> = self
+            .store
+            .journal
+            .entries()
+            .iter()
+            .filter(|e| places.contains_key(&e.repo))
+            .collect();
+        let failing: HashSet<(&str, u64)> = repos
+            .iter()
+            .flat_map(|r| {
+                let prs = self.prs.get(&r.place.path).into_iter().flatten();
+                prs.filter(|p| p.is_open() && p.checks == Checks::Failing)
+                    .map(|p| (r.place.key.as_str(), p.number))
+            })
+            .collect();
+        let digest = |look| Digest::of(&entries, look, &merges, &failing);
+        let work = entries
+            .iter()
+            .filter(|e| e.kind == Kind::Commit && !merges.contains(e.id.as_str()))
+            .map(|e| Work {
+                time: e.time,
+                agent: e.who == Who::Agent,
+                repo: &places[&e.repo].1,
+            });
+        let day = Day::of(work, now);
+        let lately = entries.iter().copied().filter(|e| e.time > now - RUNS_SECS);
+        let has_prs = |key: &str| {
+            places
+                .get(key)
+                .is_some_and(|(path, _)| self.prs.contains_key(path))
+        };
+        let mut rows = runs(lately, &merges, has_prs);
+        rows.truncate(MAX_RUNS);
+        let run_row = |run: Run| self.run_row(run, &places);
+        let fleet = Fleet {
+            digests: [digest(&self.seen.last), digest(&self.seen.before)],
+            seen: self.seen,
+            runs: rows.into_iter().filter_map(run_row).collect(),
+            main_failing,
+            flight: built.flight,
+            places,
+            day,
+        };
+        let bars = (!fleet.day.bars.is_empty()).then_some(fleet.day.end);
+        self.next = built.next.into_iter().chain(bars).min();
+        self.rows.clone_from(&fleet.flight.rows);
+        self.asks = built.asks;
+        let ready = built.ready.into_iter().map(|(repo, title, passed)| {
+            let checks = if passed { ", checks pass" } else { "" };
+            format!("{repo} · {title}: ready{checks}")
+        });
+        (fleet, ready.collect())
+    }
+
+    fn run_row(&self, run: Run, places: &HashMap<String, (PathBuf, String)>) -> Option<RunRow> {
+        let (repo, repo_name) = places.get(&run.repo)?.clone();
+        let repo_state = self.repos.get(&repo)?;
+        let prs = self.prs.get(&repo).into_iter().flatten();
+        let mut prs = prs.into_iter();
+        let pr = match run.merge {
+            Some(Merge::Pr(n)) => prs.find(|p| p.number == n),
+            Some(Merge::Plain) => None,
+            None => prs.find(|p| p.is_for(&run.branch, &repo_state.tips)),
+        };
+        let trunk = Some(&run.branch) == repo_state.trunk.as_ref();
+        let title = match pr {
+            Some(p) => plain(&p.title),
+            None if run.merge.is_some() || trunk || run.branch.is_empty() => run.subject.clone(),
+            None => run.branch.clone(),
+        };
+        let url = pr.map(|p| p.url.clone());
+        Some(RunRow {
+            url: url.filter(|u| u.starts_with("https://github.com/")),
+            repo,
+            repo_name,
+            title,
+            run,
+        })
+    }
+
+    /// Compares the live branches of the first repo whose branches moved since they last were,
+    /// no sooner than a minute after. True when it did.
+    fn look_for_clashes(&mut self, now: i64) -> bool {
+        let known: HashSet<&String> = self.asks.iter().map(|(_, key, _)| key).collect();
+        self.found.retain(|key, _| known.contains(key));
+        self.compared.retain(|key, _| known.contains(key));
+        let due = self.asks.iter().find(|(_, key, ask)| {
+            let last = self.compared.get(key);
+            last.is_none_or(|(asked, at)| asked != ask && !(0..CLASH_EVERY).contains(&(now - at)))
+        });
+        let Some((path, key, ask)) = due.cloned() else {
+            return false;
+        };
+        let found = self.clashes.look(&path, &ask);
+        self.found.insert(key.clone(), found);
+        self.compared.insert(key, (ask, now));
+        true
+    }
+
+    /// How long until something changes by itself.
+    fn wait(&self, now: i64) -> Duration {
+        let clash = self.asks.iter().filter_map(|(_, key, ask)| {
+            let (asked, at) = self.compared.get(key)?;
+            (asked != ask).then_some(at + CLASH_EVERY)
+        });
+        match self.next.into_iter().chain(clash).min() {
+            Some(at) => Duration::from_secs((at - now).clamp(1, 86_400) as u64),
+            None => Duration::MAX,
+        }
+    }
+
+    /// Writes what changed.
+    fn flush(&mut self, now: i64) {
+        self.store.flush(now);
+        self.memory.forget_old(now);
+        let red: serde_json::Map<String, Value> = self
+            .red
+            .iter()
+            .map(|(k, (id, at))| (k.clone(), json!([id, at])))
+            .collect();
+        let text = json!({"rows": self.memory.to_json(), "red": red}).to_string();
+        if text != self.saved && save(&self.dir.join(INFLIGHT), text.as_bytes()) {
+            self.saved = text;
+        }
+    }
+}
+
+/// The default branches that fail now. One stays red while its next commit's checks run, and
+/// `red` keeps the commit it began at until one passes.
+fn main_failing(
+    repos: &[&Repo],
+    trunks: &HashMap<PathBuf, Trunk>,
+    red: &mut BTreeMap<String, (String, i64)>,
+    jobs: &HashMap<String, (String, (String, Option<String>))>,
+    now: i64,
+) -> HashMap<PathBuf, MainFailing> {
+    let mut out = HashMap::new();
+    for r in repos {
+        let (path, key) = (&r.place.path, &r.place.key);
+        let Some(trunk) = trunks.get(path) else {
+            continue;
+        };
+        match trunk.checks {
+            Checks::Failing => {
+                red.entry(key.clone())
+                    .or_insert_with(|| (trunk.oid.clone(), now));
+            }
+            Checks::Passing | Checks::None => {
+                red.remove(key);
+            }
+            Checks::Pending => {}
+        }
+        let Some((began, since)) = red.get(key) else {
+            continue;
+        };
+        let job = jobs.get(key).filter(|(head, _)| *head == trunk.oid);
+        let failing = MainFailing {
+            branch: trunk.branch.clone(),
+            began: began.clone(),
+            since: *since,
+            job: job.map(|(_, job)| job.clone()),
+        };
+        out.insert(path.clone(), failing);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::clash::Sure;
+    use crate::github::{Live, tests_pr};
+    use crate::history::tests::{run as git, temp_repo};
+    use crate::journal::tests::temp_dir;
+    use gitstat_core::checks::{CheckRun, RunState, Runs};
+    use gitstat_core::flight::{Need, State};
+
+    /// A repo of GitHub's `o/r` with a base commit on main.
+    fn repo(test: &str) -> PathBuf {
+        let repo = temp_repo(test);
+        git(
+            &repo,
+            &["remote", "add", "origin", "https://github.com/O/r.git"],
+        );
+        write(&repo, "a", "1\n2\n3\n", "base");
+        repo
+    }
+
+    fn write(repo: &Path, file: &str, text: &str, msg: &str) {
+        std::fs::write(repo.join(file), text).unwrap();
+        git(repo, &["add", "."]);
+        git(repo, &["commit", "-q", "-m", msg]);
+    }
+
+    fn status(repo: &Path) -> Cmd {
+        let base = repo.parent().unwrap();
+        Cmd::Status(Box::new(crate::git::check_repo(base, repo, false)))
+    }
+
+    fn report(repo: &Path, prs: Vec<Pr>, trunk: Checks) -> Report {
+        let trunk = Trunk {
+            branch: "main".into(),
+            oid: format!("{trunk:?}"),
+            checks: trunk,
+        };
+        Report {
+            asked: vec![repo.into()],
+            prs: HashMap::from([(repo.into(), prs)]),
+            trunks: HashMap::from([(repo.into(), trunk)]),
+            ..Default::default()
+        }
+    }
+
+    /// The base commit's run and one for each agent, also as text to copy.
+    fn assert_runs(f: &Fleet, later: i64) {
+        assert_eq!(f.runs.len(), 3);
+        let titles: Vec<&str> = f.runs.iter().map(|r| r.title.as_str()).collect();
+        assert!(
+            titles.contains(&"One") && titles.contains(&"claude/two"),
+            "{titles:?}"
+        );
+        let copied = f.markdown(0);
+        assert!(
+            copied.contains("- [One](https://github.com/O/r/pull/1): 1 commit"),
+            "{copied}"
+        );
+        assert_eq!(f.markdown(later + 1), "");
+    }
+
+    #[test]
+    fn from_a_commit_to_the_views_and_through_a_restart() {
+        let (dir, repo) = (temp_dir("fleet-data"), repo("fleet"));
+        let now = unix_now();
+        let mut desk = Desk::open(&dir, now - 10_000);
+        desk.take(Cmd::Prs(true), now);
+        desk.take(status(&repo), now);
+        let (f, _) = desk.build(now);
+        assert!(f.digest(now).counts.is_empty(), "the first read is no news");
+        assert_eq!(f.day.bars.iter().map(|b| b.total()).sum::<u32>(), 1);
+        assert_eq!(f.places["o/r"].0, repo);
+
+        // Two agents change the same line, one with a pull request.
+        let link = "https://claude.ai/code/session_1";
+        for (branch, line) in [("claude/one", "one"), ("claude/two", "two")] {
+            git(&repo, &["checkout", "-q", "-b", branch, "main"]);
+            let msg = format!("{line}\n\nClaude-Session: {link}");
+            write(&repo, "a", &format!("{line}\n2\n3\n"), &msg);
+        }
+        let head = git(&repo, &["rev-parse", "claude/one"]);
+        let pr = Pr {
+            title: "One".into(),
+            url: "https://github.com/O/r/pull/1".into(),
+            head_branch: "claude/one".into(),
+            head_oid: head.clone(),
+            checks: Checks::Failing,
+            ..tests_pr()
+        };
+        desk.take(status(&repo), now);
+        assert!(
+            desk.build(now).0.flight.rows.is_empty(),
+            "GitHub not read yet"
+        );
+        desk.take(
+            Cmd::Github(Box::new(report(&repo, vec![pr.clone()], Checks::Failing))),
+            now,
+        );
+        let live = |number, head: &str| Live {
+            repo: repo.clone(),
+            number,
+            head: head.into(),
+            runs: Runs {
+                runs: vec![CheckRun {
+                    name: "lint".into(),
+                    state: RunState::Failed,
+                    started: Some(now),
+                    ended: None,
+                    url: None,
+                }],
+                more: false,
+            },
+        };
+        let answer = Report {
+            live: vec![live(Some(1), &head), live(None, "Failing")],
+            ..Default::default()
+        };
+        desk.take(Cmd::Github(Box::new(answer)), now);
+        desk.build(now);
+        assert!(desk.look_for_clashes(now), "both are live");
+        assert!(!desk.look_for_clashes(now + 999), "nothing moved since");
+        let later = now + 700;
+        let (f, ready) = desk.build(later);
+        assert!(ready.is_empty());
+        assert_eq!(f.flight.needs_you, 1);
+        let one = &f.flight.rows[0];
+        assert_eq!(one.words, "checks failed: lint");
+        assert_eq!(one.session.as_deref(), Some(link));
+        assert_eq!(one.clashes[0].with, "claude/two");
+        assert_eq!(one.clashes[0].sure, Sure::Conflicts);
+        let red = &f.main_failing[&repo];
+        assert_eq!((red.began.as_str(), red.since), ("Failing", now));
+        assert_eq!(red.job.as_ref().unwrap().0, "lint");
+        let d = f.digest(later);
+        assert_eq!((d.counts.commits, d.counts.branches), (2, 2));
+        assert!(d.worth_showing(later));
+        assert_runs(&f, later);
+
+        // Looked at, then gitstat starts again: the wait goes on, nothing is new.
+        desk.take(Cmd::Opened(later), later);
+        desk.take(Cmd::Closed(later + 5), later + 5);
+        desk.flush(later);
+        drop(desk);
+        let again = later + 1_000;
+        let mut desk = Desk::open(&dir, again);
+        desk.take(Cmd::Prs(true), again);
+        desk.take(status(&repo), again);
+        let next = report(&repo, vec![pr], Checks::Pending);
+        desk.take(Cmd::Github(Box::new(next)), again);
+        let (f, _) = desk.build(again);
+        assert_eq!(f.flight.rows[0].since, one.since);
+        assert_eq!(f.flight.rows[0].state, State::NeedsYou(Need::ChecksFailed));
+        assert!(f.digest(again).counts.is_empty());
+        assert_eq!(f.last_looked(), later + 5);
+        // Opened within two minutes, it still said what came before.
+        assert_eq!(f.digest(later + 60).counts.commits, 2);
+        assert_eq!(
+            f.main_failing[&repo].since, now,
+            "red until a commit passes"
+        );
+        let green = report(&repo, Vec::new(), Checks::Passing);
+        desk.take(Cmd::Github(Box::new(green)), again);
+        assert!(desk.build(again).0.main_failing.is_empty());
+
+        // Built twice from the same, it is the same: no needless frame.
+        assert_eq!(desk.build(again).0, desk.build(again).0);
+        // Hidden, a repo is in none of it.
+        desk.take(Cmd::Keep(Vec::new()), again);
+        let (f, _) = desk.build(again);
+        assert!(f.flight.rows.is_empty() && f.runs.is_empty() && f.day.bars.is_empty());
+        for d in [dir, repo] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    #[test]
+    fn broken_files_start_afresh() {
+        let dir = temp_dir("fleet-broken");
+        for file in [INFLIGHT, SEEN, CHECKS, "tips.json", "journal.jsonl"] {
+            std::fs::write(dir.join(file), "{\"rows\": [1").unwrap();
+        }
+        let mut desk = Desk::open(&dir, 50);
+        assert_eq!(desk.seen, Seen::new(0, 50));
+        let (f, ready) = desk.build(50);
+        assert!(f.flight.rows.is_empty() && ready.is_empty());
+        assert_eq!(
+            desk.wait(50),
+            Duration::MAX,
+            "asleep until something happens"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_thread_reports_changes_only() {
+        let (dir, repo) = (temp_dir("fleet-thread"), repo("fleet-thread-repo"));
+        let (tx, rx) = mpsc::channel();
+        let worker = Worker::start(dir.clone(), move |f, _| tx.send(f).unwrap());
+        let Cmd::Status(s) = status(&repo) else {
+            unreachable!()
+        };
+        worker.status((*s).clone());
+        let wait = Duration::from_secs(20);
+        assert_eq!(rx.recv_timeout(wait).unwrap().runs.len(), 1);
+        worker.status(*s);
+        worker.keep(vec![repo.clone()]);
+        assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
+        worker.keep(Vec::new());
+        assert!(rx.recv_timeout(wait).unwrap().runs.is_empty());
+        drop(worker);
+        for d in [dir, repo] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+}

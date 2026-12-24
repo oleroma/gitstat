@@ -11,7 +11,10 @@
 //! one more read-only `query` per poll, a page of 100 repos at a time.
 //!
 //! The poller thread asks again every sweep interval and when the refresh
-//! button is pressed, and reports every repo's pull requests at once.
+//! button is pressed. Its queries go out side by side and each answer is
+//! reported as it lands, so a [`Report`] is merged into what is known, never
+//! put in its place. While checks run it also asks a second, small `query`
+//! about just those, by `gitstat_core::checks::ask_every`.
 
 // Only the Windows app polls; Linux builds this for its tests.
 #![cfg_attr(not(windows), allow(dead_code))]
@@ -22,6 +25,7 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -35,10 +39,17 @@ const MAX_DONE: usize = 30;
 const GH_TIMEOUT: Duration = Duration::from_secs(45);
 /// Pages of 100 account repos read per poll, at most.
 const MAX_REPO_PAGES: usize = 10;
-/// A new repo list waits this long for more changes before a poll.
+/// A new repo list waits this long for more changes before a poll; the
+/// first whole one doesn't.
 const SETTLE: Duration = Duration::from_secs(3);
+/// `gh` calls at once: GitHub limits how many it takes from one user.
+const PARALLEL: usize = 4;
+/// Pull requests and default branches one light query asks about.
+const MAX_ASKED: usize = 30;
+const MAX_TRUNKS: usize = 10;
 
-use gitstat_core::github::{COMMIT_FIELDS, PR_FRAGMENT, commits_of, date_order, nodes, pr};
+use gitstat_core::checks::{AFTER_PUSH_SECS, Audience, Runs, ask_every, rollup_fields, runs};
+use gitstat_core::github::{COMMIT_FIELDS, PR_FRAGMENT, commits_of, date_order, nodes, pr, quote};
 pub use gitstat_core::github::{Checks, Mergeable, Pr, PrState, Review, unix_time};
 
 /// A repo of the signed-in account (or one of its organisations) on GitHub.
@@ -57,23 +68,57 @@ pub struct RemoteRepo {
     pub open_prs: u64,
 }
 
-/// One poll's result.
+/// A cloned repo's default branch as GitHub has it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Trunk {
+    pub branch: String,
+    pub oid: String,
+    pub checks: Checks,
+}
+
+/// The checks of one commit, read by the light query.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Live {
+    pub repo: PathBuf,
+    /// The pull request it is the head of; `None` for the default branch.
+    pub number: Option<u64>,
+    pub head: String,
+    pub runs: Runs,
+}
+
+/// A part of a poll, or the answer to a light query.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Report {
-    /// Every polled GitHub repo, with its open pull requests first (newest
-    /// activity first), then the recently merged and closed ones. A repo
-    /// GitHub couldn't show (no access, renamed) is left out.
+    /// The repos this part answers for: what was known of their pull
+    /// requests, default branch and push time goes, for what is below.
+    pub asked: Vec<PathBuf>,
+    /// Their open pull requests first (newest activity first), then the
+    /// recently merged and closed ones. A repo GitHub couldn't show (no
+    /// access, renamed) is left out.
     pub prs: HashMap<PathBuf, Vec<Pr>>,
-    /// Why nothing could be read: `gh` missing or signed out. Repos whose
-    /// earlier pull requests are still worth showing are kept by the app.
-    pub problem: Option<String>,
+    pub trunks: HashMap<PathBuf, Trunk>,
+    /// When GitHub last saw a push to each (ISO 8601), so the fetch sweep
+    /// can leave out the ones with nothing new.
+    pub pushed: HashMap<PathBuf, String>,
+    /// What the light query read.
+    pub live: Vec<Live>,
     /// The account's repos with no clone among the polled repos, most
     /// recently pushed first. `None` when not asked for, or when they
     /// couldn't be read (then the app keeps the last list).
     pub remote_only: Option<Vec<RemoteRepo>>,
-    /// When GitHub last saw a push to each polled repo (ISO 8601), so the
-    /// fetch sweep can leave out the ones with nothing new.
-    pub pushed: HashMap<PathBuf, String>,
+    /// The poll ends with this part: `problem` is why some of it couldn't
+    /// be read (`gh` missing or signed out), or that all of it was.
+    pub last: bool,
+    pub problem: Option<String>,
+}
+
+impl Report {
+    /// Merges `part`, this report's answer for each repo it `asked`, into
+    /// what is known of `all` of them.
+    pub fn merge<T: Clone>(&self, part: &HashMap<PathBuf, T>, all: &mut HashMap<PathBuf, T>) {
+        all.retain(|p, _| part.contains_key(p) || !self.asked.contains(p));
+        all.extend(part.iter().map(|(p, t)| (p.clone(), t.clone())));
+    }
 }
 
 /// What a poll reads.
@@ -92,8 +137,15 @@ impl Wants {
 }
 
 enum Cmd {
-    Repos(Vec<PathBuf>),
-    Settings { wants: Wants, every: Duration },
+    /// Every repo, and whether every watched folder has been looked through.
+    Repos(Vec<PathBuf>, bool),
+    Settings {
+        wants: Wants,
+        every: Duration,
+    },
+    Audience(Audience),
+    /// A branch of this repo with an open pull request moved.
+    Pushed(PathBuf),
     Refresh,
     Shutdown,
 }
@@ -105,19 +157,40 @@ pub struct Poller {
 impl Poller {
     /// Starts disabled until `settings` turns it on.
     pub fn start(sink: impl Fn(Report) + Send + 'static) -> Poller {
+        let reader = Reader {
+            gh: Box::new(gh_graphql),
+            slug: Box::new(slug),
+            settle: SETTLE,
+            after_push: Duration::from_secs(AFTER_PUSH_SECS),
+        };
+        Self::with(reader, sink)
+    }
+
+    fn with(reader: Reader, sink: impl Fn(Report) + Send + 'static) -> Poller {
         let (tx, rx) = mpsc::channel();
         let _ = thread::Builder::new()
             .name("gitstat-github".into())
-            .spawn(move || run(rx, sink));
+            .spawn(move || Polling::new(reader).run(rx, sink));
         Poller { tx }
     }
 
-    pub fn set_repos(&self, repos: Vec<PathBuf>) {
-        let _ = self.tx.send(Cmd::Repos(repos));
+    /// `complete` once every watched folder has been looked through:
+    /// before that a repo may look not cloned that is.
+    pub fn set_repos(&self, repos: Vec<PathBuf>, complete: bool) {
+        let _ = self.tx.send(Cmd::Repos(repos, complete));
     }
 
     pub fn settings(&self, wants: Wants, every: Duration) {
         let _ = self.tx.send(Cmd::Settings { wants, every });
+    }
+
+    /// Who wants to know how running checks are doing.
+    pub fn audience(&self, who: Audience) {
+        let _ = self.tx.send(Cmd::Audience(who));
+    }
+
+    pub fn pushed(&self, repo: PathBuf) {
+        let _ = self.tx.send(Cmd::Pushed(repo));
     }
 
     pub fn refresh(&self) {
@@ -132,52 +205,461 @@ impl Drop for Poller {
     }
 }
 
-fn run(rx: mpsc::Receiver<Cmd>, sink: impl Fn(Report)) {
-    let mut repos: Vec<PathBuf> = Vec::new();
-    let mut slugs = Slugs::new();
-    let mut wants = Wants::default();
-    let mut every = Duration::from_secs(5 * 60);
-    let mut next: Option<Instant> = None;
-    loop {
-        let msg = match next {
-            Some(at) => rx.recv_timeout(at.saturating_duration_since(Instant::now())),
-            None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
-        };
-        match msg {
-            Ok(Cmd::Repos(r)) => {
-                let grew = r.iter().any(|p| !repos.contains(p));
-                repos = r;
-                slugs.retain(|path, _| repos.contains(path));
-                if wants.any() && grew {
-                    next = Some(Instant::now() + SETTLE);
+type Ask<A, T> = Box<dyn Fn(&A) -> Result<T, String> + Send + Sync>;
+
+/// What the poller reads with; the tests have their own.
+struct Reader {
+    /// Sends one GraphQL query.
+    gh: Ask<str, Value>,
+    /// A repo's `owner/name` on GitHub.
+    slug: Ask<Path, Option<String>>,
+    settle: Duration,
+    after_push: Duration,
+}
+
+/// The poller's thread.
+struct Polling {
+    reader: Reader,
+    /// `None` until the first list.
+    repos: Option<Vec<PathBuf>>,
+    complete: bool,
+    slugs: Slugs,
+    wants: Wants,
+    every: Duration,
+    /// When the next poll is.
+    next: Option<Instant>,
+    /// What the last poll knew, for the light query to ask about.
+    prs: HashMap<PathBuf, Vec<Pr>>,
+    trunks: HashMap<PathBuf, Trunk>,
+    audience: Audience,
+    /// Repos pushed to, and when to ask how their checks do.
+    pushes: HashMap<PathBuf, Instant>,
+    /// The failed heads whose jobs were read: once is enough.
+    detailed: HashSet<String>,
+    light: Light,
+}
+
+/// How the light query has been going.
+#[derive(Default)]
+struct Light {
+    asked: Option<Instant>,
+    failures: u32,
+    /// Points left of GitHub's hourly limit, and when it starts again.
+    points: Option<u64>,
+    reset: Option<Instant>,
+}
+
+/// One query of a poll.
+enum Job {
+    Account,
+    Repos(Vec<(PathBuf, String)>),
+}
+
+/// What a light query asks about.
+#[derive(Default)]
+struct Asked {
+    /// Repo, pull request and GitHub's id of it.
+    prs: Vec<(PathBuf, u64, String)>,
+    /// Repo and `owner/name`.
+    trunks: Vec<(PathBuf, String)>,
+    /// The failed heads among them.
+    failed: Vec<String>,
+}
+
+impl Polling {
+    fn new(reader: Reader) -> Polling {
+        Polling {
+            reader,
+            repos: None,
+            complete: false,
+            slugs: Slugs::new(),
+            wants: Wants::default(),
+            every: Duration::from_secs(5 * 60),
+            next: None,
+            prs: HashMap::new(),
+            trunks: HashMap::new(),
+            audience: Audience::default(),
+            pushes: HashMap::new(),
+            detailed: HashSet::new(),
+            light: Light::default(),
+        }
+    }
+
+    fn run(mut self, rx: mpsc::Receiver<Cmd>, sink: impl Fn(Report)) {
+        loop {
+            let light = self.light_at(Instant::now());
+            let msg = match self.next.into_iter().chain(light).min() {
+                Some(at) => rx.recv_timeout(at.saturating_duration_since(Instant::now())),
+                None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            };
+            let now = Instant::now();
+            match msg {
+                Ok(Cmd::Repos(repos, complete)) => self.set_repos(repos, complete, now),
+                Ok(Cmd::Settings { wants, every }) => self.set_wants(wants, every, now),
+                Ok(Cmd::Audience(who)) => self.audience = who,
+                Ok(Cmd::Pushed(repo)) => {
+                    self.pushes.insert(repo, now + self.reader.after_push);
                 }
-            }
-            Ok(Cmd::Settings { wants: w, every: e }) => {
-                // Something newly asked for is read right away.
-                let turned_on = (w.prs && !wants.prs) || (w.remote_repos && !wants.remote_repos);
-                wants = w;
-                every = e;
-                next = if !wants.any() {
-                    // Off: the app clears what it shows.
-                    None
-                } else if turned_on {
-                    Some(Instant::now())
-                } else {
-                    next.map(|at| at.min(Instant::now() + every))
-                };
-            }
-            Ok(Cmd::Refresh) if wants.any() => {
-                slugs.clear();
-                next = Some(Instant::now());
-            }
-            Ok(Cmd::Refresh) => {}
-            Ok(Cmd::Shutdown) | Err(RecvTimeoutError::Disconnected) => return,
-            Err(RecvTimeoutError::Timeout) => {
-                sink(poll(&repos, wants, &mut slugs));
-                next = Some(Instant::now() + every);
+                Ok(Cmd::Refresh) => {
+                    self.slugs.clear();
+                    if self.wants.any() && self.repos.is_some() {
+                        self.next = Some(now);
+                    }
+                }
+                Ok(Cmd::Shutdown) | Err(RecvTimeoutError::Disconnected) => return,
+                Err(RecvTimeoutError::Timeout) if self.next.is_some_and(|at| at <= now) => {
+                    self.poll(&sink);
+                    self.next = Some(Instant::now() + self.every);
+                }
+                Err(RecvTimeoutError::Timeout) => self.ask_light(now, &sink),
             }
         }
     }
+
+    fn set_repos(&mut self, repos: Vec<PathBuf>, complete: bool, now: Instant) {
+        let first = self.repos.is_none() || (complete && !self.complete);
+        let old = self.repos.take().unwrap_or_default();
+        let grew = repos.iter().any(|p| !old.contains(p));
+        self.slugs.retain(|path, _| repos.contains(path));
+        self.prs.retain(|path, _| repos.contains(path));
+        self.trunks.retain(|path, _| repos.contains(path));
+        self.pushes.retain(|path, _| repos.contains(path));
+        self.repos = Some(repos);
+        self.complete = complete;
+        if !self.wants.any() {
+            return;
+        }
+        if first && complete {
+            self.next = Some(now);
+        } else if first || grew {
+            self.next = Some(now + self.reader.settle);
+        }
+    }
+
+    fn set_wants(&mut self, wants: Wants, every: Duration, now: Instant) {
+        // Something newly asked for is read right away.
+        let turned_on =
+            (wants.prs && !self.wants.prs) || (wants.remote_repos && !self.wants.remote_repos);
+        self.wants = wants;
+        self.every = every;
+        if !wants.prs {
+            self.prs.clear();
+            self.trunks.clear();
+        }
+        self.next = match self.next {
+            // Off: the app clears what it shows. Or nothing is known to ask
+            // about yet: the first list asks.
+            _ if !wants.any() || self.repos.is_none() => None,
+            _ if turned_on => Some(now),
+            next => next.map(|at| at.min(now + every)),
+        };
+    }
+
+    /// Every query of a poll, a few at a time, each reported as it lands.
+    fn poll(&mut self, sink: &impl Fn(Report)) {
+        let repos = self.repos.clone().unwrap_or_default();
+        let slugs = self.read_slugs(&repos);
+        // A repo git couldn't be asked about isn't known not to be cloned.
+        let unknown = slugs.iter().any(|(_, s)| s.is_err());
+        let known = |(p, s): &(PathBuf, Result<Option<String>, String>)| {
+            Some((p.clone(), s.clone().ok().flatten()?))
+        };
+        let targets: Vec<(PathBuf, String)> = slugs.iter().filter_map(known).collect();
+        let mut jobs = Vec::new();
+        if self.wants.prs {
+            jobs.extend(targets.chunks(BATCH).map(|b| Job::Repos(b.to_vec())));
+        }
+        // Before the first discovery every repo would look not cloned.
+        // Then the app keeps the last list.
+        if self.wants.remote_repos && !repos.is_empty() && !unknown {
+            // Second in line: the pull requests of the first repos matter more.
+            jobs.insert(jobs.len().min(1), Job::Account);
+        }
+        // Those no longer on GitHub lose what they had.
+        let gone = slugs.into_iter().filter(|(_, s)| *s == Ok(None));
+        let mut end = Report {
+            asked: gone.map(|(p, _)| p).collect(),
+            last: true,
+            ..Default::default()
+        };
+        let (next, stop) = (AtomicUsize::new(0), AtomicBool::new(false));
+        let gh = &self.reader.gh;
+        let (tx, rx) = mpsc::channel();
+        let mut parts = Vec::new();
+        thread::scope(|scope| {
+            for _ in 0..PARALLEL.min(jobs.len()) {
+                let tx = tx.clone();
+                let (jobs, targets, next, stop) = (&jobs, &targets, &next, &stop);
+                scope.spawn(move || {
+                    while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        // Signed out or offline: the rest would fail alike.
+                        if stop.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        let part = job.read(gh, targets);
+                        stop.fetch_or(part.is_err(), Ordering::Relaxed);
+                        let _ = tx.send(part);
+                    }
+                });
+            }
+            drop(tx);
+            for part in rx {
+                match part {
+                    Ok(report) => {
+                        sink(report.clone());
+                        parts.push(report);
+                    }
+                    Err(e) => {
+                        end.problem.get_or_insert(e);
+                    }
+                }
+            }
+        });
+        parts.iter().for_each(|p| self.keep(p));
+        self.keep(&end);
+        sink(end);
+    }
+
+    fn keep(&mut self, report: &Report) {
+        report.merge(&report.prs, &mut self.prs);
+        report.merge(&report.trunks, &mut self.trunks);
+    }
+
+    /// Each repo's slug, read a few at a time where its config changed.
+    fn read_slugs(&mut self, repos: &[PathBuf]) -> Vec<(PathBuf, Result<Option<String>, String>)> {
+        let stamps: Vec<Option<Stamp>> =
+            repos.iter().map(|r| crate::repo_config::stamp(r)).collect();
+        let known = |i: usize| {
+            let (seen, found) = self.slugs.get(&repos[i])?;
+            (stamps[i].is_some() && *seen == stamps[i]).then(|| found.clone())
+        };
+        let stale: Vec<usize> = (0..repos.len()).filter(|&i| known(i).is_none()).collect();
+        let slug = &self.reader.slug;
+        let share = stale.len().div_ceil(PARALLEL).max(1);
+        let read: Vec<(usize, Result<Option<String>, String>)> = thread::scope(|scope| {
+            let threads: Vec<_> = stale
+                .chunks(share)
+                .map(|some| {
+                    let read = move || some.iter().map(|&i| (i, slug(&repos[i]))).collect();
+                    scope.spawn(read)
+                })
+                .collect::<Vec<thread::ScopedJoinHandle<Vec<_>>>>();
+            let all = threads
+                .into_iter()
+                .flat_map(|t| t.join().unwrap_or_default());
+            all.collect()
+        });
+        let mut failed: HashMap<usize, String> = HashMap::new();
+        for (i, found) in read {
+            match found {
+                Ok(found) => {
+                    self.slugs
+                        .insert(repos[i].clone(), (stamps[i].clone(), found));
+                }
+                Err(e) => {
+                    self.slugs.remove(&repos[i]);
+                    failed.insert(i, e);
+                }
+            }
+        }
+        repos
+            .iter()
+            .enumerate()
+            .map(|(i, r)| {
+                let slug = match (failed.remove(&i), self.slugs.get(r)) {
+                    (None, Some((_, found))) => Ok(found.clone()),
+                    (e, _) => Err(e.unwrap_or_default()),
+                };
+                (r.clone(), slug)
+            })
+            .collect()
+    }
+
+    /// What the light query would ask about now: checks that run, ones that
+    /// failed and whose jobs aren't known, and what was just pushed to.
+    fn to_ask(&self, now: Instant) -> Asked {
+        let mut asked = Asked::default();
+        let pushed = |p: &Path| self.pushes.get(p).is_some_and(|at| *at <= now);
+        let new_failure = |checks: Checks, id: &str, head: &str| {
+            let key = failure(id, head);
+            (checks == Checks::Failing && !self.detailed.contains(&key)).then_some(key)
+        };
+        let mut paths: Vec<&PathBuf> = self.prs.keys().chain(self.trunks.keys()).collect();
+        paths.sort();
+        paths.dedup();
+        for path in paths {
+            let open = self.prs.get(path).into_iter().flatten();
+            for p in open.filter(|p| p.is_open() && !p.id.is_empty()) {
+                let failed = new_failure(p.checks, &p.id, &p.head_oid);
+                let wanted = p.checks == Checks::Pending || failed.is_some() || pushed(path);
+                if wanted && asked.prs.len() < MAX_ASKED {
+                    asked.prs.push((path.clone(), p.number, p.id.clone()));
+                    asked.failed.extend(failed);
+                }
+            }
+            let slug = self.slugs.get(path).and_then(|(_, s)| s.clone());
+            if let (Some(t), Some(slug)) = (self.trunks.get(path), slug) {
+                let failed = new_failure(t.checks, &slug, &t.oid);
+                let wanted = t.checks == Checks::Pending || failed.is_some();
+                if wanted && asked.trunks.len() < MAX_TRUNKS {
+                    asked.trunks.push((path.clone(), slug));
+                    asked.failed.extend(failed);
+                }
+            }
+        }
+        asked
+    }
+
+    /// When the light query goes out next.
+    fn light_at(&self, now: Instant) -> Option<Instant> {
+        if !self.wants.prs {
+            return None;
+        }
+        let light = &self.light;
+        let rested = light.reset.is_some_and(|at| at <= now);
+        let points = light.points.filter(|_| !rested);
+        let asked = self.to_ask(now);
+        let pending = !asked.prs.is_empty() || !asked.trunks.is_empty();
+        // A new failure is asked about once, whoever looks.
+        let audience = Audience {
+            notify: self.audience.notify || !asked.failed.is_empty(),
+            ..self.audience
+        };
+        let after = |every: u64| {
+            let every = Duration::from_secs(every);
+            light.asked.map_or(now, |at| (at + every).max(now))
+        };
+        let running = ask_every(pending, audience, points, light.failures).map(after);
+        let pushed = self.pushes.values().min().copied();
+        let pushed = pushed.filter(|_| ask_every(true, ALWAYS, points, 0).is_some());
+        // Never on top of the last one.
+        let gap = |at: Instant| light.asked.map_or(at, |last| at.max(last + LIGHT_GAP));
+        running.into_iter().chain(pushed).min().map(gap)
+    }
+
+    fn ask_light(&mut self, now: Instant, sink: &impl Fn(Report)) {
+        let asked = self.to_ask(now);
+        self.pushes.retain(|_, at| *at > now);
+        self.light.asked = Some(now);
+        if asked.prs.is_empty() && asked.trunks.is_empty() {
+            return;
+        }
+        // Whatever the answer: a failure GitHub can't tell about isn't asked again.
+        self.detailed.extend(asked.failed.iter().cloned());
+        let Ok(json) = (self.reader.gh)(&light_query(&asked)) else {
+            self.light.failures += 1;
+            return;
+        };
+        self.light.failures = 0;
+        let limit = &json["data"]["rateLimit"];
+        self.light.points = limit["remaining"].as_u64();
+        self.light.reset = limit["resetAt"].as_str().and_then(unix_time).map(|at| {
+            let left = at.saturating_sub(crate::state::unix_now()).clamp(0, 3_600);
+            now + Duration::from_secs(left as u64)
+        });
+        let report = self.light_report(&json, &asked);
+        for l in &report.live {
+            let id = match l.number {
+                Some(n) => asked
+                    .prs
+                    .iter()
+                    .find(|a| a.0 == l.repo && a.1 == n)
+                    .map(|a| &a.2),
+                None => asked.trunks.iter().find(|a| a.0 == l.repo).map(|a| &a.1),
+            };
+            self.detailed.extend(id.map(|id| failure(id, &l.head)));
+        }
+        self.keep(&report);
+        sink(report);
+    }
+
+    /// What a light query's answer changes, with all else as it was known.
+    fn light_report(&self, json: &Value, asked: &Asked) -> Report {
+        let mut report = Report::default();
+        let commit = |c: &Value| {
+            let rollup = &c["statusCheckRollup"];
+            let head = c["oid"].as_str()?.to_string();
+            Some((head, Checks::of(rollup["state"].as_str()), runs(rollup)))
+        };
+        for (i, (repo, number, _)) in asked.prs.iter().enumerate() {
+            let n = &json["data"]["nodes"][i];
+            let Some((head, checks, runs)) = commit(&n["commits"]["nodes"][0]["commit"]) else {
+                continue;
+            };
+            let known = report.prs.entry(repo.clone());
+            let prs = known.or_insert_with(|| self.prs.get(repo).cloned().unwrap_or_default());
+            if let Some(p) = prs.iter_mut().find(|p| p.number == *number) {
+                p.head_oid.clone_from(&head);
+                p.checks = checks;
+                p.mergeable = gitstat_core::github::mergeable(&n["mergeable"]);
+            }
+            report.live.push(Live {
+                repo: repo.clone(),
+                number: Some(*number),
+                head,
+                runs,
+            });
+        }
+        for (i, (repo, _)) in asked.trunks.iter().enumerate() {
+            let branch = &json["data"][format!("t{i}")]["defaultBranchRef"];
+            let Some((oid, checks, runs)) = commit(&branch["target"]) else {
+                continue;
+            };
+            let trunk = Trunk {
+                branch: branch["name"].as_str().unwrap_or("").to_string(),
+                oid: oid.clone(),
+                checks,
+            };
+            report.trunks.insert(repo.clone(), trunk);
+            report.live.push(Live {
+                repo: repo.clone(),
+                number: None,
+                head: oid,
+                runs,
+            });
+        }
+        report
+    }
+}
+
+/// For what is asked about whoever looks.
+const ALWAYS: Audience = Audience {
+    view: true,
+    notify: true,
+};
+/// The least time between two light queries.
+const LIGHT_GAP: Duration = Duration::from_secs(5);
+
+/// A failed head's name among those already asked about.
+fn failure(id: &str, head: &str) -> String {
+    format!("{id}@{head}")
+}
+
+/// The light query: the checks of a few pull requests and default branches.
+/// A read-only `query`; not yet tried against GitHub, but built from
+/// documented fields alone.
+fn light_query(asked: &Asked) -> String {
+    let rollup = rollup_fields();
+    let ids: Vec<String> = asked.prs.iter().map(|(.., id)| quote(id)).collect();
+    let mut q = String::from("query{rateLimit{remaining resetAt}");
+    if !ids.is_empty() {
+        q.push_str(&format!(
+            "nodes(ids:[{}]){{...on PullRequest{{mergeable \
+             commits(last:1){{nodes{{commit{{oid {rollup}}}}}}}}}}}",
+            ids.join(",")
+        ));
+    }
+    for (i, (_, slug)) in asked.trunks.iter().enumerate() {
+        let (owner, name) = slug.split_once('/').unwrap_or((slug, ""));
+        q.push_str(&format!(
+            "t{i}:repository(owner:{},name:{}){{defaultBranchRef{{name \
+             target{{...on Commit{{oid {rollup}}}}}}}}}",
+            quote(owner),
+            quote(name)
+        ));
+    }
+    q.push('}');
+    q
 }
 
 /// `owner/name` of a repo's GitHub `origin`, read without changing
@@ -191,81 +673,58 @@ fn slug(repo: &Path) -> Result<Option<String>, String> {
 /// read from: git is asked again only when that changed, or on a refresh.
 type Slugs = HashMap<PathBuf, (Option<Stamp>, Option<String>)>;
 
-/// [`slug`], from `slugs` when the repo's config hasn't changed since.
-fn slug_cached(repo: &Path, slugs: &mut Slugs) -> Result<Option<String>, String> {
-    let stamp = crate::repo_config::stamp(repo);
-    if let Some((seen, found)) = slugs.get(repo)
-        && stamp.is_some()
-        && *seen == stamp
-    {
-        return Ok(found.clone());
+impl Job {
+    /// Sends it and reads the answer; `targets` are the cloned repos.
+    fn read(&self, gh: &Ask<str, Value>, targets: &[(PathBuf, String)]) -> Result<Report, String> {
+        let batch = match self {
+            Job::Account => {
+                let cloned: Vec<&str> = targets.iter().map(|(_, s)| s.as_str()).collect();
+                return Ok(Report {
+                    remote_only: Some(not_cloned(account_repos(gh)?, &cloned)),
+                    ..Default::default()
+                });
+            }
+            Job::Repos(batch) => batch,
+        };
+        let slugs: Vec<&str> = batch.iter().map(|(_, s)| s.as_str()).collect();
+        let json = gh(&query(&slugs))?;
+        let mut report = Report {
+            asked: batch.iter().map(|(p, _)| p.clone()).collect(),
+            ..Default::default()
+        };
+        let parsed = parse(&json, batch.len());
+        for (i, (prs, (path, _))) in parsed.into_iter().zip(batch).enumerate() {
+            if let Some(prs) = prs {
+                report.prs.insert(path.clone(), prs);
+            }
+            let repo = &json["data"][format!("r{i}")];
+            if let Some(at) = repo["pushedAt"].as_str() {
+                report.pushed.insert(path.clone(), at.to_string());
+            }
+            if let Some(trunk) = trunk(&repo["defaultBranchRef"]) {
+                report.trunks.insert(path.clone(), trunk);
+            }
+        }
+        Ok(report)
     }
-    let found = slug(repo)?;
-    slugs.insert(repo.to_path_buf(), (stamp, found.clone()));
-    Ok(found)
 }
 
-fn poll(repos: &[PathBuf], wants: Wants, slugs: &mut Slugs) -> Report {
-    // A repo git couldn't be asked about isn't known not to be cloned.
-    let mut unknown = false;
-    let targets: Vec<(PathBuf, String)> = repos
-        .iter()
-        .filter_map(|r| {
-            let found = slug_cached(r, slugs).unwrap_or_else(|_| {
-                unknown = true;
-                None
-            });
-            found.map(|s| (r.clone(), s))
-        })
-        .collect();
-    let mut report = Report::default();
-    // Before the first discovery every repo would look not cloned.
-    // Then the app keeps the last list.
-    if wants.remote_repos && !repos.is_empty() && !unknown {
-        match account_repos() {
-            Ok(all) => {
-                let cloned: Vec<&str> = targets.iter().map(|(_, s)| s.as_str()).collect();
-                report.remote_only = Some(not_cloned(all, &cloned));
-            }
-            Err(e) => {
-                // Signed out or offline: the pull requests would fail alike.
-                report.problem = Some(e);
-                return report;
-            }
-        }
-    }
-    if !wants.prs {
-        return report;
-    }
-    for batch in targets.chunks(BATCH) {
-        let slugs: Vec<&str> = batch.iter().map(|(_, s)| s.as_str()).collect();
-        match gh_graphql(&query(&slugs)) {
-            Ok(json) => {
-                for (i, prs) in parse(&json, batch.len()).into_iter().enumerate() {
-                    if let Some(prs) = prs {
-                        report.prs.insert(batch[i].0.clone(), prs);
-                    }
-                    if let Some(at) = json["data"][format!("r{i}")]["pushedAt"].as_str() {
-                        report.pushed.insert(batch[i].0.clone(), at.to_string());
-                    }
-                }
-            }
-            Err(e) => {
-                report.problem = Some(e);
-                break;
-            }
-        }
-    }
-    report
+fn trunk(branch: &Value) -> Option<Trunk> {
+    let target = &branch["target"];
+    Some(Trunk {
+        branch: branch["name"].as_str()?.to_string(),
+        oid: target["oid"].as_str()?.to_string(),
+        checks: Checks::of(target["statusCheckRollup"]["state"].as_str()),
+    })
 }
 
 /// Every repo the signed-in account owns or reaches through an
 /// organisation it belongs to, archived ones left out, a page at a time.
-fn account_repos() -> Result<Vec<RemoteRepo>, String> {
+fn account_repos(gh: &Ask<str, Value>) -> Result<Vec<RemoteRepo>, String> {
     let mut all = Vec::new();
     let mut after: Option<String> = None;
     for _ in 0..MAX_REPO_PAGES {
-        let json = gh_graphql(&repos_query(after.as_deref()))?;
+        let json = gh(&repos_query(after.as_deref()))?;
         let (page, next) = parse_repos(&json);
         all.extend(page);
         match next {
@@ -481,6 +940,7 @@ fn query(slugs: &[&str]) -> String {
         let (owner, name) = slug.split_once('/').unwrap_or((slug, ""));
         q.push_str(&format!(
             "r{i}:repository(owner:\"{owner}\",name:\"{name}\"){{pushedAt \
+             defaultBranchRef{{name target{{...on Commit{{oid statusCheckRollup{{state}}}}}}}} \
              open:pullRequests(states:OPEN,first:{MAX_OPEN},\
              orderBy:{{field:UPDATED_AT,direction:DESC}}){{nodes{{...pr}}}}\
              done:pullRequests(states:[MERGED,CLOSED],first:{MAX_DONE},\
@@ -757,6 +1217,234 @@ mod tests {
             assert_eq!(h.branches, [("main".to_string(), "m1".to_string())]);
             assert_eq!(h.commits.len(), 1);
         }
+    }
+
+    /// A GitHub of two repos whose checks can be changed as it answers.
+    #[derive(Clone)]
+    struct Fake {
+        checks: std::sync::Arc<std::sync::Mutex<&'static str>>,
+        queries: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        points: u64,
+        offline: bool,
+    }
+
+    impl Fake {
+        fn new(checks: &'static str) -> Fake {
+            Fake {
+                checks: std::sync::Arc::new(std::sync::Mutex::new(checks)),
+                queries: Default::default(),
+                points: 4_000,
+                offline: false,
+            }
+        }
+
+        fn start(&self) -> (Poller, mpsc::Receiver<Report>) {
+            let (tx, rx) = mpsc::channel();
+            let fake = self.clone();
+            let reader = Reader {
+                gh: Box::new(move |q: &str| fake.answer(q)),
+                slug: Box::new(|p: &Path| match p.to_str().unwrap() {
+                    "none" => Ok(None),
+                    "bad" => Err("locked".into()),
+                    name => Ok(Some(format!("o/{name}"))),
+                }),
+                settle: Duration::from_millis(400),
+                after_push: Duration::ZERO,
+            };
+            (Poller::with(reader, move |r| tx.send(r).unwrap()), rx)
+        }
+
+        fn answer(&self, q: &str) -> Result<Value, String> {
+            self.queries.lock().unwrap().push(q.to_string());
+            if self.offline {
+                return Err("offline".into());
+            }
+            let checks = *self.checks.lock().unwrap();
+            let conclusion = (checks != "PENDING").then_some(checks);
+            let status = if checks == "PENDING" {
+                "IN_PROGRESS"
+            } else {
+                "COMPLETED"
+            };
+            let commit = json!({"oid": "h1", "statusCheckRollup": {"state": checks, "contexts": {
+                "totalCount": 1, "nodes": [{"name": "lint", "status": status,
+                    "conclusion": conclusion, "startedAt": "2026-11-01T10:00:00Z"}]}}});
+            if q.contains("rateLimit") {
+                return Ok(json!({"data": {
+                    "rateLimit": {"remaining": self.points, "resetAt": "2099-01-01T00:00:00Z"},
+                    "nodes": [{"mergeable": "CONFLICTING", "commits": {"nodes": [{"commit": commit}]}}],
+                }}));
+            }
+            if q.contains("repositories(") {
+                return Ok(json!({"data": {"viewer": {"repositories": {
+                    "nodes": [repo_node("o/a", "2026"), repo_node("o/other", "2026")]}}}}));
+            }
+            let mut open = node(1, "OPEN", false);
+            open["id"] = json!("PR_1");
+            open["commits"]["nodes"][0]["commit"] = commit;
+            let trunk = json!({"name": "main", "target": {"oid": "m1",
+                "statusCheckRollup": {"state": "SUCCESS"}}});
+            let one = json!({"pushedAt": "2026", "open": {"nodes": [open]}, "done": {"nodes": []},
+                "defaultBranchRef": trunk});
+            Ok(json!({"data": {"viewer": {"login": "me"}, "r0": one, "r1": null}}))
+        }
+    }
+
+    const WAIT: Duration = Duration::from_secs(20);
+
+    /// The parts of one poll.
+    fn poll_of(rx: &mpsc::Receiver<Report>) -> Vec<Report> {
+        let mut parts = vec![rx.recv_timeout(WAIT).unwrap()];
+        while !parts.last().unwrap().last {
+            parts.push(rx.recv_timeout(WAIT).unwrap());
+        }
+        parts
+    }
+
+    fn paths(names: &[&str]) -> Vec<PathBuf> {
+        names.iter().map(PathBuf::from).collect()
+    }
+
+    const ALL: Wants = Wants {
+        prs: true,
+        remote_repos: true,
+    };
+
+    #[test]
+    fn the_first_whole_list_is_read_at_once_and_in_parts() {
+        let fake = Fake::new("SUCCESS");
+        let (poller, rx) = fake.start();
+        poller.settings(ALL, Duration::from_secs(3600));
+        assert!(
+            rx.recv_timeout(Duration::from_millis(50)).is_err(),
+            "no repos yet"
+        );
+        let asked = Instant::now();
+        poller.set_repos(paths(&["a", "gone", "none"]), true);
+        let parts = poll_of(&rx);
+        assert!(asked.elapsed() < Duration::from_millis(400), "no settling");
+        assert_eq!(parts.len(), 3);
+        let repos = parts.iter().find(|p| p.asked.len() == 2).unwrap();
+        assert_eq!(repos.prs[Path::new("a")].len(), 1);
+        assert!(!repos.prs.contains_key(Path::new("gone")));
+        assert_eq!(repos.trunks[Path::new("a")].oid, "m1");
+        assert_eq!(repos.pushed.len(), 1);
+        let remote: Vec<RemoteRepo> = parts.iter().find_map(|p| p.remote_only.clone()).unwrap();
+        assert_eq!(remote.len(), 1);
+        let end = parts.last().unwrap();
+        assert_eq!((&end.asked, &end.problem), (&paths(&["none"]), &None));
+        // A later repo waits for more to come; a folder still being looked
+        // through does too.
+        let asked = Instant::now();
+        poller.set_repos(paths(&["a", "b"]), true);
+        poll_of(&rx);
+        assert!(asked.elapsed() >= Duration::from_millis(400));
+    }
+
+    #[test]
+    fn a_repo_git_cant_read_keeps_what_it_had_and_nothing_looks_uncloned() {
+        let (poller, rx) = Fake::new("SUCCESS").start();
+        poller.set_repos(paths(&["a", "bad"]), true);
+        poller.settings(ALL, Duration::from_secs(3600));
+        let parts = poll_of(&rx);
+        assert!(parts.iter().all(|p| p.remote_only.is_none()));
+        assert!(
+            parts
+                .iter()
+                .all(|p| !p.asked.contains(&PathBuf::from("bad")))
+        );
+    }
+
+    #[test]
+    fn a_failed_poll_ends_with_its_reason() {
+        let mut fake = Fake::new("SUCCESS");
+        fake.offline = true;
+        let (poller, rx) = fake.start();
+        poller.set_repos(paths(&["a"]), true);
+        poller.settings(ALL, Duration::from_secs(3600));
+        let parts = poll_of(&rx);
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].problem.as_deref(), Some("offline"));
+        assert!(parts[0].asked.is_empty());
+    }
+
+    #[test]
+    fn running_checks_are_asked_about_while_someone_looks() {
+        let fake = Fake::new("PENDING");
+        let (poller, rx) = fake.start();
+        poller.set_repos(paths(&["a"]), true);
+        poller.settings(ALL, Duration::from_secs(3600));
+        poll_of(&rx);
+        assert!(
+            rx.recv_timeout(Duration::from_millis(100)).is_err(),
+            "nobody looks"
+        );
+        poller.audience(Audience {
+            view: true,
+            notify: false,
+        });
+        let light = rx.recv_timeout(WAIT).unwrap();
+        assert!(!light.last && light.asked.is_empty());
+        assert_eq!(light.live.len(), 1);
+        assert_eq!(
+            (light.live[0].number, light.live[0].runs.runs.len()),
+            (Some(1), 1)
+        );
+        let pr = &light.prs[Path::new("a")][0];
+        assert_eq!(
+            (pr.checks, pr.mergeable),
+            (Checks::Pending, Mergeable::Conflicts)
+        );
+        assert_eq!(pr.title, "PR 1", "the rest as it was");
+    }
+
+    #[test]
+    fn a_failure_is_asked_about_once_and_low_points_ask_nothing() {
+        let fake = Fake::new("FAILURE");
+        let (poller, rx) = fake.start();
+        poller.set_repos(paths(&["a"]), true);
+        poller.settings(ALL, Duration::from_secs(3600));
+        poll_of(&rx);
+        let light = rx.recv_timeout(WAIT).unwrap();
+        assert_eq!(light.live[0].runs.runs[0].name, "lint");
+        assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+
+        let mut polling = Polling::new(Reader {
+            gh: Box::new(|_: &str| Err(String::new())),
+            slug: Box::new(|_: &Path| Ok(None)),
+            settle: SETTLE,
+            after_push: SETTLE,
+        });
+        let now = Instant::now();
+        let mut p = tests_pr();
+        (p.id, p.checks) = ("x".into(), Checks::Pending);
+        polling.prs.insert("a".into(), vec![p]);
+        polling.wants.prs = true;
+        assert_eq!(polling.light_at(now), None);
+        polling.audience.view = true;
+        assert_eq!(polling.light_at(now), Some(now));
+        polling.light.asked = Some(now);
+        assert_eq!(polling.light_at(now), Some(now + Duration::from_secs(20)));
+        polling.light.points = Some(10);
+        polling.light.reset = Some(now + SETTLE);
+        polling.pushes.insert("a".into(), now);
+        assert_eq!(polling.light_at(now), None);
+        let later = now + Duration::from_secs(21);
+        assert_eq!(polling.light_at(later), Some(now + LIGHT_GAP));
+        polling.ask_light(later, &|_| panic!("no answer, no report"));
+        assert_eq!(polling.light.failures, 1);
+    }
+
+    #[test]
+    fn the_light_query_is_read_only_and_quotes_what_it_is_given() {
+        let q = light_query(&Asked {
+            prs: vec![("a".into(), 1, "PR_\"x".into())],
+            trunks: vec![("a".into(), "o/r".into())],
+            failed: Vec::new(),
+        });
+        assert!(q.starts_with("query{") && !q.to_lowercase().contains("mutation"));
+        assert!(q.contains(r#"nodes(ids:["PR_\"x"])"#));
+        assert_eq!(q.matches('{').count(), q.matches('}').count());
     }
 
     #[test]

@@ -89,6 +89,9 @@ pub enum BadgeNumber {
     PullRequestsForYou,
     /// Open pull requests whose review is asked of you.
     ReviewRequests,
+    /// What is in flight and waits for you: reviews, failures, conflicts,
+    /// and work that is ready.
+    NeedsYou,
     /// The repos in one of the categories, by its place in the list.
     Category(u8),
 }
@@ -381,6 +384,9 @@ pub struct NotifyConfig {
     pub new_branch: bool,
     /// A fetch brings in commits on a remote branch.
     pub new_commits: bool,
+    /// A pull request has gone quiet and its checks pass: it is ready for
+    /// you.
+    pub ready: bool,
 }
 
 /// The sections the panel lists, and the big window shows as groups of

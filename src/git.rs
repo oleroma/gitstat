@@ -1030,7 +1030,7 @@ fn git_path(repo: &Path, line: &str) -> Option<PathBuf> {
 
 /// Whether the installed git is at least `min`. An unknown version counts
 /// as old, since the old commands work everywhere.
-fn supports(min: (u32, u32)) -> bool {
+pub(crate) fn supports(min: (u32, u32)) -> bool {
     git_version().is_some_and(|v| v >= min)
 }
 
@@ -1070,6 +1070,20 @@ fn git_within(repo: &Path, args: &[&str], limit: Limit) -> Result<Output, String
             run_git(Some(repo), &args, &repo_config::OFFLINE_ENV, limit)
         }
         Guard::Blocked(_) | Guard::Unread(_) => Err(guard.warning().unwrap_or_default()),
+    }
+}
+
+/// Like [`git`] with `env` set, for a repo whose config is known to be harmless only.
+#[cfg(any(windows, test))]
+pub(crate) fn git_env(
+    repo: &Path,
+    args: &[&str],
+    env: &[(&str, &str)],
+    timeout: Duration,
+) -> Result<Output, String> {
+    match repo_config::guard(repo) {
+        Guard::Safe => run_git(Some(repo), args, env, Limit::total(timeout)),
+        guard => Err(guard.warning().unwrap_or_default()),
     }
 }
 

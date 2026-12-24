@@ -26,9 +26,14 @@ pub const PAGE_SIZE: usize = 300;
 /// ref name, a hash or a date, and real subjects don't use them.
 const FS: char = '\x1f';
 const RS: char = '\x1e';
-const LOG_FORMAT: &str = "--format=%H%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%s%x1e";
+/// The subject last: a subject that holds a separator then spoils no other field. Before
+/// it, what [`Who::of`] goes by.
+const LOG_FORMAT: &str = "--format=%H%x1f%P%x1f%an%x1f%ae%x1f%at%x1f\
+     %(trailers:key=Claude-Session,valueonly,separator=%x2c)%x1f\
+     %(trailers:key=Co-Authored-By,valueonly,separator=%x2c)%x1f%s%x1e";
 
 pub use gitstat_core::commits::{Commit, Ref, Refs};
+use gitstat_core::who::{Who, first_session};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Stash {
@@ -627,11 +632,15 @@ fn parse_log(out: &str) -> Vec<Commit> {
             let author = f.next()?.to_string();
             let email = f.next()?.to_string();
             let time = f.next()?.parse().unwrap_or(0);
+            let session = first_session(f.next()?);
+            let coauthors = f.next()?;
             // The rest, in case a subject holds the separator.
             let subject = f.collect::<Vec<_>>().join("\u{1f}");
             Some(Commit {
                 id,
                 parents,
+                who: Who::of(&author, &email, coauthors, session.as_deref()),
+                session,
                 author,
                 email,
                 time,
@@ -741,8 +750,8 @@ pub(crate) mod tests {
 
     #[test]
     fn parses_log_records() {
-        let out = "aaa\x1fbbb ccc\x1fAnn\x1fa@x\x1f1700000000\x1fMerge it\x1e\n\
-                   bbb\x1f\x1fBob\x1fb@x\x1f1699999999\x1fsubject with \x1f odd\x1e\n";
+        let out = "aaa\x1fbbb ccc\x1fAnn\x1fa@x\x1f1700000000\x1f\x1f\x1fMerge it\x1e\n\
+                   bbb\x1f\x1fBob\x1fb@x\x1f1699999999\x1f\x1f\x1fsubject with \x1f odd\x1e\n";
         let commits = parse_log(out);
         assert_eq!(commits.len(), 2);
         let c = &commits[0];
@@ -753,6 +762,39 @@ pub(crate) mod tests {
         assert!(commits[1].parents.is_empty());
         assert_eq!(commits[1].subject, "subject with \x1f odd");
         assert_eq!(parse_log(""), Vec::new());
+    }
+
+    #[test]
+    fn reads_who_made_a_commit_from_its_trailers() {
+        let dir = temp_repo("trailers");
+        let mut n = 0;
+        let link = "https://claude.ai/code/session_01Ab";
+        commit(
+            &dir,
+            &format!("Agent's\n\nWhy.\n\nClaude-Session: {link}"),
+            &mut n,
+        );
+        commit(&dir, "Forged\n\nClaude-Session: https://evil.com/x", &mut n);
+        commit(
+            &dir,
+            "Pair\n\nCo-authored-by: Ann <a@x>\nCo-Authored-By: Claude <c@x>",
+            &mut n,
+        );
+        commit(&dir, "Claude-Session: not a trailer", &mut n);
+        let got: Vec<(Who, Option<String>)> = first_page(&dir, &[], 10)
+            .unwrap()
+            .commits
+            .into_iter()
+            .map(|c| (c.who, c.session))
+            .collect();
+        let want = [
+            (Who::Person, None),
+            (Who::Agent, None),
+            (Who::Person, None),
+            (Who::Agent, Some(link.to_string())),
+        ];
+        assert_eq!(got, want);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

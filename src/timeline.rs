@@ -958,6 +958,9 @@ impl Timelines {
                 slot.error = Some(e);
             }
         }
+        // A check that ended during the load has news this one may have
+        // missed.
+        self.shown(&path, cx);
         cx.notify();
     }
 

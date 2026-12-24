@@ -462,7 +462,7 @@ mod tests {
             email: "a@x".into(),
             time,
             subject: id.into(),
-            message: String::new(),
+            ..Default::default()
         };
         let h = crate::github::RemoteHistory {
             default_branch: Some("main".into()),
