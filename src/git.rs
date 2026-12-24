@@ -8,6 +8,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::repo_config::{self, Guard};
+use crate::repo_refs::RefRead;
 
 /// Parallel `git fetch`es. Enough to hide network latency without
 /// hammering a remote that hosts most of the repos. The timeline caps its
@@ -393,7 +394,20 @@ pub fn failed(root: &Path, repo: &Path, error: &str) -> RepoStatus {
 
 /// Checks `repo`, which `find_repos` found under `root` (for its name).
 pub fn check_repo(root: &Path, repo: &Path, fetch: bool) -> RepoStatus {
-    check_repo_detailed(root, repo, fetch).0
+    let look = if fetch { Look::Fetch } else { Look::Local };
+    check_repo_detailed(root, repo, look).0
+}
+
+/// How much of a repo a check has to look at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Look {
+    /// Fetch first.
+    Fetch,
+    Local,
+    /// Only refs shared with other worktrees moved. The files are as the
+    /// last check saw them, unless HEAD or its upstream turns out to have
+    /// moved as well.
+    Refs,
 }
 
 /// Like [`check_repo`], but also returns the ignored directory prefixes
@@ -401,7 +415,7 @@ pub fn check_repo(root: &Path, repo: &Path, fetch: bool) -> RepoStatus {
 ///
 /// A failed fetch still gets a local check, so the result carries fresh
 /// local state alongside the fetch error (`fetch_failed`).
-pub fn check_repo_detailed(root: &Path, repo: &Path, fetch: bool) -> (RepoStatus, Vec<String>) {
+pub fn check_repo_detailed(root: &Path, repo: &Path, look: Look) -> (RepoStatus, Vec<String>) {
     let mut status = RepoStatus {
         name: repo_name(root, repo),
         path: repo.to_path_buf(),
@@ -412,18 +426,24 @@ pub fn check_repo_detailed(root: &Path, repo: &Path, fetch: bool) -> (RepoStatus
     let guard = repo_config::guard(repo);
     if let Guard::Blocked(_) | Guard::Unread(_) = guard {
         status.error = guard.warning();
+        Seen::forget(repo);
+        #[cfg(any(windows, test))]
+        crate::repo_refs::hand_over(repo, None);
         return (status, Vec::new());
     }
     // A risky repo is never fetched; its warning takes the fetch error's
     // place, so the local state still shows.
     let fetch_error = match guard {
         Guard::Risky(_) => guard.warning(),
-        _ if fetch => fetch_repo(repo).err(),
+        _ if look == Look::Fetch => fetch_repo(repo).err(),
         _ => None,
     };
-    status.fetch_errored = fetch && guard == Guard::Safe && fetch_error.is_some();
+    status.fetch_errored = look == Look::Fetch && guard == Guard::Safe && fetch_error.is_some();
 
-    match local_status(repo, supports(STATUS_V2)) {
+    let (read, local) = read_local(repo, look);
+    #[cfg(any(windows, test))]
+    crate::repo_refs::hand_over(repo, read.clone());
+    match local {
         Ok(local) => {
             status.dirty = local.dirty;
             status.has_upstream = local.has_upstream;
@@ -431,21 +451,11 @@ pub fn check_repo_detailed(root: &Path, repo: &Path, fetch: bool) -> (RepoStatus
             status.behind = local.behind;
             status.detached = local.detached;
             status.branch = local.branch;
-            let dirs = quick_git_dirs(repo);
-            if let Some((git_dir, common_dir)) = &dirs {
-                status.operation = operation(git_dir);
-                status.stashes = stash_count(common_dir);
+            if let Some((git_dir, common_dir)) = quick_git_dirs(repo) {
+                status.operation = operation(&git_dir);
+                status.stashes = stash_count(&common_dir);
             }
-            status.tips = ref_tips(repo);
-            let has_remotes = status
-                .tips
-                .iter()
-                .any(|(r, _)| r.starts_with("refs/remotes/"));
-            let unpushed = if has_remotes {
-                unpushed_cached(repo, &status.tips, status.branch.as_deref())
-            } else {
-                Some(Vec::new())
-            };
+            let unpushed = read.as_ref().and_then(|r| r.unpushed(repo));
             status.fetch_failed = fetch_error.is_some();
             // Not known to have nothing unpushed isn't synced.
             status.error = fetch_error.or_else(|| {
@@ -454,14 +464,20 @@ pub fn check_repo_detailed(root: &Path, repo: &Path, fetch: bool) -> (RepoStatus
                     .then(|| "branches not readable".to_string())
             });
             status.unpushed_branches = unpushed.unwrap_or_default();
-            // For sorting; the command-line build doesn't sort.
-            #[cfg(any(windows, test))]
-            {
-                let facts = crate::repo_info::sort_facts(repo);
-                status.last_commit = facts.last_commit;
-                status.last_worked = facts.last_worked;
-                status.unmerged = facts.unmerged;
-                status.trunk = facts.trunk;
+            if let Some(read) = &read {
+                status.tips = read
+                    .branch_lines()
+                    .map(|l| (l.name.clone(), l.id.clone()))
+                    .collect();
+                // For sorting; the command-line build doesn't sort.
+                #[cfg(any(windows, test))]
+                {
+                    let facts = crate::repo_info::sort_facts(repo, read);
+                    status.last_commit = facts.last_commit;
+                    status.last_worked = facts.last_worked;
+                    status.unmerged = facts.unmerged;
+                    status.trunk = facts.trunk;
+                }
             }
             (status, local.ignored)
         }
@@ -471,6 +487,93 @@ pub fn check_repo_detailed(root: &Path, repo: &Path, fetch: bool) -> (RepoStatus
             (status, Vec::new())
         }
     }
+}
+
+/// The refs and what `git status` says, read side by side.
+fn read_local(repo: &Path, look: Look) -> (Option<RefRead>, Result<Parsed, String>) {
+    let now = Instant::now();
+    let seen = Seen::last(repo);
+    if look == Look::Refs
+        && let Some(seen) = &seen
+    {
+        let read = RefRead::read(repo, now).ok();
+        let local = match read.as_ref().and_then(|r| seen.still(r)) {
+            Some(parsed) => Ok(parsed.clone()),
+            None => {
+                let local = local_status(repo, supports(STATUS_V2));
+                Seen::keep(repo, true, read.as_ref(), local.as_ref().ok());
+                local
+            }
+        };
+        return (read, local);
+    }
+    let (read, local) = thread::scope(|s| {
+        let refs = s.spawn(|| RefRead::read(repo, now).ok());
+        let local = local_status(repo, supports(STATUS_V2));
+        (refs.join().ok().flatten(), local)
+    });
+    let settled = seen
+        .zip(read.as_ref())
+        .is_some_and(|(s, r)| s.upstream == own(r.upstream()));
+    Seen::keep(repo, settled, read.as_ref(), local.as_ref().ok());
+    (read, local)
+}
+
+/// What the last `git status` of a repo said, and what it depends on
+/// besides the repo's own files: HEAD's commit and its upstream's.
+#[derive(Clone)]
+struct Seen {
+    parsed: Parsed,
+    upstream: Option<(String, String)>,
+    /// The status is known to go with `upstream`: the check before had the
+    /// same one, or the refs were read first. Read side by side, the refs
+    /// can show a push that the status missed.
+    settled: bool,
+}
+
+impl Seen {
+    fn all() -> &'static Mutex<HashMap<PathBuf, Seen>> {
+        static ALL: OnceLock<Mutex<HashMap<PathBuf, Seen>>> = OnceLock::new();
+        ALL.get_or_init(Default::default)
+    }
+
+    fn last(repo: &Path) -> Option<Seen> {
+        Self::all().lock().ok()?.get(repo).cloned()
+    }
+
+    fn forget(repo: &Path) {
+        if let Ok(mut all) = Self::all().lock() {
+            all.remove(repo);
+        }
+    }
+
+    fn keep(repo: &Path, settled: bool, read: Option<&RefRead>, local: Option<&Parsed>) {
+        let (Some(read), Some(parsed)) = (read, local) else {
+            return Self::forget(repo);
+        };
+        let seen = Seen {
+            parsed: parsed.clone(),
+            upstream: own(read.upstream()),
+            settled,
+        };
+        if let Ok(mut all) = Self::all().lock() {
+            all.insert(repo.to_path_buf(), seen);
+        }
+    }
+
+    /// The status, if `read` shows nothing it depends on has moved.
+    fn still(&self, read: &RefRead) -> Option<&Parsed> {
+        let same = self.settled
+            && self.parsed.oid.is_some()
+            && self.parsed.oid == read.refs.head
+            && self.parsed.branch == read.refs.head_branch
+            && self.upstream == own(read.upstream());
+        same.then_some(&self.parsed)
+    }
+}
+
+fn own(upstream: Option<(&str, &str)>) -> Option<(String, String)> {
+    upstream.map(|(name, id)| (name.to_string(), id.to_string()))
 }
 
 /// The repo's git dir and common dir read straight from disk, without
@@ -502,6 +605,34 @@ pub(crate) fn quick_git_dirs(repo: &Path) -> Option<(PathBuf, PathBuf)> {
         Err(_) => git_dir.clone(),
     };
     Some((git_dir, common_dir))
+}
+
+/// [`quick_git_dirs`] with plain paths, once they are seen to be git dirs.
+#[cfg(any(windows, test))]
+pub fn named_git_dirs(repo: &Path) -> Option<(PathBuf, PathBuf)> {
+    let (git_dir, common_dir) = quick_git_dirs(repo)?;
+    let found = git_dir.join("HEAD").is_file()
+        && common_dir.join("objects").is_dir()
+        && common_dir.join("refs").is_dir();
+    found.then(|| (plain(&git_dir), plain(&common_dir)))
+}
+
+/// `path` with its `..` worked out, in the platform's separators, to
+/// compare with the watcher's.
+#[cfg(any(windows, test))]
+fn plain(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::CurDir => {}
+            _ => out.push(part),
+        }
+    }
+    out
 }
 
 /// The operation git has left half done in `git_dir`, if any, from the
@@ -555,144 +686,6 @@ fn stash_count(common_dir: &Path) -> u32 {
                 .count() as u32
         })
         .unwrap_or(0)
-}
-
-/// Every branch, local and remote-tracking, with its commit.
-fn ref_tips(repo: &Path) -> Vec<(String, String)> {
-    let Ok(out) = git(
-        repo,
-        &[
-            "for-each-ref",
-            "--format=%(refname)%1f%(objectname)",
-            "refs/heads",
-            "refs/remotes",
-        ],
-        LOCAL_TIMEOUT,
-    ) else {
-        return Vec::new();
-    };
-    if !out.status.success() {
-        return Vec::new();
-    }
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter_map(|l| {
-            let (r, oid) = l.split_once('\x1f')?;
-            (!r.ends_with("/HEAD")).then(|| (r.to_string(), oid.to_string()))
-        })
-        .collect()
-}
-
-/// [`unpushed_branches`], read again only when a ref, the checked-out
-/// branch or the repo's config (which names each branch's upstream) changed
-/// since the last check: otherwise its answer can't change, and it can cost
-/// a `rev-list` per branch. A read that failed isn't kept, and answers as
-/// the last good one did, or `None` before the first.
-fn unpushed_cached(
-    repo: &Path,
-    tips: &[(String, String)],
-    branch: Option<&str>,
-) -> Option<Vec<(String, u32)>> {
-    /// What an answer was read from: the refs, the branch and the config.
-    type From = (
-        Vec<(String, String)>,
-        Option<String>,
-        Option<repo_config::Stamp>,
-    );
-    type Seen = (From, Vec<(String, u32)>);
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Seen>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(Default::default);
-    let from = (
-        tips.to_vec(),
-        branch.map(str::to_string),
-        repo_config::stamp(repo),
-    );
-    let last = cache.lock().ok().and_then(|c| c.get(repo).cloned());
-    if let Some((seen, found)) = &last
-        && *seen == from
-    {
-        return Some(found.clone());
-    }
-    let Some(found) = unpushed_branches(repo) else {
-        return last.map(|(_, found)| found);
-    };
-    if let Ok(mut c) = cache.lock() {
-        c.insert(repo.to_path_buf(), (from, found.clone()));
-    }
-    Some(found)
-}
-
-/// At most this many never-pushed branches get a `rev-list` each.
-const MAX_LOCAL_ONLY_CHECKS: usize = 30;
-
-/// Local branches other than HEAD's with commits that no remote has: ahead
-/// of their upstream, or with no upstream and commits on no remote branch.
-/// A branch whose upstream is gone (deleted after a merge) is left out, and
-/// a repo with no remote branches at all isn't asked, as it already shows
-/// as having no upstream. `None` when git couldn't say.
-fn unpushed_branches(repo: &Path) -> Option<Vec<(String, u32)>> {
-    let text = |args: &[&str]| -> Option<String> {
-        let out = git(repo, args, LOCAL_TIMEOUT).ok()?;
-        out.status
-            .success()
-            .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
-    };
-    let heads = text(&[
-        "for-each-ref",
-        // The full refname: `refname:short` gives `heads/x` when a tag is
-        // also called x.
-        "--format=%(HEAD)%1f%(refname)%1f%(upstream)%1f%(upstream:track)",
-        "refs/heads",
-    ])?;
-    let mut found = Vec::new();
-    let mut checks = 0;
-    for line in heads.lines() {
-        let Some(branch) = parse_head_line(line) else {
-            continue;
-        };
-        match branch {
-            HeadLine::Ahead(name, n) => found.push((name, n)),
-            HeadLine::NoUpstream(name) if checks < MAX_LOCAL_ONLY_CHECKS => {
-                checks += 1;
-                let tip = format!("refs/heads/{name}");
-                let count = text(&["rev-list", "--count", &tip, "--not", "--remotes", "--"])?
-                    .trim()
-                    .parse()
-                    .ok()?;
-                if count > 0 {
-                    found.push((name, count));
-                }
-            }
-            HeadLine::NoUpstream(_) => {}
-        }
-    }
-    Some(found)
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum HeadLine {
-    Ahead(String, u32),
-    NoUpstream(String),
-}
-
-/// One `for-each-ref` line of `%(HEAD)`, name, upstream and its track. The
-/// checked-out branch, branches in step and gone upstreams give `None`.
-fn parse_head_line(line: &str) -> Option<HeadLine> {
-    let mut f = line.split('\x1f');
-    let (head, name, upstream, track) = (f.next()?, f.next()?, f.next()?, f.next().unwrap_or(""));
-    let name = name.strip_prefix("refs/heads/").unwrap_or(name);
-    if head.trim() == "*" || name.is_empty() {
-        return None;
-    }
-    if upstream.is_empty() {
-        return Some(HeadLine::NoUpstream(name.to_string()));
-    }
-    let ahead = track
-        .trim_matches(|c| c == '[' || c == ']')
-        .split(',')
-        .find_map(|part| part.trim().strip_prefix("ahead ")?.parse().ok())
-        .unwrap_or(0);
-    (ahead > 0).then(|| HeadLine::Ahead(name.to_string(), ahead))
 }
 
 /// A local-only recheck can't tell whether the network is back, so it keeps
@@ -832,7 +825,7 @@ fn local_status(repo: &Path, v2: bool) -> Result<Parsed, String> {
 }
 
 /// What one `git status --porcelain=v2 -z --branch --ignored=matching` says.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Parsed {
     pub dirty: bool,
     pub ahead: u32,
@@ -844,6 +837,8 @@ pub(crate) struct Parsed {
     pub detached: Option<String>,
     /// The checked-out branch.
     pub branch: Option<String>,
+    /// HEAD's whole commit id; `None` with no commit yet.
+    pub oid: Option<String>,
     /// Ignored directories, relative to the repo, with their trailing `/`,
     /// and ignored files outside them, such as `debug.log`.
     pub ignored: Vec<String>,
@@ -852,14 +847,15 @@ pub(crate) struct Parsed {
 pub(crate) fn parse_status_v2(out: &[u8]) -> Parsed {
     let mut parsed = Parsed::default();
     let (mut dirs, mut files) = (0, 0);
-    let (mut detached, mut oid_seen) = (false, String::new());
+    let mut detached = false;
     let mut fields = out.split(|&b| b == 0);
     while let Some(field) = fields.next() {
         match field.first() {
             None => {}
             Some(b'#') => {
                 if let Some(oid) = field.strip_prefix(b"# branch.oid ") {
-                    oid_seen = String::from_utf8_lossy(oid).chars().take(7).collect();
+                    let oid = String::from_utf8_lossy(oid);
+                    parsed.oid = Some(oid.into_owned()).filter(|o| o != "(initial)");
                 } else if field == b"# branch.head (detached)" {
                     detached = true;
                 } else if let Some(head) = field.strip_prefix(b"# branch.head ") {
@@ -904,8 +900,8 @@ pub(crate) fn parse_status_v2(out: &[u8]) -> Parsed {
             }
         }
     }
-    if detached && !oid_seen.is_empty() {
-        parsed.detached = Some(oid_seen);
+    if detached {
+        parsed.detached = parsed.oid.as_ref().map(|o| o.chars().take(7).collect());
     }
     parsed
 }
@@ -1119,6 +1115,8 @@ fn run_git(
     let mut command = Command::new("git");
     if let Some(repo) = repo {
         command.arg("-C").arg(repo);
+        #[cfg(test)]
+        calls::note(repo, args);
     }
     // gitstat's log and show never want a signature checked, which would
     // run the repo's `gpg.program`.
@@ -1130,6 +1128,32 @@ fn run_git(
         .env("GCM_INTERACTIVE", "never")
         .envs(env.iter().copied());
     run_within(command, limit)
+}
+
+/// The git calls made in each repo, for tests that count them.
+#[cfg(test)]
+pub(crate) mod calls {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{LazyLock, Mutex};
+
+    static CALLS: LazyLock<Mutex<HashMap<PathBuf, Vec<String>>>> = LazyLock::new(Default::default);
+
+    pub fn note(repo: &Path, args: &[&str]) {
+        // `-c name=value` comes before the command.
+        let command: Vec<&str> = match args {
+            ["-c", _, rest @ ..] => rest.to_vec(),
+            _ => args.to_vec(),
+        };
+        let mut calls = CALLS.lock().unwrap();
+        let of_repo = calls.entry(repo.to_path_buf()).or_default();
+        of_repo.push(command.join(" "));
+    }
+
+    /// The calls since the last time this was asked.
+    pub fn take(repo: &Path) -> Vec<String> {
+        CALLS.lock().unwrap().remove(repo).unwrap_or_default()
+    }
 }
 
 /// How long a program may run before it counts as stuck and is killed.
@@ -1180,17 +1204,16 @@ fn run_within(mut command: Command, limit: Limit) -> Result<Output, String> {
     let heard = Arc::new(Mutex::new(start));
     let stdout = spawn_reader(child.stdout.take(), heard.clone());
     let stderr = spawn_reader(child.stderr.take(), heard.clone());
-    let stuck = || {
+    let left = || {
         let heard = heard.lock().map_or(start, |t| *t);
-        start.elapsed() >= limit.total || heard.elapsed() >= limit.silence
+        let total = limit.total.saturating_sub(start.elapsed());
+        total.min(limit.silence.saturating_sub(heard.elapsed()))
     };
-    // Most git calls take a few milliseconds, so poll fast at first and back
-    // off to 50 ms: a fixed 50 ms sleep made every call take at least that.
-    let mut pause = Duration::from_millis(1);
+    let mut wait = Wait::new();
     let exit = loop {
         match child.try_wait() {
             Ok(Some(exit)) => break exit,
-            Ok(None) if stuck() => {
+            Ok(None) if left().is_zero() => {
                 // The whole tree: Git for Windows' `cmd\git.exe` is a
                 // launcher, and `fetch --all` starts a fetch per remote.
                 #[cfg(windows)]
@@ -1201,22 +1224,77 @@ fn run_within(mut command: Command, limit: Limit) -> Result<Output, String> {
                 let _ = child.wait();
                 return Err("timed out".to_string());
             }
-            Ok(None) => {
-                thread::sleep(pause);
-                pause = (pause * 2).min(Duration::from_millis(50));
-            }
+            Ok(None) => wait.for_exit(&child, &[&stdout, &stderr], left()),
             Err(e) => return Err(e.to_string()),
         }
     };
     // Something git started (an ssh master, a credential helper) can keep the
     // pipes open after git exits, so don't wait on them for long.
-    let collect =
-        |rx: mpsc::Receiver<Vec<u8>>| rx.recv_timeout(Duration::from_secs(1)).unwrap_or_default();
+    let collect = |pipe: Pipe| {
+        pipe.all
+            .recv_timeout(Duration::from_secs(1))
+            .unwrap_or_default()
+    };
     Ok(Output {
         status: exit,
         stdout: collect(stdout),
         stderr: collect(stderr),
     })
+}
+
+/// Waits for a program to end, waking as soon as it does.
+#[cfg(windows)]
+struct Wait;
+
+#[cfg(windows)]
+impl Wait {
+    fn new() -> Self {
+        Wait
+    }
+
+    /// Windows says when it ends; at most `left` is waited, rounded up.
+    fn for_exit(&mut self, child: &std::process::Child, _pipes: &[&Pipe], left: Duration) {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+        // Short of `INFINITE`, which is `u32::MAX`.
+        let ms = (left.as_millis() + 1).min(u128::from(u32::MAX - 1)) as u32;
+        let failed = u32::MAX;
+        if unsafe { WaitForSingleObject(child.as_raw_handle(), ms) } == failed {
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+/// Elsewhere there's no such call to make with a time limit, so its pipes
+/// closing says it is about to end. A child it left running can hold those
+/// open, so it is also looked at now and then.
+#[cfg(not(windows))]
+struct Wait {
+    pause: Duration,
+}
+
+#[cfg(not(windows))]
+impl Wait {
+    fn new() -> Self {
+        Wait {
+            pause: Duration::from_millis(1),
+        }
+    }
+
+    fn for_exit(&mut self, _child: &std::process::Child, pipes: &[&Pipe], left: Duration) {
+        let pause = self.pause.min(left);
+        self.pause = (self.pause * 2).min(Duration::from_millis(50));
+        let open = pipes.iter().find(|p| !p.closed.get());
+        match open.map(|p| (p, p.end.recv_timeout(pause))) {
+            // Closed (or its reader is gone): look again at once.
+            Some((pipe, Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected))) => {
+                pipe.closed.set(true);
+                self.pause = Duration::from_micros(100);
+            }
+            Some((_, Err(mpsc::RecvTimeoutError::Timeout))) => {}
+            None => thread::sleep(pause),
+        }
+    }
 }
 
 /// A job object holding one git child and everything it starts, so a
@@ -1258,13 +1336,26 @@ mod job {
     }
 }
 
+/// One of a program's outputs, read on a thread of its own.
+struct Pipe {
+    /// All of it, once it closes.
+    all: mpsc::Receiver<Vec<u8>>,
+    /// Told when it closes.
+    #[cfg(not(windows))]
+    end: mpsc::Receiver<()>,
+    #[cfg(not(windows))]
+    closed: std::cell::Cell<bool>,
+}
+
 /// Reads all of `pipe` on a thread of its own, noting in `heard` each time
 /// something came.
 fn spawn_reader(
     pipe: Option<impl std::io::Read + Send + 'static>,
     heard: Arc<Mutex<Instant>>,
-) -> mpsc::Receiver<Vec<u8>> {
+) -> Pipe {
     let (tx, rx) = mpsc::channel();
+    #[cfg(not(windows))]
+    let (end_tx, end) = mpsc::channel();
     thread::spawn(move || {
         let mut all = Vec::new();
         let mut chunk = [0; 8192];
@@ -1282,8 +1373,16 @@ fn spawn_reader(
             }
         }
         let _ = tx.send(all);
+        #[cfg(not(windows))]
+        let _ = end_tx.send(());
     });
-    rx
+    Pipe {
+        all: rx,
+        #[cfg(not(windows))]
+        end,
+        #[cfg(not(windows))]
+        closed: std::cell::Cell::new(false),
+    }
 }
 
 fn file_name(path: &Path) -> String {

@@ -418,9 +418,11 @@ repos it only notices folders appearing or going within `depth` levels, so
 the rest of a watched drive costs next to nothing. The search for new repos
 runs in the background, within about 5 seconds of a folder change even while
 the disk stays busy, and is spaced out so that on a big folder it is never
-searching more than a tenth of the time. It never checks the
-same repo more than once every 2 seconds, and doesn't wake up at all while
-nothing changes. Its own `git status` runs with `GIT_OPTIONAL_LOCKS=0`, so it
+searching more than a tenth of the time. A commit or a moved branch is looked
+at about a quarter of a second later, whatever else is being written or
+fetched. It waits at least 2 seconds before it checks the same repo's files
+again, and after a commit a few times as long as the last check took, and
+doesn't wake up at all while nothing changes. Its own `git status` runs with `GIT_OPTIONAL_LOCKS=0`, so it
 never rewrites `.git/index` or collides with your `index.lock`.
 
 **Remote changes** can't be seen locally, so every `interval_minutes` gitstat
@@ -436,6 +438,9 @@ local check; a repo the poll finds newly pushed to is fetched right away,
 without waiting for the sweep. Every sixth sweep, the first one and
 **Refresh now** still fetch every repo, which also covers other remotes
 and deleted branches.
+
+Worktrees of one repo share a fetch. When gitstat starts, what each repo's own
+files say shows first, with *checking…* beside it until the fetches are in.
 
 If the watch fails, the panel's footer says *Polling* and gitstat checks every
 repo once a minute until it can watch again. Untick **Watch for changes** (or
@@ -698,10 +703,12 @@ folder-icon tests. They also run on Linux, where only `--once` is available.
 
 - `src/git.rs` finds the repos (a breadth-first walk down to `depth`) and
   runs `git fetch` and `git status --porcelain=v2 --branch` in each one, with
-  no console windows and no optional locks.
+  no console windows and no optional locks. `src/repo_refs.rs` reads a repo's
+  refs in one call for the check and its tree, and keeps what git worked out
+  from them until they move; worktrees of one repo share it.
 - `src/monitor.rs` is the scheduler thread: one recursive watch on the root
-  ([notify](https://crates.io/crates/notify)), the fetch sweep, and up to six
-  checks at a time. `src/watch.rs` decides which events matter and debounces
+  ([notify](https://crates.io/crates/notify)), the fetch sweep, up to six
+  fetches at a time, and four to eight checks that don't fetch beside them. `src/watch.rs` decides which events matter and debounces
   them.
 - `src/app.rs` is the GPUI app: startup, and one loop that handles tray,
   monitor and badge input in batches. It wakes only on input.

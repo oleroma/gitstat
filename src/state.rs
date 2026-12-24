@@ -29,9 +29,15 @@ pub struct AppState {
     /// Running on the defaults because config.json didn't parse at start
     /// and no good copy was kept: folder icons wait for a good config.
     pub config_held: bool,
-    /// The folders (slots) whose first sweep is in: `has_result` waits for
-    /// all of them, so one fast folder can't show the rest as synced.
-    pub swept_slots: HashSet<usize>,
+    /// The folders (slots) whose repos have all been looked at once:
+    /// `has_result` waits for all of them, so one fast folder can't show the
+    /// rest as synced.
+    known_slots: HashSet<usize>,
+    /// The folders whose first sweep, with its fetches, is in.
+    swept_slots: HashSet<usize>,
+    /// What is known comes from before the first fetches: a repo unsynced
+    /// is so for sure, but one that looks synced may turn out behind.
+    pub provisional: bool,
     /// A fetch sweep is running.
     pub sweeping: bool,
     /// Repos with a check running.
@@ -77,7 +83,9 @@ impl AppState {
             modes: Vec::new(),
             has_result: false,
             config_held: false,
+            known_slots: HashSet::new(),
             swept_slots: HashSet::new(),
+            provisional: false,
             sweeping: false,
             in_flight: HashSet::new(),
             checks: HashMap::new(),
@@ -112,12 +120,14 @@ impl AppState {
     }
 
     /// Red with the configured count while any repo is unsynced; green
-    /// with it, or a tick when it is 0, once all are synced.
+    /// with it, or a tick when it is 0, once all are synced and fetched.
     pub fn badge(&self) -> Badge {
         if !self.has_result {
             Badge::Checking
         } else if self.problem().is_some() {
             Badge::Problem
+        } else if self.provisional && self.unsynced() == 0 {
+            Badge::Checking
         } else {
             match (self.unsynced(), self.badge_count()) {
                 (0, 0) => Badge::AllSynced,
@@ -301,24 +311,47 @@ impl AppState {
         self.refresh_slots()
     }
 
-    /// Forgets the folders from `count` on. Returns whether repos went.
-    /// A folder's sweep is done. True when this is the first result: every
-    /// folder has now been swept once.
-    pub fn swept(&mut self, slot: usize) -> bool {
-        self.swept_slots.insert(slot);
-        if self.has_result {
-            return false;
-        }
-        let folders = self.config.roots().len().max(1);
-        self.has_result = (0..folders).all(|s| self.swept_slots.contains(&s));
-        self.has_result
+    /// A folder's repos have all been looked at, their fetches maybe not in
+    /// yet. With every folder's, there is something to show.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn looked_at(&mut self, slot: usize) {
+        self.known_slots.insert(slot);
+        self.settle(self.config.roots().len().max(1));
     }
 
+    /// A folder's sweep is done. True when this was the last folder to be
+    /// swept for the first time.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn swept(&mut self, slot: usize) -> bool {
+        let before = self.fetched();
+        self.known_slots.insert(slot);
+        self.swept_slots.insert(slot);
+        self.settle(self.config.roots().len().max(1));
+        !before && self.fetched()
+    }
+
+    /// Every repo has been fetched once: the folder icons may follow.
+    pub fn fetched(&self) -> bool {
+        self.has_result && !self.provisional
+    }
+
+    fn settle(&mut self, folders: usize) {
+        let all = |slots: &HashSet<usize>| (0..folders).all(|s| slots.contains(&s));
+        // A folder added later doesn't take back what is shown.
+        if self.fetched() {
+            return;
+        }
+        self.has_result |= all(&self.known_slots);
+        self.provisional = !all(&self.swept_slots);
+    }
+
+    /// Forgets the folders from `count` on. Returns whether repos went.
     pub fn keep_slots(&mut self, count: usize) -> bool {
         self.sweeping_slots.retain(|&s| s < count);
+        self.known_slots.retain(|&s| s < count);
         self.swept_slots.retain(|&s| s < count);
         // A removed folder may have been the last one still checking.
-        self.has_result |= (0..count).all(|s| self.swept_slots.contains(&s));
+        self.settle(count);
         self.sweeping = !self.sweeping_slots.is_empty();
         self.modes.truncate(count);
         self.mode = worst_mode(&self.modes).unwrap_or_else(|| self.mode.clone());
@@ -1334,6 +1367,44 @@ mod tests {
         s.retain_repos(|p| p != a);
         assert_eq!(s.checks(a), 0);
         assert!(s.statuses.is_empty());
+    }
+
+    /// The local results show as soon as they are in, but nothing is called
+    /// synced before the fetches.
+    #[test]
+    fn local_results_show_before_the_fetches() {
+        let config = Config {
+            path: std::env::temp_dir().to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let mut s = AppState::new(PathBuf::from("config.json"), config, None);
+        s.statuses = vec![repo("a")];
+        assert_eq!(s.badge(), Badge::Checking);
+        s.looked_at(0);
+        assert!(s.has_result && !s.fetched());
+        assert_eq!(s.badge(), Badge::Checking, "maybe behind");
+        s.statuses[0].dirty = true;
+        assert_eq!(s.badge(), Badge::Unsynced(1), "dirty for sure");
+        assert!(s.swept(0));
+        assert!(s.fetched());
+        s.statuses[0].dirty = false;
+        assert_eq!(s.badge(), Badge::AllSynced);
+        // Once shown, a later sweep takes nothing back.
+        s.looked_at(0);
+        assert!(!s.swept(0));
+        assert!(s.fetched());
+
+        // With two folders, both must be in.
+        let mut s = AppState::new(PathBuf::from("config.json"), s.config.clone(), None);
+        s.config.more_paths = vec!["/gitstat-no-such-folder".into()];
+        assert_eq!(s.config.roots().len(), 2);
+        s.swept(0);
+        assert!(!s.has_result);
+        s.looked_at(1);
+        assert!(s.has_result && !s.fetched());
+        // The slow one is taken off the list.
+        s.keep_slots(1);
+        assert!(s.fetched());
     }
 
     #[test]

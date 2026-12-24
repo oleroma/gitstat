@@ -2,8 +2,10 @@
 //! thread: refs, header info, stashes, and the history pages laid out.
 
 use crate::graph::{Context, Layout, PrColors};
-use crate::history::{self, Commit, PageError, Stash};
-use crate::repo_info::{self, Info};
+use crate::history::{self, Commit, PageError, Stash, Tips};
+use crate::repo_info::{self, Before, Info};
+use crate::repo_refs::{self, RefRead};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -28,8 +30,14 @@ pub struct RepoGraph {
     /// walked them too since git 2.16; passing them again costs nothing and
     /// keeps an older git from losing a worktree's detached commits.
     tips: Vec<String>,
+    /// The refs all this was read from.
+    read: RefRead,
     /// What `info` was read from besides the refs.
     setup: repo_info::Setup,
+    /// The commit times of the refs' and worktrees' commits.
+    dates: HashMap<String, i64>,
+    /// The stash's log that `stashes` was read from.
+    stash_log: Option<Vec<u8>>,
     /// The lines checked out in the repo's other worktrees, for the band
     /// drawn under their lanes.
     pub bands: Vec<Band>,
@@ -63,58 +71,51 @@ pub enum More {
 }
 
 impl RepoGraph {
-    /// Reads the repo. With `prev`, commits it already holds are kept and
-    /// only new ones are read, unless history was rewritten. `None` when
-    /// nothing changed since `prev`.
+    /// Reads the repo, with the refs its last check read. With `prev`,
+    /// commits it already holds are kept and only new ones are read, unless
+    /// history was rewritten. `None` when nothing changed since `prev`.
     pub fn load(
         repo: &Path,
         prev: Option<&RepoGraph>,
         page: usize,
     ) -> Result<Option<RepoGraph>, String> {
-        let refs = history::refs(repo)?;
-        let stashes = history::stashes(repo).unwrap_or_default();
-        let setup = repo_info::setup(repo);
+        let read = match repo_refs::take(repo) {
+            Some(read) => read,
+            None => RefRead::whole(repo)?,
+        };
+        let (stashes, stash_log) = stashes(repo, prev);
+        let setup = repo_info::setup(repo, &read, prev.map(|p| &p.setup));
         // Most checks move no ref: skip the other git calls and the layout.
-        if let Some(prev) = prev.filter(|p| p.ctx.refs == refs && p.setup == setup) {
+        if let Some(prev) = prev.filter(|p| p.read == read && p.setup == setup) {
             if prev.stashes == stashes {
                 return Ok(None);
             }
             return Ok(Some(RepoGraph {
                 stashes,
+                stash_log,
                 ..prev.clone()
             }));
         }
-        let info = repo_info::read(repo, &refs, &setup)?;
-        let tips = info.worktree_tips(refs.head.as_deref());
-        let first = history::first_page(repo, &tips, page)?;
-        let spliced = prev.and_then(|p| {
-            Some((
-                p,
-                history::new_since(&first, &p.commits, &p.ctx.refs, &refs)?,
-            ))
+        let tips = repo_info::worktree_tips(&setup.worktrees, read.refs.head.as_deref());
+        let History {
+            commits,
+            end,
+            added,
+            dates,
+        } = history(repo, prev, &read, &tips, page)?;
+        let before = prev.map(|p| Before {
+            info: &p.info,
+            refs: &p.read,
+            setup: &p.setup,
+            added: added.map(|n| &commits[..n]),
         });
-        let (commits, end) = match spliced {
-            Some((prev, new)) if !prev.commits.is_empty() => {
-                let mut commits = new;
-                commits.extend(prev.commits.iter().cloned());
-                (commits, prev.end)
-            }
-            // Rewritten: read as deep as was loaded, so a strip scrolled
-            // past the first page still finds the commit it showed.
-            _ => match prev.map_or(0, |p| p.commits.len()) {
-                deep if deep > page && !first.end => {
-                    let all = history::first_page(repo, &tips, deep)?;
-                    (all.commits, all.end)
-                }
-                _ => (first.commits, first.end),
-            },
-        };
+        let info = repo_info::read(repo, &read, &setup, &commits, before.as_ref());
         let ctx = Context {
             default_branch: info.default_branch.clone(),
             default_tip: info.default_tip.clone(),
             unpushed: info.unpushed.clone(),
             unpulled: info.unpulled.clone(),
-            refs,
+            refs: read.refs.clone(),
         };
         let mut layout = Layout::new(&ctx);
         layout.push(&commits, &ctx);
@@ -133,7 +134,10 @@ impl RepoGraph {
             stashes,
             end,
             tips,
+            read,
             setup,
+            dates,
+            stash_log,
         }))
     }
 
@@ -235,7 +239,10 @@ impl RepoGraph {
             stashes: Vec::new(),
             end: true,
             tips: Vec::new(),
+            read: Default::default(),
             setup: Default::default(),
+            dates: Default::default(),
+            stash_log: None,
         }
     }
 
@@ -298,6 +305,89 @@ impl RepoGraph {
         self.stashes
             .iter()
             .filter(move |s| Some(s.base.as_str()) == id)
+    }
+}
+
+/// The commits a load shows.
+struct History {
+    commits: Vec<Commit>,
+    end: bool,
+    /// How many at the top are new, when the rest is what was loaded before.
+    added: Option<usize>,
+    /// The tips' commit times.
+    dates: HashMap<String, i64>,
+}
+
+fn history(
+    repo: &Path,
+    prev: Option<&RepoGraph>,
+    read: &RefRead,
+    worktrees: &[String],
+    page: usize,
+) -> Result<History, String> {
+    let tips = Tips {
+        refs: read,
+        worktrees,
+    };
+    let on_top = |prev: &RepoGraph, mut commits: Vec<Commit>, dates| {
+        let added = commits.len();
+        commits.extend(prev.commits.iter().cloned());
+        History {
+            commits,
+            end: prev.end,
+            added: Some(added),
+            dates: tips.dates_of(dates),
+        }
+    };
+    if let Some(prev) = prev {
+        let old = Tips {
+            refs: &prev.read,
+            worktrees: &prev.tips,
+        };
+        let mut dates = prev.dates.clone();
+        if let Some(new) = history::grown(repo, (&old, &tips), &prev.commits, &mut dates, page) {
+            return Ok(on_top(prev, new, dates));
+        }
+    }
+    let (first, dates) = history::first_page_dated(repo, worktrees, page)?;
+    let spliced = prev
+        .filter(|p| !p.commits.is_empty())
+        .and_then(|p| history::new_since(&first, &p.commits, &p.ctx.refs, &read.refs));
+    if let (Some(prev), Some(new)) = (prev, spliced) {
+        return Ok(on_top(prev, new, dates));
+    }
+    // Rewritten: read as deep as was loaded, so a strip scrolled past the
+    // first page still finds the commit it showed.
+    let (all, dates) = match prev.map_or(0, |p| p.commits.len()) {
+        deep if deep > page && !first.end => history::first_page_dated(repo, worktrees, deep)?,
+        _ => (first, dates),
+    };
+    Ok(History {
+        commits: all.commits,
+        end: all.end,
+        added: None,
+        dates: tips.dates_of(dates),
+    })
+}
+
+/// The stashes and the log they are in. git is asked only when that changed
+/// since `prev`.
+fn stashes(repo: &Path, prev: Option<&RepoGraph>) -> (Vec<Stash>, Option<Vec<u8>>) {
+    let common_dir = crate::git::quick_git_dirs(repo).map(|(_, common)| common);
+    let Some(dir) = common_dir.filter(|d| !repo_refs::is_reftable(d)) else {
+        return (history::stashes(repo).unwrap_or_default(), None);
+    };
+    let log = std::fs::read(dir.join("logs").join("refs").join("stash"))
+        .ok()
+        .filter(|log| !log.is_empty());
+    match prev {
+        _ if log.is_none() => (Vec::new(), None),
+        Some(prev) if prev.stash_log == log => (prev.stashes.clone(), log),
+        _ => match history::stashes(repo) {
+            Ok(found) => (found, log),
+            // Asked again on the next load.
+            Err(_) => (Vec::new(), None),
+        },
     }
 }
 
@@ -488,6 +578,148 @@ mod tests {
         let g5 = RepoGraph::load(&dir, Some(&g4), 10).unwrap().unwrap();
         assert_eq!(g5.info.default_branch.as_deref(), Some("origin/dev"));
         let _ = std::fs::remove_dir_all(&wt);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A step of a repo's life, picked by `pick`: commits, merges, branches
+    /// moved, rewritten, deleted and fetched, tags, stashes and worktrees.
+    fn step(dir: &Path, wt: &Path, pick: u64, n: &mut i64) {
+        let branches = run(
+            dir,
+            &["for-each-ref", "--format=%(refname:short)", "refs/heads"],
+        );
+        let branches: Vec<&str> = branches.lines().filter(|b| *b != "wt").collect();
+        let some = branches[(pick / 16) as usize % branches.len()];
+        let name = format!("n{n}");
+        *n += 1;
+        let date = format!("@{} +0000", 1_700_000_000 + *n * 60);
+        let git = |args: &[&str]| {
+            // A step that can't be made (a merge of itself) changes nothing.
+            let _ = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .env("GIT_COMMITTER_DATE", &date)
+                .output();
+        };
+        match pick % 16 {
+            0 => git(&["checkout", "-q", "-b", &name]),
+            1 => git(&["checkout", "-q", some]),
+            2 => git(&["merge", "-q", "--no-ff", "-m", "merge", some]),
+            3 => git(&["merge", "-q", "--ff-only", some]),
+            4 => git(&["branch", "-q", "-D", some]),
+            5 => git(&["commit", "-q", "--amend", "--allow-empty", "-m", &name]),
+            6 => git(&["reset", "-q", "--hard", "HEAD~1"]),
+            7 => git(&["tag", "-a", "-m", "tag", &name, some]),
+            8 => git(&["update-ref", "refs/remotes/origin/main", some]),
+            9 => git(&["update-ref", &format!("refs/remotes/origin/{name}"), some]),
+            10 => git(&["branch", "-q", "--set-upstream-to=origin/main"]),
+            11 => commit(wt, "in the worktree", n),
+            12 => git(&["checkout", "-q", "--detach", some]),
+            _ => commit(dir, &name, n),
+        }
+    }
+
+    /// A load on top of the last one ends up where a load from nothing
+    /// does, whatever happened in between.
+    #[test]
+    fn a_reload_equals_a_fresh_load() {
+        let dir = temp_repo("repo-graph-random");
+        let wt = dir.with_extension("wt");
+        let _ = std::fs::remove_dir_all(&wt);
+        let mut n = 0;
+        for i in 0..4 {
+            commit(&dir, &format!("c{i}"), &mut n);
+        }
+        run(&dir, &["branch", "side", "HEAD~1"]);
+        run(&dir, &["update-ref", "refs/remotes/origin/main", "HEAD~2"]);
+        run(
+            &dir,
+            &["config", "remote.origin.url", "https://github.com/o/r"],
+        );
+        run(
+            &dir,
+            &[
+                "config",
+                "remote.origin.fetch",
+                "+refs/heads/*:refs/remotes/origin/*",
+            ],
+        );
+        run(
+            &dir,
+            &["worktree", "add", "-q", "-b", "wt", wt.to_str().unwrap()],
+        );
+        let mut seed: u64 = 7;
+        let mut next = || {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            seed >> 33
+        };
+        let page = 12;
+        let mut last = RepoGraph::load(&dir, None, page).unwrap().unwrap();
+        let (mut grown, mut pages) = (0, 0);
+        for i in 0..60 {
+            let before = last.commits.first().map(|c| c.id.clone());
+            for _ in 0..1 + next() % 2 {
+                step(&dir, &wt, next(), &mut n);
+            }
+            crate::git::calls::take(&dir);
+            if let Some(g) = RepoGraph::load(&dir, Some(&last), page).unwrap() {
+                last = g;
+            }
+            let logs = crate::git::calls::take(&dir);
+            pages += logs.iter().filter(|c| c.contains("--all")).count();
+            grown += usize::from(before != last.commits.first().map(|c| c.id.clone()));
+            let unpushed = || RefRead::whole(&dir).unwrap().unpushed(&dir).unwrap();
+            let kept = unpushed();
+            repo_refs::forget(&dir);
+            assert_eq!(kept, unpushed(), "step {i}");
+            let fresh = RepoGraph::load(&dir, None, last.commits.len().max(page))
+                .unwrap()
+                .unwrap();
+            let ids = |g: &RepoGraph| g.commits.iter().map(|c| c.id.clone()).collect::<Vec<_>>();
+            assert_eq!(ids(&last), ids(&fresh)[..last.commits.len()], "step {i}");
+            assert_eq!(last.info, fresh.info, "step {i}");
+            assert_eq!(last.ctx.refs, fresh.ctx.refs, "step {i}");
+            assert_eq!(last.bands, fresh.bands, "step {i}");
+            assert_eq!(last.head_row, fresh.head_row, "step {i}");
+        }
+        assert!(pages < grown, "{pages} whole pages for {grown} changes");
+        let _ = std::fs::remove_dir_all(&wt);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The refs a check has read are what the load after it draws.
+    #[test]
+    fn a_load_takes_the_checks_refs() {
+        let dir = temp_repo("repo-graph-handed");
+        let mut n = 0;
+        commit(&dir, "one", &mut n);
+        crate::git::check_repo(&dir, &dir, false);
+        crate::git::calls::take(&dir);
+        let g = RepoGraph::load(&dir, None, 10).unwrap().unwrap();
+        let asked = crate::git::calls::take(&dir);
+        assert!(
+            !asked.iter().any(|c| c.starts_with("for-each-ref")),
+            "{asked:?}"
+        );
+        // With no check since, it reads them itself.
+        commit(&dir, "two", &mut n);
+        let g = RepoGraph::load(&dir, Some(&g), 10).unwrap().unwrap();
+        assert_eq!(g.commits[0].subject, "two");
+        // The same commit is on top when a ref moved after the check's read.
+        crate::git::check_repo(&dir, &dir, false);
+        run(&dir, &["checkout", "-q", "-b", "late"]);
+        commit(&dir, "three", &mut n);
+        let g = match RepoGraph::load(&dir, Some(&g), 10).unwrap() {
+            Some(new) => new,
+            None => g,
+        };
+        let g = RepoGraph::load(&dir, Some(&g), 10).unwrap().unwrap();
+        assert_eq!(g.commits[0].subject, "three");
+        assert_eq!(g.commits.len(), 3);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

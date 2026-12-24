@@ -2,10 +2,10 @@
 //! small worker pool and the periodic fetch sweep, and reports `Update`s.
 
 use crate::config::Config;
-use crate::git::{self, RepoStatus};
+use crate::git::{self, Look, RepoStatus};
 use crate::watch::{
     self, CONFIG_QUIET, Class, Debouncer, Need, REPO_ICON_QUIET, REPOSET_MAX_WAIT, REPOSET_QUIET,
-    RepoRoute, Router,
+    RepoRoute, Room, Router,
 };
 use notify::{EventKindMask, RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::hash_map::DefaultHasher;
@@ -16,10 +16,14 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
-/// Concurrent `git` checks, as in `git::check_all`.
 /// Every this many sweeps fetches every repo, pushed to or not.
 const FULL_SWEEP_EVERY: u64 = 6;
-const MAX_WORKERS: usize = 6;
+/// Checks at once that fetch, as in `git::check_all`.
+const MAX_FETCHES: usize = git::MAX_PARALLEL;
+/// Checks at once that don't: as many as the PC has cores, within these.
+/// Each runs two git calls side by side.
+const MIN_LOCAL: usize = 4;
+const MAX_LOCAL: usize = 8;
 const HEALTH_EVERY: Duration = Duration::from_secs(60);
 /// Without a working watch: a local sweep this often, and a new watch attempt.
 const POLL_EVERY: Duration = Duration::from_secs(60);
@@ -90,6 +94,9 @@ pub enum Update {
     /// fetch: only then did gitstat move its remote branches.
     Status(RepoStatus, bool),
     SweepStarted,
+    /// Every repo has been looked at once without the network; the first
+    /// fetches may still run.
+    LocalDone,
     SweepDone,
     Mode(WatchMode),
     /// A repo's `.gitstat/icon.svg` changed: the folder icons need another
@@ -241,9 +248,19 @@ struct Scheduler {
     /// Linked worktrees whose git dirs couldn't be read; retried on every
     /// rediscovery until they can.
     unresolved: HashSet<PathBuf>,
-    running: usize,
+    /// The checks running, by kind.
+    running: Room,
+    /// The most that may run at once.
+    limits: Room,
+    /// The last failed fetch per common dir, until one goes through.
+    failed_fetches: HashMap<String, RepoStatus>,
     /// Repos the current fetch sweep still waits for.
     sweep: HashSet<PathBuf>,
+    /// Worktrees of the sweep whose common dir another one fetches: they
+    /// get a local check after it...
+    followers: HashSet<PathBuf>,
+    /// ...and those it has now been asked for.
+    after_fetch: HashSet<PathBuf>,
     /// Repos of the sweep waiting on a local check before their fetch.
     local_first: HashSet<PathBuf>,
     sweeping: bool,
@@ -316,8 +333,16 @@ impl Scheduler {
             sweep_walk: None,
             statuses: HashMap::new(),
             unresolved: HashSet::new(),
-            running: 0,
+            running: Room { local: 0, fetch: 0 },
+            limits: Room {
+                local: thread::available_parallelism()
+                    .map_or(MIN_LOCAL, |n| n.get().clamp(MIN_LOCAL, MAX_LOCAL)),
+                fetch: MAX_FETCHES,
+            },
+            failed_fetches: HashMap::new(),
             sweep: HashSet::new(),
+            followers: HashSet::new(),
+            after_fetch: HashSet::new(),
             local_first: HashSet::new(),
             sweeping: false,
             sweeps: 0,
@@ -410,10 +435,8 @@ impl Scheduler {
     }
 
     fn next_deadline(&self) -> Option<Instant> {
-        // With every worker busy, the next `Done` is what frees a slot.
-        let debounce = (self.running < MAX_WORKERS)
-            .then(|| self.debouncer.next_deadline())
-            .flatten();
+        // With every place taken, the next `Done` is what frees one.
+        let debounce = self.debouncer.next_deadline(self.room());
         [
             self.next_sweep,
             self.next_health,
@@ -500,9 +523,22 @@ impl Scheduler {
         }
     }
 
+    fn room(&self) -> Room {
+        Room {
+            local: self.limits.local.saturating_sub(self.running.local),
+            fetch: self.limits.fetch.saturating_sub(self.running.fetch),
+        }
+    }
+
+    fn running(&mut self, need: Need) -> &mut usize {
+        match need {
+            Need::Local => &mut self.running.local,
+            Need::Fetch => &mut self.running.fetch,
+        }
+    }
+
     fn dispatch(&mut self, now: Instant) {
-        let free = MAX_WORKERS.saturating_sub(self.running);
-        let due = self.debouncer.due(now, free);
+        let due = self.debouncer.due(now, self.room());
         // A deferred rescan just ran; it may have missed new repos too.
         if self.debouncer.take_rescanned() {
             self.schedule_walk(now);
@@ -515,6 +551,11 @@ impl Scheduler {
                     None => self.fetching_push.remove(&repo),
                 };
             }
+            let look = match need {
+                Need::Fetch => Look::Fetch,
+                Need::Local if self.debouncer.whole(&repo) => Look::Local,
+                Need::Local => Look::Refs,
+            };
             let tx = self.tx.clone();
             let generation = self.generation;
             let worker_repo = repo.clone();
@@ -525,7 +566,7 @@ impl Scheduler {
                     // Always report back, even if the check panics, so the repo
                     // never stays in flight.
                     let (status, ignored) = std::panic::catch_unwind(|| {
-                        git::check_repo_detailed(&root, &worker_repo, fetch)
+                        git::check_repo_detailed(&root, &worker_repo, look)
                     })
                     .unwrap_or_else(|_| {
                         let status = git::failed(&root, &worker_repo, "internal error");
@@ -543,7 +584,7 @@ impl Scheduler {
                 repo: repo.clone(),
                 fetch,
             });
-            self.running += 1;
+            *self.running(need) += 1;
             if let Err(e) = spawned {
                 self.on_done(
                     Done {
@@ -567,7 +608,8 @@ impl Scheduler {
             status,
             ignored,
         } = done;
-        self.running = self.running.saturating_sub(1);
+        let running = self.running(need);
+        *running = running.saturating_sub(1);
         // A check for an older root still held its repo; release it, then
         // drop the result.
         self.debouncer.finished(&repo, now);
@@ -580,37 +622,140 @@ impl Scheduler {
         if status.error.is_none() || status.fetch_failed {
             self.router.set_ignored(&repo, ignored);
         }
-        let status = match (need, self.statuses.get(&repo)) {
-            (Need::Local, Some(prev)) => git::keep_fetch_error(prev, status),
+        let group = self.debouncer.group(&repo);
+        let status = match (need, self.failed_fetches.get(&group)) {
+            (Need::Local, Some(failed)) => git::keep_fetch_error(failed, status),
             _ => status,
         };
-        if need == Need::Fetch {
-            // Even when the local status failed too: the fetch still did.
-            match self.fetching_push.remove(&repo) {
-                Some(p) if !status.fetch_errored => self.fetched_push.insert(repo.clone(), p),
-                _ => self.fetched_push.remove(&repo),
-            };
-            if status.fetch_errored {
-                let retry = self.retries.entry(repo.clone()).or_insert(Retry {
-                    failures: 0,
-                    at: None,
-                });
-                let delay = FETCH_BACKOFF[retry.failures.min(FETCH_BACKOFF.len() - 1)];
-                retry.failures += 1;
-                retry.at = Some(now + delay);
-            } else {
-                self.retries.remove(&repo);
-            }
-        }
         self.statuses.insert(repo.clone(), status.clone());
         let fetched = need == Need::Fetch && !status.fetch_errored;
-        self.emit(Update::Status(status, fetched));
-        // Its quick look done, the fetch the sweep holds it for.
-        if need == Need::Local && self.local_first.remove(&repo) && self.sweep.contains(&repo) {
-            self.debouncer.request_next(&repo, Need::Fetch, now);
+        self.emit(Update::Status(status.clone(), fetched));
+        match need {
+            Need::Fetch => self.fetch_ended(&repo, &group, &status, now),
+            Need::Local => self.look_ended(&repo, &group, now),
         }
-        if need == Need::Fetch && self.sweep.remove(&repo) {
+    }
+
+    /// A check that didn't fetch is in: what the sweep holds back for it.
+    fn look_ended(&mut self, repo: &Path, group: &str, now: Instant) {
+        if self.local_first.remove(repo) {
+            // Its quick look done, the fetch the sweep holds it for.
+            if self.sweep.contains(repo) && !self.followers.contains(repo) {
+                self.debouncer.request_next(repo, Need::Fetch, now);
+            }
+            self.report_local_done();
+        }
+        if self.after_fetch.remove(repo) {
+            self.sweep.remove(repo);
             self.finish_sweep_if_done(now);
+        } else if self.followers.contains(repo) && !self.fetch_pending(group) {
+            self.follow_fetch(repo, now);
+        }
+    }
+
+    /// A fetch is in. It covers every worktree that shares the common dir.
+    fn fetch_ended(&mut self, repo: &Path, group: &str, status: &RepoStatus, now: Instant) {
+        let pushed = self.fetching_push.remove(repo);
+        let family: Vec<PathBuf> = self
+            .repos
+            .iter()
+            .filter(|r| self.debouncer.group(r) == group)
+            .cloned()
+            .collect();
+        self.sweep.remove(repo);
+        self.followers.remove(repo);
+        self.after_fetch.remove(repo);
+        if self.local_first.remove(repo) {
+            self.report_local_done();
+        }
+        // Even when the local status failed too: the fetch still did.
+        if status.fetch_errored {
+            self.failed_fetches
+                .insert(group.to_string(), status.clone());
+            let retry = self.retries.entry(repo.to_path_buf()).or_insert(Retry {
+                failures: 0,
+                at: None,
+            });
+            let delay = FETCH_BACKOFF[retry.failures.min(FETCH_BACKOFF.len() - 1)];
+            retry.failures += 1;
+            retry.at = Some(now + delay);
+        } else {
+            self.failed_fetches.remove(group);
+        }
+        for r in &family {
+            match &pushed {
+                Some(p) if !status.fetch_errored => self.fetched_push.insert(r.clone(), p.clone()),
+                _ => self.fetched_push.remove(r),
+            };
+            if !status.fetch_errored {
+                self.retries.remove(r);
+            }
+        }
+        // Not fetched after all: its own config isn't trusted, say. Another
+        // worktree's may be.
+        if !status.fetch_errored && status.error.is_some() {
+            self.lead_followers(now);
+        }
+        for r in family.iter().filter(|r| *r != repo) {
+            if self.followers.contains(r) {
+                // One being checked goes on from there.
+                if !self.fetch_pending(group) && !self.debouncer.is_running(r) {
+                    self.follow_fetch(r, now);
+                }
+                continue;
+            }
+            let differs = self
+                .statuses
+                .get(r)
+                .is_some_and(|s| s.fetch_errored != status.fetch_errored);
+            // With no watch, nothing else says that its refs moved.
+            if differs || self.mode != WatchMode::Events {
+                self.debouncer.recheck(r, now);
+            }
+        }
+        self.finish_sweep_if_done(now);
+    }
+
+    /// The look at a worktree that follows the fetch it shares.
+    fn follow_fetch(&mut self, repo: &Path, now: Instant) {
+        self.followers.remove(repo);
+        self.after_fetch.insert(repo.to_path_buf());
+        self.debouncer.request_next(repo, Need::Local, now);
+    }
+
+    /// Whether the sweep has a fetch to come, or running, in this common dir.
+    fn fetch_pending(&self, group: &str) -> bool {
+        self.sweep.iter().any(|r| {
+            !self.followers.contains(r)
+                && !self.after_fetch.contains(r)
+                && self.debouncer.group(r) == group
+        })
+    }
+
+    /// Lets a worktree fetch for itself and the rest when the one that was
+    /// to do it is gone.
+    fn lead_followers(&mut self, now: Instant) {
+        let waiting: Vec<PathBuf> = self
+            .repos
+            .iter()
+            .filter(|r| self.followers.contains(*r))
+            .cloned()
+            .collect();
+        for repo in waiting {
+            if self.fetch_pending(&self.debouncer.group(&repo)) {
+                continue;
+            }
+            self.followers.remove(&repo);
+            // Its quick look, if still to come, asks for the fetch itself.
+            if !self.local_first.contains(&repo) {
+                self.debouncer.request_next(&repo, Need::Fetch, now);
+            }
+        }
+    }
+
+    fn report_local_done(&self) {
+        if self.sweeping && self.local_first.is_empty() {
+            self.emit(Update::LocalDone);
         }
     }
 
@@ -644,8 +789,14 @@ impl Scheduler {
     /// `FULL_SWEEP_EVERY`th sweep, and Refresh now, fetch them all, which
     /// also catches other remotes and deleted branches. A repo with no
     /// status yet gets a local check first, which needs no network, so
-    /// the panel fills at once; its fetch follows.
+    /// the panel fills at once; its fetch follows. Worktrees of one repo
+    /// share a fetch.
     fn fetch_all(&mut self, now: Instant) {
+        // A sweep already running is part of this one.
+        for repo in self.followers.drain().chain(self.after_fetch.drain()) {
+            self.sweep.remove(&repo);
+        }
+        let mut groups = HashSet::new();
         let full = std::mem::take(&mut self.full_fetch) || self.sweeps % FULL_SWEEP_EVERY == 1;
         for repo in &self.repos {
             let unchanged = !full
@@ -658,8 +809,14 @@ impl Scheduler {
                 continue;
             }
             self.sweep.insert(repo.clone());
+            let follows = !groups.insert(self.debouncer.group(repo));
+            if follows {
+                self.followers.insert(repo.clone());
+            }
             if self.statuses.contains_key(repo) {
-                self.debouncer.request(repo, Need::Fetch, now);
+                if !follows {
+                    self.debouncer.request(repo, Need::Fetch, now);
+                }
             } else {
                 self.local_first.insert(repo.clone());
                 self.debouncer.request(repo, Need::Local, now);
@@ -669,14 +826,15 @@ impl Scheduler {
     }
 
     /// A GitHub poll's push times: a repo pushed to since its last fetch is
-    /// fetched now, without waiting for the sweep.
+    /// fetched now, without waiting for the sweep; once for its worktrees.
     fn on_pushed(&mut self, pushed: HashMap<PathBuf, String>, now: Instant) {
+        let mut groups = HashSet::new();
         for repo in &self.repos {
             let Some(p) = pushed.get(repo) else {
                 continue;
             };
             let known = self.fetched_push.get(repo);
-            if known.is_some_and(|k| k != p) {
+            if known.is_some_and(|k| k != p) && groups.insert(self.debouncer.group(repo)) {
                 self.debouncer.request(repo, Need::Fetch, now);
             }
         }
@@ -733,6 +891,7 @@ impl Scheduler {
             if events_on && watch::same_path(path, &self.root) {
                 self.next_health = Some(now);
             }
+            let only_refs = self.router.moves_only_refs(path);
             for (repo, class) in self.router.classify(path, &event.kind) {
                 match (class, repo) {
                     (Class::Config, _) => self.config_at = Some(now + CONFIG_QUIET),
@@ -745,6 +904,9 @@ impl Scheduler {
                         self.repo_icons_at.get_or_insert(now + REPO_ICON_QUIET);
                     }
                     (Class::Ignore, _) | (_, None) => {}
+                    (class, Some(repo)) if only_refs => {
+                        self.debouncer.on_ref_event(&repo, class, now);
+                    }
                     (class, Some(repo)) => self.debouncer.on_event(&repo, class, now),
                 }
             }
@@ -910,8 +1072,11 @@ impl Scheduler {
             self.statuses.clear();
             self.unresolved.clear();
             self.retries.clear();
+            self.failed_fetches.clear();
             self.sweep.clear();
             self.local_first.clear();
+            self.followers.clear();
+            self.after_fetch.clear();
             self.sweep_walk = None;
             self.external.clear();
             self.watcher = None;
@@ -968,9 +1133,12 @@ impl Scheduler {
         self.statuses.retain(|path, _| repos.contains(path));
         self.retries.retain(|path, _| repos.contains(path));
         self.sweep.retain(|path| repos.contains(path));
+        let looking = !self.local_first.is_empty();
         self.local_first.retain(|path| repos.contains(path));
+        self.followers.retain(|path| repos.contains(path));
+        self.after_fetch.retain(|path| repos.contains(path));
 
-        // A linked worktree's dirs take a git call to find, so the ones
+        // A linked worktree's dirs may take a git call to find, so the ones
         // already found are kept; only new and unresolved repos ask again.
         let unresolved = std::mem::take(&mut self.unresolved);
         let known: HashMap<PathBuf, RepoRoute> = self
@@ -1001,6 +1169,9 @@ impl Scheduler {
         self.update_external(&routes);
         self.debouncer.set_groups(&routes);
         self.router.set_repos(routes);
+        let groups: HashSet<String> = self.repos.iter().map(|r| self.debouncer.group(r)).collect();
+        self.failed_fetches
+            .retain(|group, _| groups.contains(group));
 
         // The startup sweep or a root change covers every repo already.
         if !force {
@@ -1014,6 +1185,10 @@ impl Scheduler {
                 capped: self.capped.clone(),
             });
         }
+        if looking {
+            self.report_local_done();
+        }
+        self.lead_followers(now);
         self.finish_sweep_if_done(now);
     }
 
@@ -1140,15 +1315,16 @@ fn read_config(file: &Path) -> Option<Result<Config, String>> {
 }
 
 /// The routing entry for a repo, and whether its git dirs are known. A
-/// `.git` folder needs no git call; a `.git` file (linked worktree) asks git
-/// where its dirs are, mapped back under the root's spelling when they are
+/// `.git` folder is its own answer; a `.git` file (linked worktree) names
+/// its dirs, and git is asked only when what it names doesn't look like
+/// them. They are mapped back under the root's spelling when they are
 /// inside it. If git can't say, the route falls back to `.git` (false).
 fn route_for(repo: &Path, root: &Path) -> (RepoRoute, bool) {
     let dot_git = repo.join(".git");
     let (git_dir, common_dir, resolved) = if dot_git.is_dir() {
         (dot_git.clone(), dot_git, true)
     } else {
-        match git::git_dirs(repo) {
+        match git::named_git_dirs(repo).or_else(|| git::git_dirs(repo)) {
             Some((git_dir, common)) => (respell(&git_dir, root), respell(&common, root), true),
             None => (dot_git.clone(), dot_git, false),
         }

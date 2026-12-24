@@ -177,7 +177,7 @@ async fn wait_for_repos(
         let ready = cx
             .update(|cx| {
                 cx.try_global::<Ui>()
-                    .is_some_and(|ui| ui.state.read(cx).has_result)
+                    .is_some_and(|ui| ui.state.read(cx).fetched())
             })
             .map_err(gone)?;
         if ready {

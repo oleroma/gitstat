@@ -143,25 +143,6 @@ fn parses_detached_head() {
 }
 
 #[test]
-fn parses_branch_lines() {
-    let l = |s: &str| parse_head_line(&s.replace('|', "\x1f"));
-    assert_eq!(l("*|main|refs/remotes/origin/main|[ahead 1]"), None);
-    assert_eq!(l(" |even|refs/remotes/origin/even|"), None);
-    assert_eq!(l(" |gone|refs/remotes/origin/gone|[gone]"), None);
-    assert_eq!(l(" |behind|refs/remotes/origin/b|[behind 4]"), None);
-    assert_eq!(
-        l(" |wip|refs/remotes/origin/wip|[ahead 2, behind 1]"),
-        Some(HeadLine::Ahead("wip".into(), 2))
-    );
-    assert_eq!(l(" |local||"), Some(HeadLine::NoUpstream("local".into())));
-    // Full refnames, which stay plain when a tag has the same name.
-    assert_eq!(
-        l(" |refs/heads/x||"),
-        Some(HeadLine::NoUpstream("x".into()))
-    );
-}
-
-#[test]
 fn finds_operations_and_stashes() {
     let root = temp_root("operations");
     let git_dir = root.join(".git");
@@ -361,6 +342,7 @@ fn parses_status_v2() {
         Parsed {
             has_upstream: true,
             branch: Some("main".into()),
+            oid: Some("1234567890abcdef".into()),
             ..Default::default()
         }
     );
@@ -496,14 +478,14 @@ fn fetch_error_keeps_local_state() {
         &["remote", "add", "origin", missing.to_str().unwrap()],
     );
     std::fs::write(repo.join("x.txt"), "x").unwrap();
-    let (status, _) = check_repo_detailed(&root, &repo, true);
+    let (status, _) = check_repo_detailed(&root, &repo, Look::Fetch);
     assert!(status.fetch_failed && status.fetch_errored);
     assert!(status.error.as_deref().unwrap().starts_with("fetch failed"));
     assert!(status.dirty);
 
     // Both failing: no local state, but the fetch failure still shows.
     std::fs::write(repo.join(".git").join("index"), "garbage").unwrap();
-    let (status, _) = check_repo_detailed(&root, &repo, true);
+    let (status, _) = check_repo_detailed(&root, &repo, Look::Fetch);
     let _ = std::fs::remove_dir_all(&root);
     assert!(!status.fetch_failed && status.fetch_errored, "{status:?}");
     assert!(status.error.as_deref().unwrap().starts_with("fetch failed"));
@@ -554,7 +536,7 @@ fn check_leaves_index_untouched() {
     let mtime = || std::fs::metadata(&index).unwrap().modified().unwrap();
     let before = mtime();
 
-    let (status, _) = check_repo_detailed(&root, &repo, false);
+    let (status, _) = check_repo_detailed(&root, &repo, Look::Local);
     let after_check = mtime();
     // Control: without GIT_OPTIONAL_LOCKS=0 the same status does write.
     thread::sleep(Duration::from_millis(20));
@@ -613,7 +595,7 @@ fn hostile_config_runs_nothing() {
     );
     std::fs::remove_file(&marker).unwrap();
 
-    let (status, _) = check_repo_detailed(&root, &repo, true);
+    let (status, _) = check_repo_detailed(&root, &repo, Look::Fetch);
     let _ = crate::history::refs(&repo);
     let _ = git_dirs(&repo);
     let ran = marker.exists();
@@ -658,7 +640,7 @@ fn filter_config_blocks_every_call() {
     );
     std::fs::remove_file(&marker).unwrap();
 
-    let (status, _) = check_repo_detailed(&root, &repo, true);
+    let (status, _) = check_repo_detailed(&root, &repo, Look::Fetch);
     let refs = crate::history::refs(&repo);
     let ran = marker.exists();
     let _ = std::fs::remove_dir_all(&root);
@@ -678,7 +660,7 @@ fn builtin_fsmonitor_is_safe() {
     let repo = root.join("r");
     init_repo(&repo);
     run(&repo, &["config", "core.fsmonitor", "false"]);
-    let (status, _) = check_repo_detailed(&root, &repo, false);
+    let (status, _) = check_repo_detailed(&root, &repo, Look::Local);
     let guard = repo_config::guard(&repo);
     let _ = std::fs::remove_dir_all(&root);
     assert_eq!(guard, Guard::Safe);
@@ -1068,4 +1050,198 @@ fn detects_every_state() {
             expect("noup", "no upstream", false),
         ]
     );
+}
+
+/// A program is waited for, not looked at now and then: its end is seen
+/// at once, also when something it left running holds its output open.
+#[cfg(unix)]
+#[test]
+fn a_program_is_waited_for() {
+    let took = |script: &str| {
+        let mut sh = Command::new("sh");
+        sh.args(["-c", script]);
+        let start = Instant::now();
+        let out = run_quiet(sh, Duration::from_secs(60)).unwrap();
+        assert_eq!(out.stdout, b"hi\n");
+        start.elapsed()
+    };
+    // The best of several: a busy PC can only make one slower. Looking at
+    // it after 1, 3, 7, 15, 31 and 63 ms would take 63.
+    let best = (0..20).map(|_| took("echo hi; sleep 0.035")).min().unwrap();
+    assert!(best < Duration::from_millis(55), "{best:?}");
+    let mut sh = Command::new("sh");
+    sh.args(["-c", "echo hi; sleep 20 & exit 0"]);
+    let start = Instant::now();
+    let out = run_quiet(sh, Duration::from_secs(60)).unwrap();
+    assert!(out.status.success());
+    assert!(start.elapsed() < Duration::from_secs(15));
+}
+
+/// Commits a minute apart, however fast the test makes them.
+#[cfg(unix)]
+use crate::history::tests::commit as dated;
+
+/// A repo with its origin, cloned, and `more` never-pushed branches.
+#[cfg(unix)]
+fn cloned(root: &Path, more: usize, n: &mut i64) -> PathBuf {
+    let origin = root.join("origin");
+    std::fs::create_dir_all(&origin).unwrap();
+    run(&origin, &["init", "-q", "-b", "main"]);
+    std::fs::write(origin.join("f.txt"), "1").unwrap();
+    run(&origin, &["add", "."]);
+    dated(&origin, "init", n);
+    let repo = root.join("clone");
+    run(root, &["clone", "-q", origin.to_str().unwrap(), "clone"]);
+    for i in 0..more {
+        run(&repo, &["checkout", "-q", "-b", &format!("b{i}"), "main"]);
+        dated(&repo, &format!("b{i}"), n);
+    }
+    run(&repo, &["checkout", "-q", "main"]);
+    repo
+}
+
+/// The git calls one check of `repo` and the graph load after it make.
+#[cfg(unix)]
+fn calls_of(
+    root: &Path,
+    repo: &Path,
+    look: Look,
+    graph: &mut Option<crate::repo_graph::RepoGraph>,
+) -> Vec<String> {
+    calls::take(repo);
+    let (status, _) = check_repo_detailed(root, repo, look);
+    assert_eq!(status.error, None);
+    let plain = check_plainly(root, repo);
+    assert_eq!(status, plain, "a kept answer went stale");
+    let loaded = crate::repo_graph::RepoGraph::load(repo, graph.as_ref(), 300).unwrap();
+    let made = calls::take(repo);
+    if let Some(g) = loaded {
+        *graph = Some(g);
+    }
+    made
+}
+
+/// The status with everything asked of git again, from a copy no check has
+/// seen. Its calls count under another path.
+#[cfg(unix)]
+fn check_plainly(root: &Path, repo: &Path) -> RepoStatus {
+    let again = root.join("again");
+    let _ = std::fs::remove_file(&again);
+    std::os::unix::fs::symlink(repo, &again).unwrap();
+    Seen::forget(&again);
+    crate::repo_refs::forget(repo);
+    let mut status = check_repo(root, &again, false);
+    status.name = repo_name(root, repo);
+    status.path = repo.to_path_buf();
+    status
+}
+
+/// What a check costs, counted in git calls: every one is a process start.
+#[cfg(unix)]
+#[test]
+fn a_check_takes_few_git_calls() {
+    let root = temp_root("call-count");
+    let mut n = 0;
+    let repo = cloned(&root, 5, &mut n);
+    let mut graph = None;
+    let first = calls_of(&root, &repo, Look::Local, &mut graph);
+    assert!(first.len() <= 8, "first look: {first:#?}");
+    assert_eq!(graph.as_ref().unwrap().commits.len(), 6);
+
+    // Nothing moved after a fetch: the fetch, the status and the refs.
+    let fetched = calls_of(&root, &repo, Look::Fetch, &mut graph);
+    assert_eq!(fetched.len(), 3, "fetch: {fetched:#?}");
+
+    // A file saved.
+    std::fs::write(repo.join("f.txt"), "2").unwrap();
+    let saved = calls_of(&root, &repo, Look::Local, &mut graph);
+    assert_eq!(saved.len(), 2, "file saved: {saved:#?}");
+
+    // A commit: those two, and the log of what is new.
+    run(&repo, &["add", "."]);
+    dated(&repo, "two", &mut n);
+    let committed = calls_of(&root, &repo, Look::Local, &mut graph);
+    assert_eq!(committed.len(), 3, "commit: {committed:#?}");
+    let g = graph.as_ref().unwrap();
+    assert_eq!(g.commits[0].subject, "two");
+    assert_eq!(g.info.unpushed.len(), 1);
+
+    // On a branch of its own, whether it is merged too. Changing to it asks
+    // what is unpushed of both.
+    run(&repo, &["checkout", "-q", "-b", "side"]);
+    dated(&repo, "three", &mut n);
+    let side = calls_of(&root, &repo, Look::Local, &mut graph);
+    assert!(side.len() <= 6, "new branch: {side:#?}");
+    dated(&repo, "four", &mut n);
+    let side = calls_of(&root, &repo, Look::Local, &mut graph);
+    assert_eq!(side.len(), 4, "commit on a branch: {side:#?}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A commit in one worktree costs the others a look at the refs, which they
+/// share, and none at their files.
+#[cfg(unix)]
+#[test]
+fn a_commit_in_one_worktree_leaves_the_others_files() {
+    let root = temp_root("worktree-calls");
+    let mut n = 0;
+    let repo = cloned(&root, 0, &mut n);
+    let trees: Vec<PathBuf> = (0..3).map(|i| root.join(format!("wt{i}"))).collect();
+    for (i, wt) in trees.iter().enumerate() {
+        let branch = format!("w{i}");
+        run(
+            &repo,
+            &["worktree", "add", "-q", "-b", &branch, wt.to_str().unwrap()],
+        );
+    }
+    let all = || std::iter::once(&repo).chain(&trees);
+    // Twice: the second look knows the upstream has stayed.
+    for _ in 0..2 {
+        for r in all() {
+            check_repo(&root, r, false);
+        }
+    }
+    dated(&trees[0], "work", &mut n);
+    for r in all() {
+        calls::take(r);
+    }
+    let mut statuses = 0;
+    for r in all() {
+        let (status, _) = check_repo_detailed(&root, r, Look::Refs);
+        let made = calls::take(r);
+        assert_eq!(status, check_plainly(&root, r));
+        statuses += made.iter().filter(|c| c.starts_with("status")).count();
+    }
+    // Only the one committed in, though a shared ref was all that moved.
+    assert_eq!(statuses, 1);
+
+    // Its upstream moving changes what a worktree is behind by.
+    let id = output(&trees[0], &["rev-parse", "HEAD"]);
+    run(
+        &repo,
+        &["update-ref", "refs/remotes/origin/main", id.trim()],
+    );
+    for _ in 0..3 {
+        let (status, _) = check_repo_detailed(&root, &repo, Look::Refs);
+        assert_eq!((status.ahead, status.behind), (0, 1));
+        assert_eq!(status, check_plainly(&root, &repo));
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Routes come from the files a worktree keeps, and match what git says.
+#[test]
+fn names_a_worktrees_git_dirs_without_git() {
+    let root = temp_root("named-dirs");
+    let repo = root.join("r");
+    init_repo(&repo);
+    let wt = root.join("wt");
+    run(&repo, &["worktree", "add", "-q", wt.to_str().unwrap()]);
+    calls::take(&wt);
+    let named = named_git_dirs(&wt).unwrap();
+    assert!(calls::take(&wt).is_empty());
+    assert_eq!(Some(named), git_dirs(&wt));
+    std::fs::write(wt.join(".git"), "gitdir: /nonexistent/gitstat\n").unwrap();
+    assert_eq!(named_git_dirs(&wt), None);
+    let _ = std::fs::remove_dir_all(&root);
 }

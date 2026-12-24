@@ -3,8 +3,9 @@
 //! unpulled, which the graph colours.
 
 use crate::git;
-use crate::history::{Ref, Refs};
-use std::collections::HashSet;
+use crate::history::{Commit, Ref};
+use crate::repo_refs::{self, RefRead};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// The most unpushed or unpulled commits marked. Past this the colour stops,
@@ -59,118 +60,167 @@ pub struct Info {
     pub web: Option<String>,
 }
 
-impl Info {
-    /// The HEADs of worktrees other than the current one: history to walk
-    /// that `--all` may not reach (a detached worktree).
-    pub fn worktree_tips(&self, head: Option<&str>) -> Vec<String> {
-        self.worktrees
-            .iter()
-            .filter_map(|w| w.head.clone())
-            .filter(|h| Some(h.as_str()) != head)
-            .collect()
-    }
+/// The HEADs of worktrees other than the current one: history to walk
+/// that `--all` may not reach (a detached worktree).
+pub fn worktree_tips(worktrees: &[Worktree], head: Option<&str>) -> Vec<String> {
+    worktrees
+        .iter()
+        .filter_map(|w| w.head.clone())
+        .filter(|h| Some(h.as_str()) != head)
+        .collect()
 }
 
 /// What `read` depends on that can change while no ref moves: the
-/// worktrees (added, removed, or a detached one committed to), where
-/// `origin/HEAD` points, and the config, which holds the origin's address
-/// and each branch's upstream. Cheap to read, so a check can tell whether `Info`
-/// is still good.
+/// worktrees (added, removed, or a detached one committed to), and the
+/// config, which holds the origin's address and each branch's upstream.
+/// Cheap to read, so a check can tell whether `Info` is still good.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Setup {
-    worktrees: Option<String>,
-    origin_head: Option<String>,
+    pub worktrees: Vec<Worktree>,
+    /// The files `worktrees` was read from (see [`worktree_files`]).
+    files: Option<Vec<String>>,
     config: Option<crate::repo_config::Stamp>,
 }
 
-pub fn setup(repo: &Path) -> Setup {
+/// Asks git about the worktrees only when one came, went, switched branch,
+/// or was locked since `prev`: their commits are in `refs`.
+pub fn setup(repo: &Path, refs: &RefRead, prev: Option<&Setup>) -> Setup {
+    let files = git::quick_git_dirs(repo).and_then(|(_, common)| worktree_files(&common));
+    let config = crate::repo_config::stamp(repo);
+    let same = prev.filter(|p| files.is_some() && p.files == files && p.config == config);
+    let worktrees = match (same, &files) {
+        (Some(prev), _) => prev
+            .worktrees
+            .iter()
+            .map(|w| at_its_branch(w, refs))
+            .collect(),
+        // Only the main folder, which has nothing git would add.
+        (None, Some(files)) if files.len() == 1 && repo.join(".git").is_dir() => vec![Worktree {
+            path: repo.to_path_buf(),
+            head: refs.refs.head.clone(),
+            branch: refs.refs.head_branch.clone(),
+            ..Default::default()
+        }],
+        _ => text(repo, &["worktree", "list", "--porcelain"])
+            .map(|t| parse_worktrees(&t))
+            .unwrap_or_default(),
+    };
     Setup {
-        worktrees: text(repo, &["worktree", "list", "--porcelain"]),
-        origin_head: text(repo, &["symbolic-ref", "-q", "refs/remotes/origin/HEAD"]),
-        config: crate::repo_config::stamp(repo),
+        worktrees,
+        files,
+        config,
     }
 }
 
-pub fn read(repo: &Path, refs: &Refs, setup: &Setup) -> Result<Info, String> {
-    let checkout = match (&refs.head_branch, &refs.head) {
+/// `w` with the commit its branch is at now.
+fn at_its_branch(w: &Worktree, refs: &RefRead) -> Worktree {
+    let head = match &w.branch {
+        Some(b) => refs
+            .tip(&format!("refs/heads/{b}"))
+            .or_else(|| refs.tip(b))
+            .map(str::to_string),
+        None => w.head.clone(),
+    };
+    Worktree { head, ..w.clone() }
+}
+
+/// What `git worktree list` reads besides the refs: the main folder's HEAD,
+/// then each linked one's name, HEAD, place, lock, and whether it is still
+/// there. `None` for a reftable repo, which keeps HEAD elsewhere.
+fn worktree_files(common_dir: &Path) -> Option<Vec<String>> {
+    if repo_refs::is_reftable(common_dir) {
+        return None;
+    }
+    let mut files = vec![std::fs::read_to_string(common_dir.join("HEAD")).ok()?];
+    let dir = common_dir.join("worktrees");
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(files),
+        Err(_) => return None,
+    };
+    let mut linked: Vec<String> = entries
+        .flatten()
+        .map(|entry| {
+            let dir = entry.path();
+            let read = |name| std::fs::read_to_string(dir.join(name)).ok();
+            let place = read("gitdir").unwrap_or_default();
+            let there = dir.join(place.trim_end()).exists();
+            let (head, lock) = (read("HEAD"), read("locked"));
+            format!("{:?}", (entry.file_name(), head, place, lock, there))
+        })
+        .collect();
+    linked.sort_unstable();
+    files.append(&mut linked);
+    Some(files)
+}
+
+/// The last load, to take over what can't have changed since.
+pub struct Before<'a> {
+    pub info: &'a Info,
+    pub refs: &'a RefRead,
+    pub setup: &'a Setup,
+    /// The commits new since then, when no others went.
+    pub added: Option<&'a [Commit]>,
+}
+
+/// `commits` are the newest ones, already read.
+pub fn read(
+    repo: &Path,
+    refs: &RefRead,
+    setup: &Setup,
+    commits: &[Commit],
+    before: Option<&Before>,
+) -> Info {
+    let (head, head_branch) = (&refs.refs.head, &refs.refs.head_branch);
+    let checkout = match (head_branch, head) {
         (Some(branch), Some(_)) => Checkout::Branch(branch.clone()),
         (Some(branch), None) => Checkout::Unborn(branch.clone()),
         (None, Some(id)) => Checkout::Detached(id[..id.len().min(7)].to_string()),
         (None, None) => Checkout::Detached(String::new()),
     };
 
-    let worktrees = setup
-        .worktrees
-        .as_deref()
-        .map(parse_worktrees)
-        .unwrap_or_default();
-
-    let all: Vec<&Ref> = refs.all().collect();
+    let all: Vec<&Ref> = refs.refs.all().collect();
     let local_branches = all.iter().filter(|r| matches!(r, Ref::Local(_))).count();
     let remote_branches = all.iter().filter(|r| matches!(r, Ref::Remote(_))).count();
 
-    let default_branch = default_branch(setup, refs);
-    let default_tip = default_branch.as_ref().and_then(|name| {
-        let r = if refs.tip(&Ref::Remote(name.clone())).is_some() {
-            Ref::Remote(name.clone())
-        } else {
-            Ref::Local(name.clone())
-        };
-        refs.tip(&r).map(str::to_string)
+    let default_branch = refs.default.as_deref().map(|d| {
+        d.strip_prefix("refs/remotes/")
+            .or_else(|| d.strip_prefix("refs/heads/"))
+            .unwrap_or(d)
+            .to_string()
     });
-    let last_merge = default_tip.as_deref().and_then(|tip| last_merge(repo, tip));
-    let branches = branches(repo, default_tip.as_deref(), default_branch.as_deref());
+    let default_tip = refs
+        .default
+        .as_deref()
+        .and_then(|d| refs.tip(d))
+        .map(str::to_string);
+    let last_merge = default_tip
+        .as_deref()
+        .and_then(|tip| last_merge(repo, tip, commits, before));
 
-    let (unpushed, unpulled) = if refs.head.is_some() {
-        sync_sets(repo, remote_branches > 0)
-    } else {
-        Default::default()
+    let (unpushed, unpulled) = match head {
+        Some(head) => sync_sets(repo, head, refs, before),
+        None => Default::default(),
     };
 
-    let web = origin_web(repo);
+    let web = match before {
+        Some(b) if b.setup.config.is_some() && b.setup.config == setup.config => b.info.web.clone(),
+        _ => origin_web(repo),
+    };
 
-    Ok(Info {
+    Info {
         web,
         checkout,
-        worktrees,
+        worktrees: setup.worktrees.clone(),
         local_branches,
         remote_branches,
         default_branch,
         default_tip,
         last_merge,
-        branches,
+        branches: refs.branches.clone(),
         unpushed,
         unpulled,
-    })
-}
-
-/// The repo's branches by name, with which are merged into `tip` (the
-/// default branch's commit). Two read-only `for-each-ref` calls.
-fn branches(repo: &Path, tip: Option<&str>, default: Option<&str>) -> Vec<Branch> {
-    const FORMAT: &str = "--format=%(refname)%1f%(committerdate:unix)";
-    let Some(all) = text(
-        repo,
-        &["for-each-ref", FORMAT, "refs/heads", "refs/remotes"],
-    ) else {
-        return Vec::new();
-    };
-    let merged = tip
-        .filter(|t| t.bytes().all(|b| b.is_ascii_hexdigit()))
-        .and_then(|t| {
-            let arg = format!("--merged={t}");
-            text(
-                repo,
-                &[
-                    "for-each-ref",
-                    "--format=%(refname)",
-                    &arg,
-                    "refs/heads",
-                    "refs/remotes",
-                ],
-            )
-        })
-        .unwrap_or_default();
-    parse_branches(&all, &merged, default)
+    }
 }
 
 /// `all` is `refname\x1ftime` lines, `merged` the merged refnames. The
@@ -223,42 +273,10 @@ pub struct SortFacts {
     pub trunk: Option<String>,
 }
 
-/// Three read-only git calls: every branch with its commit time, the ones
-/// merged into the default branch, and HEAD's newest reflog entry.
-pub fn sort_facts(repo: &Path) -> SortFacts {
-    const FORMAT: &str = "--format=%(refname)%1f%(committerdate:unix)";
-    let all = text(
-        repo,
-        &["for-each-ref", FORMAT, "refs/heads", "refs/remotes"],
-    )
-    .unwrap_or_default();
-    let origin_head = text(repo, &["symbolic-ref", "-q", "refs/remotes/origin/HEAD"]);
-    let refnames: Vec<&str> = all.lines().filter_map(|l| l.split('\x1f').next()).collect();
-    let default = default_ref(origin_head.as_deref(), &refnames);
-    let merged = default
-        .as_deref()
-        .and_then(|d| {
-            let arg = format!("--merged={d}");
-            text(
-                repo,
-                &[
-                    "for-each-ref",
-                    "--format=%(refname)",
-                    &arg,
-                    "refs/heads",
-                    "refs/remotes",
-                ],
-            )
-        })
-        .unwrap_or_default();
-    let short = default.as_deref().map(|d| {
-        d.strip_prefix("refs/remotes/")
-            .or_else(|| d.strip_prefix("refs/heads/"))
-            .unwrap_or(d)
-            .to_string()
-    });
-    let branches = parse_branches(&all, &merged, short.as_deref());
-    let trunk = default
+/// From the refs a check has read, and HEAD's log.
+pub fn sort_facts(repo: &Path, refs: &RefRead) -> SortFacts {
+    let trunk = refs
+        .default
         .as_deref()
         .map(|d| match d.strip_prefix("refs/remotes/") {
             Some(remote) => remote
@@ -267,39 +285,36 @@ pub fn sort_facts(repo: &Path) -> SortFacts {
                 .to_string(),
             None => d.strip_prefix("refs/heads/").unwrap_or(d).to_string(),
         });
-    let last_worked = text(
-        repo,
-        &[
-            "log",
-            "-g",
-            "-1",
-            "--date=unix",
-            "--format=%gd",
-            "HEAD",
-            "--",
-        ],
-    )
-    .and_then(|t| reflog_time(&t))
-    .unwrap_or(0);
     SortFacts {
-        last_commit: all
-            .lines()
-            .filter_map(|l| l.split('\x1f').nth(1)?.trim().parse().ok())
-            .max()
-            .unwrap_or(0),
-        last_worked,
-        unmerged: branches
-            .into_iter()
+        last_commit: refs.last_commit(),
+        last_worked: repo_refs::last_worked(repo, refs),
+        unmerged: refs
+            .branches
+            .iter()
             .filter(|b| !b.merged)
-            .map(|b| b.name)
+            .map(|b| b.name.clone())
             .collect(),
         trunk,
     }
 }
 
+/// When HEAD last moved, asked of git; 0 when unknown.
+pub(crate) fn git_last_worked(repo: &Path) -> i64 {
+    let args = [
+        "log",
+        "-g",
+        "-1",
+        "--date=unix",
+        "--format=%gd",
+        "HEAD",
+        "--",
+    ];
+    text(repo, &args).and_then(|t| reflog_time(&t)).unwrap_or(0)
+}
+
 /// The default branch's full refname: what `origin/HEAD` points at, else
 /// the first of the usual names among `refnames`.
-fn default_ref(origin_head: Option<&str>, refnames: &[&str]) -> Option<String> {
+pub(crate) fn default_ref(origin_head: Option<&str>, refnames: &[&str]) -> Option<String> {
     // origin/HEAD can dangle (the default branch renamed on GitHub): use
     // it only when its target exists.
     if let Some(r) = origin_head
@@ -332,30 +347,35 @@ fn text(repo: &Path, args: &[&str]) -> Option<String> {
         .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// `origin/HEAD`'s branch, else the first of the usual names that exists.
-fn default_branch(setup: &Setup, refs: &Refs) -> Option<String> {
-    // Only when its target exists: origin/HEAD can dangle.
-    if let Some(name) = setup
-        .origin_head
-        .as_deref()
-        .and_then(|t| t.trim().strip_prefix("refs/remotes/").map(str::to_string))
-        .filter(|name| refs.tip(&Ref::Remote(name.clone())).is_some())
-    {
-        return Some(name);
+/// The newest merge down the default branch's first parents, from the
+/// loaded commits as far as they go.
+fn last_merge(
+    repo: &Path,
+    tip: &str,
+    commits: &[Commit],
+    before: Option<&Before>,
+) -> Option<Merge> {
+    let by_id: HashMap<&str, &Commit> = commits.iter().map(|c| (c.id.as_str(), c)).collect();
+    let mut at = tip;
+    loop {
+        if let Some(b) = before.filter(|b| b.info.default_tip.as_deref() == Some(at)) {
+            return b.info.last_merge.clone();
+        }
+        let Some(c) = by_id.get(at) else {
+            return ask_last_merge(repo, at);
+        };
+        if c.is_merge() {
+            return Some(Merge {
+                id: c.id.clone(),
+                time: c.time,
+                subject: c.subject.clone(),
+            });
+        }
+        at = c.parents.first()?;
     }
-    let candidates = [
-        Ref::Remote("origin/main".into()),
-        Ref::Remote("origin/master".into()),
-        Ref::Local("main".into()),
-        Ref::Local("master".into()),
-    ];
-    candidates
-        .into_iter()
-        .find(|r| refs.tip(r).is_some())
-        .map(|r| r.name().to_string())
 }
 
-fn last_merge(repo: &Path, tip: &str) -> Option<Merge> {
+fn ask_last_merge(repo: &Path, tip: &str) -> Option<Merge> {
     let out = text(
         repo,
         &[
@@ -383,24 +403,80 @@ fn last_merge(repo: &Path, tip: &str) -> Option<Merge> {
 /// Commits on HEAD but not its upstream, and the other way round. A branch
 /// with no upstream counts what no remote branch has; in a repo with no
 /// remotes at all nothing counts as unpushed.
-fn sync_sets(repo: &Path, has_remotes: bool) -> (HashSet<String>, HashSet<String>) {
-    let max = format!("--max-count={MAX_MARKED}");
-    if let Some(out) = text(
-        repo,
-        &["rev-list", "--left-right", &max, "HEAD...@{upstream}", "--"],
-    ) {
-        return parse_left_right(&out);
+fn sync_sets(
+    repo: &Path,
+    head: &str,
+    refs: &RefRead,
+    before: Option<&Before>,
+) -> (HashSet<String>, HashSet<String>) {
+    let upstream = refs.upstream().map(|(_, id)| id);
+    let (mut remotes, mut on_remote) = (false, false);
+    for id in refs.remote_tips() {
+        remotes = true;
+        on_remote |= id == head;
     }
-    if !has_remotes {
+    let nothing = match upstream {
+        Some(up) => up == head,
+        None => !remotes || on_remote,
+    };
+    if nothing {
         return Default::default();
     }
-    let unpushed = text(
-        repo,
-        &["rev-list", &max, "HEAD", "--not", "--remotes", "--"],
-    )
-    .map(|t| t.lines().map(str::to_string).collect())
-    .unwrap_or_default();
+    if let Some(sets) = before.and_then(|b| grown_sets(head, upstream, refs, b)) {
+        return sets;
+    }
+    let max = format!("--max-count={MAX_MARKED}");
+    if let Some(up) = upstream {
+        let range = format!("{head}...{up}");
+        return text(repo, &["rev-list", "--left-right", &max, &range, "--"])
+            .map(|out| parse_left_right(&out))
+            .unwrap_or_default();
+    }
+    let unpushed = text(repo, &["rev-list", &max, head, "--not", "--remotes", "--"])
+        .map(|t| t.lines().map(str::to_string).collect())
+        .unwrap_or_default();
     (unpushed, HashSet::new())
+}
+
+/// The sets of the last load with HEAD's new commits put in, when that is
+/// all that happened: what it is compared with stayed, and HEAD only went
+/// forward.
+fn grown_sets(
+    head: &str,
+    upstream: Option<&str>,
+    refs: &RefRead,
+    before: &Before,
+) -> Option<(HashSet<String>, HashSet<String>)> {
+    let old_head = before.refs.refs.head.as_deref()?;
+    let same_base = before.refs.upstream().map(|(_, id)| id) == upstream
+        && (upstream.is_some() || before.refs.remote_tips().eq(refs.remote_tips()));
+    if !same_base {
+        return None;
+    }
+    let Info {
+        unpushed, unpulled, ..
+    } = before.info;
+    let added: HashMap<&str, &Commit> = before
+        .added
+        .unwrap_or_default()
+        .iter()
+        .map(|c| (c.id.as_str(), c))
+        .collect();
+    let mut sets = (unpushed.clone(), unpulled.clone());
+    let mut stack = vec![head];
+    let mut met = false;
+    while let Some(id) = stack.pop() {
+        if id == old_head {
+            met = true;
+        } else if !unpushed.contains(id) {
+            // Neither new nor already counted: HEAD went somewhere else.
+            let commit = added.get(id)?;
+            if sets.0.insert(id.to_string()) {
+                stack.extend(commit.parents.iter().map(String::as_str));
+            }
+        }
+    }
+    (met && sets.0.len() + sets.1.len() < MAX_MARKED).then_some(sets)
 }
 
 /// The GitHub page of `repo`'s `origin`, read without changing anything.
@@ -476,7 +552,14 @@ fn parse_worktrees(out: &str) -> Vec<Worktree> {
 mod tests {
     use super::*;
     use crate::history::tests::{commit, run, temp_repo};
-    use crate::history::{self};
+    use crate::history::{self, Refs};
+
+    fn read_new(dir: &Path) -> (Refs, Info) {
+        let refs = RefRead::whole(dir).unwrap();
+        let commits = history::first_page(dir, &[], 100).unwrap().commits;
+        let info = read(dir, &refs, &setup(dir, &refs, None), &commits, None);
+        (refs.refs, info)
+    }
 
     #[test]
     fn parses_worktree_list() {
@@ -562,8 +645,7 @@ mod tests {
             ],
         );
 
-        let refs = history::refs(&dir).unwrap();
-        let info = read(&dir, &refs, &setup(&dir)).unwrap();
+        let (refs, info) = read_new(&dir);
         assert_eq!(info.checkout, Checkout::Branch("main".into()));
         assert_eq!(info.worktrees.len(), 2);
         assert_eq!(info.local_branches, 1);
@@ -581,7 +663,7 @@ mod tests {
         assert_eq!(info.unpushed.len(), 1);
         assert!(info.unpushed.contains(refs.head.as_deref().unwrap()));
         assert!(info.unpulled.is_empty());
-        let tips = info.worktree_tips(refs.head.as_deref());
+        let tips = worktree_tips(&info.worktrees, refs.head.as_deref());
         assert_eq!(tips.len(), 1);
 
         for d in [&remote, &dir, &wt] {
@@ -627,7 +709,7 @@ mod tests {
         run(&dir, &["checkout", "-q", "-b", "wip"]);
         commit(&dir, "two", &mut n);
         run(&dir, &["checkout", "-q", "main"]);
-        let f = sort_facts(&dir);
+        let f = sort_facts(&dir, &RefRead::whole(&dir).unwrap());
         // `commit` dates commits 60 s apart from 1_700_000_000.
         assert_eq!(f.last_commit, 1_700_000_120);
         assert_eq!(f.unmerged, ["wip"]);
@@ -695,16 +777,14 @@ mod tests {
     #[test]
     fn repo_without_remote_or_commits() {
         let dir = temp_repo("info-bare");
-        let refs = history::refs(&dir).unwrap();
-        let info = read(&dir, &refs, &setup(&dir)).unwrap();
+        let (_, info) = read_new(&dir);
         assert_eq!(info.checkout, Checkout::Unborn("main".into()));
         assert_eq!(info.default_branch, None);
         assert!(info.unpushed.is_empty());
 
         let mut n = 0;
         commit(&dir, "one", &mut n);
-        let refs = history::refs(&dir).unwrap();
-        let info = read(&dir, &refs, &setup(&dir)).unwrap();
+        let (refs, info) = read_new(&dir);
         assert_eq!(info.default_branch.as_deref(), Some("main"));
         assert_eq!(info.default_tip, refs.head);
         // No remote: nothing is "unpushed".

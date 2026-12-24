@@ -495,6 +495,10 @@ fn on_update(slot: usize, update: Update, cx: &mut App) -> (bool, bool) {
             state.update(cx, |s, _| s.set_sweeping(slot, true));
             (true, false)
         }
+        Update::LocalDone => {
+            state.update(cx, |s, _| s.looked_at(slot));
+            (true, false)
+        }
         Update::SweepDone => state.update(cx, |s, _| {
             s.set_sweeping(slot, false);
             s.last_checked = Some(local_time());
@@ -519,7 +523,11 @@ fn update_outputs(sync_icons: bool, cx: &mut App) {
     cx.update_global::<Shared, _>(|shared, cx| {
         let s = state.read(cx);
         let problem = s.problem();
-        let note = s.badge_note();
+        let note = if s.provisional {
+            Some("checking…".to_string())
+        } else {
+            s.badge_note()
+        };
         shared.tray.update(
             &TraySnapshot {
                 statuses: &s.statuses,
@@ -531,7 +539,7 @@ fn update_outputs(sync_icons: bool, cx: &mut App) {
             s.badge(),
             note.as_deref(),
         );
-        if sync_icons && s.has_result && !s.config_held {
+        if sync_icons && s.fetched() && !s.config_held {
             let config = &s.config;
             shared.icons.sync(
                 s.statuses.clone(),
@@ -880,7 +888,7 @@ fn apply_config(old: &Config, new: Config, cx: &mut App) {
     // matters only while they are on.
     let icons_changed = new.folder_icons != old.folder_icons
         || (new.folder_icons && new.folder_icon_mode != old.folder_icon_mode);
-    let sync_icons = icons_changed && (s.has_result || !new.folder_icons) && !s.config_held;
+    let sync_icons = icons_changed && (s.fetched() || !new.folder_icons) && !s.config_held;
     let statuses = s.statuses.clone();
     let shared = cx.global::<Shared>();
     if sync_icons {
