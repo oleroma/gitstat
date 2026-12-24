@@ -288,7 +288,7 @@ fn hold_results(batch: Vec<Input>, cx: &mut App) -> Vec<Input> {
     let (results, rest) = batch.into_iter().partition(|input| {
         matches!(
             input,
-            Input::Monitor(..) | Input::FolderSkips(_) | Input::Github(_)
+            Input::Monitor(..) | Input::FolderSkips(_) | Input::Github(_) | Input::Fleet(..)
         )
     });
     held.extend::<Vec<Input>>(results);
@@ -727,6 +727,12 @@ fn on_action(action: TrayAction, cx: &mut App) -> bool {
                 }
                 _ => crate::repo_menu::run(action, &target, cx),
             }
+        }
+        TrayAction::Pick(pick) => {
+            if pick.leaves() {
+                panel::close(cx);
+            }
+            crate::repo_menu::pick(pick, cx);
         }
         TrayAction::EditConfig => {
             let file = cx.global::<Ui>().state.read(cx).config_file.clone();

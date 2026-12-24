@@ -398,6 +398,30 @@ impl Timelines {
                     .into_any_element(),
             );
         }
+        lines.extend(
+            c.session
+                .as_ref()
+                .map(|url| session_link(url, &c.id, colors)),
+        );
         Some(lines)
     }
+}
+
+/// Opens the page of the agent's session a commit was made in.
+fn session_link(url: &str, commit: &str, colors: &Colors) -> AnyElement {
+    let url = url.to_string();
+    div()
+        .flex()
+        .child(
+            div()
+                .id(gpui::ElementId::Name(format!("session-{commit}").into()))
+                .text_color(colors.trunk)
+                .cursor_pointer()
+                .hover(|d| d.underline())
+                // The row under it doesn't close on a click here.
+                .occlude()
+                .on_click(move |_, _, cx| cx.open_url(&url))
+                .child("Open session ↗"),
+        )
+        .into_any_element()
 }

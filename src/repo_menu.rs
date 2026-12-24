@@ -1,6 +1,6 @@
 //! The menu a right-click on a repo opens, in the panel and the big
 //! window: open it somewhere, copy its branch or path, fetch it now, or hide
-//! it. Nothing here changes the repo.
+//! it. A row in flight and the day have one too. Nothing here changes the repo.
 //!
 //! The menu runs on a thread of its own, like `error_box`: its modal loop
 //! would otherwise run inside GPUI's event handling, whose window callbacks
@@ -37,6 +37,8 @@ pub struct Target {
     pub path: PathBuf,
     pub name: String,
     pub branch: Option<String>,
+    /// The page of the agent's session that made what is checked out.
+    pub session: Option<String>,
     /// Only on GitHub: just its page, and hiding it.
     pub remote_only: bool,
     /// Pinned to the floating view, and whether there is one to pin to
@@ -51,6 +53,7 @@ pub enum RepoAction {
     Terminal,
     Editor,
     GitHub,
+    Session,
     CopyBranch,
     CopyPath,
     Fetch,
@@ -65,10 +68,42 @@ impl RepoAction {
     pub fn leaves(self) -> bool {
         matches!(
             self,
-            Self::OpenFolder | Self::Terminal | Self::Editor | Self::GitHub
+            Self::OpenFolder | Self::Terminal | Self::Editor | Self::GitHub | Self::Session
         )
     }
 }
+
+/// A pick that needs no repo's own menu: from a row in flight, or the day's.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Pick {
+    /// A page the row was given: a pull request's, a job's or a session's.
+    Open(String),
+    Folder(PathBuf),
+    Copy(String),
+    /// What was done since then, Unix seconds, as Markdown.
+    CopyWork(i64),
+    /// An in flight row (its id) aside until it changes, or back.
+    SetAside(String, bool),
+}
+
+impl Pick {
+    pub fn leaves(&self) -> bool {
+        matches!(self, Self::Open(_) | Self::Folder(_))
+    }
+}
+
+/// Whether a pick opens something elsewhere, so the focus isn't given back.
+fn leaves(action: &TrayAction) -> bool {
+    match action {
+        TrayAction::RepoMenu(action, _) => action.leaves(),
+        TrayAction::Pick(pick) => pick.leaves(),
+        _ => false,
+    }
+}
+
+/// A menu's items, top to bottom: what a pick does and its text, `None` for
+/// a separator.
+pub type Items = Vec<Option<(TrayAction, String)>>;
 
 /// The menu's items for `target`: an action and its text, `None` for a
 /// separator.
@@ -82,8 +117,16 @@ fn items(target: &Target) -> Vec<Option<(RepoAction, String)>> {
             item(Pin, "Pin to the floating view")
         }
     };
+    let session = || {
+        target
+            .session
+            .as_ref()
+            .map(|_| item(Session, "Open session"))
+    };
     if target.remote_only {
-        let mut items = vec![item(GitHub, "Open on GitHub"), None];
+        let mut items = vec![item(GitHub, "Open on GitHub")];
+        items.extend(session());
+        items.push(None);
         if target.float {
             items.push(pin());
         }
@@ -98,6 +141,7 @@ fn items(target: &Target) -> Vec<Option<(RepoAction, String)>> {
         items.push(item(Editor, "Open in VS Code"));
     }
     items.push(item(GitHub, "Open on GitHub"));
+    items.extend(session());
     items.push(None);
     if let Some(branch) = &target.branch {
         items.push(Some((CopyBranch, format!("Copy branch name ({branch})"))));
@@ -124,15 +168,27 @@ pub fn show_from(status: &RepoStatus, return_to: Option<isize>, cx: &mut App) {
     let Some(ui) = cx.try_global::<Ui>() else {
         return;
     };
-    let input = ui.input.clone();
     let state = ui.state.read(cx);
     let target = Target {
         path: status.path.clone(),
         name: status.name.clone(),
         branch: status.branch.clone(),
+        session: ui.timelines.read(cx).session(&status.path),
         remote_only: status.remote_only,
         pinned: state.pinned(status),
         float: state.config.overlay.enabled,
+    };
+    let of = |item: Option<(RepoAction, String)>| {
+        item.map(|(a, text)| (TrayAction::RepoMenu(a, target.clone()), text))
+    };
+    popup(items(&target).into_iter().map(of).collect(), return_to, cx);
+}
+
+/// Shows a menu of `items` at the mouse; the pick comes back to the app as
+/// an action. `return_to` as for [`show_from`].
+pub fn popup(items: Items, return_to: Option<isize>, cx: &App) {
+    let Some(input) = cx.try_global::<Ui>().map(|ui| ui.input.clone()) else {
+        return;
     };
     if OPEN.swap(true, Ordering::SeqCst) {
         return;
@@ -140,10 +196,11 @@ pub fn show_from(status: &RepoStatus, return_to: Option<isize>, cx: &mut App) {
     let spawned = std::thread::Builder::new()
         .name("gitstat-repo-menu".into())
         .spawn(move || {
-            let picked = unsafe { track(&items(&target)) };
+            let picked = unsafe { track(&items) };
             OPEN.store(false, Ordering::SeqCst);
-            let leaves = picked.is_some_and(RepoAction::leaves);
-            if !leaves && let Some(hwnd) = return_to {
+            if !picked.as_ref().is_some_and(leaves)
+                && let Some(hwnd) = return_to
+            {
                 let hwnd = hwnd as _;
                 unsafe {
                     if IsWindow(hwnd) != 0 {
@@ -152,7 +209,7 @@ pub fn show_from(status: &RepoStatus, return_to: Option<isize>, cx: &mut App) {
                 }
             }
             if let Some(action) = picked {
-                let _ = input.unbounded_send(Input::Action(TrayAction::RepoMenu(action, target)));
+                let _ = input.unbounded_send(Input::Action(action));
             }
         });
     if spawned.is_err() {
@@ -161,7 +218,7 @@ pub fn show_from(status: &RepoStatus, return_to: Option<isize>, cx: &mut App) {
 }
 
 /// Runs the menu on this thread and returns the pick.
-unsafe fn track(items: &[Option<(RepoAction, String)>]) -> Option<RepoAction> {
+unsafe fn track(items: &[Option<(TrayAction, String)>]) -> Option<TrayAction> {
     unsafe {
         let mut at = POINT { x: 0, y: 0 };
         GetCursorPos(&mut at);
@@ -218,7 +275,7 @@ unsafe fn track(items: &[Option<(RepoAction, String)>]) -> Option<RepoAction> {
         DestroyMenu(menu);
         DestroyWindow(owner);
         let index = usize::try_from(picked).ok()?.checked_sub(1)?;
-        items.get(index)?.as_ref().map(|(action, _)| *action)
+        items.get(index)?.as_ref().map(|(action, _)| action.clone())
     }
 }
 
@@ -280,6 +337,11 @@ pub fn run(action: RepoAction, target: &Target, cx: &mut App) {
             }
         }
         RepoAction::GitHub => open_github(path, cx),
+        RepoAction::Session => {
+            if let Some(session) = &target.session {
+                cx.open_url(session);
+            }
+        }
         RepoAction::CopyBranch => {
             if let Some(branch) = &target.branch {
                 cx.write_to_clipboard(ClipboardItem::new_string(branch.clone()));
@@ -289,6 +351,25 @@ pub fn run(action: RepoAction, target: &Target, cx: &mut App) {
             cx.write_to_clipboard(ClipboardItem::new_string(path.display().to_string()));
         }
         RepoAction::Fetch | RepoAction::Hide | RepoAction::Pin | RepoAction::Unpin => {}
+    }
+}
+
+/// Does what a [`Pick`] says.
+pub fn pick(pick: Pick, cx: &mut App) {
+    let Some(ui) = cx.try_global::<Ui>() else {
+        return;
+    };
+    match pick {
+        Pick::Open(url) => cx.open_url(&url),
+        Pick::Folder(path) => cx.open_with_system(&path),
+        Pick::Copy(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
+        Pick::CopyWork(since) => {
+            let text = ui.state.read(cx).fleet.markdown(since);
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+        Pick::SetAside(id, aside) => {
+            let _ = ui.input.unbounded_send(Input::SetAside(id, aside));
+        }
     }
 }
 

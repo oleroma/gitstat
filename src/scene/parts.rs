@@ -33,6 +33,9 @@ pub enum Key {
     Subline,
     Health,
     Count(u8),
+    /// The last 24 hours' bars, and the words beside them.
+    Day,
+    DayWords,
     Settings,
     /// A section's wash: its heading's in the panel, its spine's in the
     /// big window.
@@ -62,6 +65,15 @@ pub enum What {
         colors: [Hsla; 3],
         track: Hsla,
         checking: bool,
+    },
+    /// The last 24 hours, a bar each quarter or half hour: the commits of
+    /// agents and of others.
+    Day {
+        bars: Arc<[(u32, u32)]>,
+        /// The bar you last looked during: a line goes before it.
+        look: Option<usize>,
+        /// Agents', others', a bar with none, and the line's.
+        colors: [Hsla; 4],
     },
     /// A repo's icon, `side` logical px square, or a dot in `dot` while
     /// it has none. Part way between two sizes, `ends` are those: the
@@ -252,6 +264,14 @@ fn alike(a: &What, b: &What) -> bool {
             },
         ) => ta == tb && aa == ab && la.family == lb.family,
         (What::Health { counts: ca, .. }, What::Health { counts: cb, .. }) => ca == cb,
+        (
+            What::Day {
+                bars: ba, look: la, ..
+            },
+            What::Day {
+                bars: bb, look: lb, ..
+            },
+        ) => ba == bb && la == lb,
         (What::Icon { status: sa, .. }, What::Icon { status: sb, .. }) => sa.path == sb.path,
         (What::AppIcon, What::AppIcon) => true,
         _ => false,
@@ -608,6 +628,9 @@ fn paint_part(part: &Part, window: &mut Window, cx: &mut App) {
             faded(*track),
             *checking,
         ),
+        What::Day { bars, look, colors } => {
+            paint::day(window, r, bars, *look, colors.map(faded));
+        }
         What::Icon {
             status,
             side,

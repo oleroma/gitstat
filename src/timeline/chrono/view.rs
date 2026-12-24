@@ -750,6 +750,16 @@ impl Timelines {
         cx.notify();
     }
 
+    /// Pans the ruler, gliding, until `time` is in its middle, as far as it goes.
+    pub(in crate::timeline) fn pan_to_time(&mut self, a: Axis, time: f64, cx: &mut Context<Self>) {
+        let right = self.length(a);
+        // Where it is going, not where it shows.
+        let r = self.ruler_of(a);
+        let mut to = r.at(r.spp, r.pan);
+        to.slots = r.level.map(|l| self.slots_for(a, l));
+        self.pan_by(a, right / 2.0 - to.x(right, time), cx);
+    }
+
     /// Pans the ruler by `dx` px into the past, gliding (the wheel).
     pub(in crate::timeline) fn pan_by(&mut self, a: Axis, dx: f32, cx: &mut Context<Self>) {
         self.seek_oldest = None;

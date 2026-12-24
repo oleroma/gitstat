@@ -2,7 +2,7 @@
 //! pull requests, the journal and the checks. No git call; for a branch checked out somewhere it
 //! looks at the times of two small files.
 
-use crate::clash::{Ask, Clash, Found, Live, MAX_BRANCHES};
+use crate::clash::{Ask, Clash, Found, Live, MAX_BRANCHES, Sure};
 use crate::git::RepoStatus;
 use crate::github::{Pr, PrState, unix_time};
 use crate::journal::{Place, short};
@@ -66,6 +66,103 @@ pub struct Flight {
     pub older: usize,
     /// A repo has more open pull requests than are read.
     pub more: bool,
+}
+
+/// Rows shown before the rest fold under one line, unless more need you.
+const FIRST: usize = 8;
+
+/// The list as a view shows it: the rows it starts with, and those under the line after them.
+#[derive(Debug, Default, PartialEq)]
+pub struct Listed<'a> {
+    pub first: Vec<&'a Row>,
+    pub rest: Vec<&'a Row>,
+    /// How many need you, move and are quiet, and how many are older.
+    counts: [usize; 4],
+    more: bool,
+}
+
+impl Listed<'_> {
+    pub fn is_empty(&self) -> bool {
+        self.first.is_empty() && self.rest.is_empty()
+    }
+
+    pub fn needs_you(&self) -> usize {
+        self.counts[0]
+    }
+
+    /// `In flight · 3 need you · 4 working · 2 quiet`, and that there is more when a repo has
+    /// more open pull requests than are read.
+    pub fn heading(&self) -> String {
+        let need = match self.counts[0] {
+            1 => "needs you",
+            _ => "need you",
+        };
+        let words = [need, "working", "quiet"];
+        let counts = self.counts.iter().zip(words).filter(|(n, _)| **n > 0);
+        let mut parts: Vec<String> = counts.map(|(n, w)| format!("{n} {w}")).collect();
+        if self.more {
+            parts.push("more on GitHub".into());
+        }
+        parts.insert(0, "In flight".into());
+        parts.join(" · ")
+    }
+
+    /// What the line over the rest says: `2 more · 9 older`.
+    pub fn rest_words(&self) -> String {
+        let older = self.counts[3];
+        [(self.rest.len() - older, "more"), (older, "older")]
+            .into_iter()
+            .filter(|(n, _)| *n > 0)
+            .map(|(n, words)| format!("{n} {words}"))
+            .collect::<Vec<_>>()
+            .join(" · ")
+    }
+}
+
+/// Two branches of one repo that touch the same files.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Pair<'a> {
+    pub branch: &'a str,
+    pub clash: &'a Clash,
+}
+
+impl Flight {
+    /// The rows `keep` lets through, as a view shows them.
+    pub fn listed(&self, keep: impl Fn(&Row) -> bool) -> Listed<'_> {
+        let (older, mut first): (Vec<&Row>, Vec<&Row>) = (self.rows.iter().filter(|r| keep(r)))
+            .partition(|r| r.aside || r.state == State::Older);
+        let count = |f: fn(&State) -> bool| first.iter().filter(|r| f(&r.state)).count();
+        let needs_you = count(|s| matches!(s, State::NeedsYou(_)));
+        let counts = [
+            needs_you,
+            count(|s| *s == State::Working),
+            count(|s| *s == State::Quiet),
+            older.len(),
+        ];
+        let mut rest = first.split_off(first.len().min(FIRST.max(needs_you)));
+        rest.extend(older);
+        Listed {
+            first,
+            rest,
+            counts,
+            more: self.more,
+        }
+    }
+
+    /// The pairs of `repo`'s branches that clash, or may, each once.
+    pub fn clashing(&self, repo: &Path) -> Vec<Pair<'_>> {
+        let mut pairs: Vec<Pair> = Vec::new();
+        for row in self.rows.iter().filter(|r| r.repo == repo) {
+            for clash in row.clashes.iter().filter(|c| c.sure != Sure::Clean) {
+                let known = |p: &Pair| p.branch == clash.with && p.clash.with == row.branch;
+                if !pairs.iter().any(known) {
+                    let branch = &row.branch;
+                    pairs.push(Pair { branch, clash });
+                }
+            }
+        }
+        pairs
+    }
 }
 
 /// A repo as the list needs it.
@@ -691,5 +788,105 @@ mod tests {
         for d in [repo, tree] {
             let _ = std::fs::remove_dir_all(d);
         }
+    }
+
+    fn row(id: usize, state: State, aside: bool) -> Row {
+        Row {
+            id: id.to_string(),
+            repo: "/dev/api".into(),
+            repo_name: "api".into(),
+            title: id.to_string(),
+            branch: format!("b{id}"),
+            tip: String::new(),
+            number: None,
+            url: None,
+            session: None,
+            folder: None,
+            state,
+            aside,
+            words: String::new(),
+            since: 0,
+            sign: 0,
+            commits: 0,
+            checks: None,
+            flags: Vec::new(),
+            clashes: Vec::new(),
+            behind: 0,
+        }
+    }
+
+    #[test]
+    fn folds_what_is_past_the_first_rows_but_never_what_needs_you() {
+        let flight = |n: [usize; 4]| {
+            let need = State::NeedsYou(Need::Ready);
+            let states = [need, State::Working, State::Quiet, State::Older];
+            let rows = states.into_iter().zip(n);
+            let rows = rows.flat_map(|(s, n)| (0..n).map(move |_| s));
+            Flight {
+                rows: rows.enumerate().map(|(i, s)| row(i, s, false)).collect(),
+                ..Default::default()
+            }
+        };
+        let said = |n| {
+            let f = flight(n);
+            let l = f.listed(|_| true);
+            assert_eq!(l.first.len() + l.rest.len(), f.rows.len());
+            (l.first.len(), l.heading(), l.rest_words())
+        };
+        let of = |first, heading: &str, rest: &str| (first, heading.into(), rest.into());
+        assert_eq!(said([0; 4]), of(0, "In flight", ""));
+        assert_eq!(
+            said([1, 2, 0, 0]),
+            of(3, "In flight · 1 needs you · 2 working", "")
+        );
+        let busy = "In flight · 3 need you · 4 working · 3 quiet";
+        assert_eq!(said([3, 4, 3, 9]), of(8, busy, "2 more · 9 older"));
+        assert_eq!(said([12, 1, 0, 0]).0, 12);
+        assert_eq!(said([0, 0, 0, 2]), of(0, "In flight", "2 older"));
+        assert!(flight([1, 1, 1, 1]).listed(|_| false).is_empty());
+    }
+
+    #[test]
+    fn set_aside_counts_as_older() {
+        let flight = Flight {
+            rows: vec![
+                row(0, State::Working, false),
+                row(1, State::NeedsYou(Need::Ready), true),
+            ],
+            more: true,
+            ..Default::default()
+        };
+        let l = flight.listed(|_| true);
+        assert_eq!((l.first.len(), l.needs_you()), (1, 0));
+        assert_eq!(l.heading(), "In flight · 1 working · more on GitHub");
+        assert_eq!(l.rest_words(), "1 older");
+    }
+
+    #[test]
+    fn a_clash_is_listed_once_from_either_side() {
+        let clash = |with: &str, sure| Clash {
+            with: with.into(),
+            files: vec!["a".into()],
+            sure,
+        };
+        let mut rows = vec![
+            row(1, State::Working, false),
+            row(2, State::Working, false),
+            row(3, State::Working, false),
+        ];
+        rows[0].clashes = vec![clash("b2", Sure::Conflicts), clash("main", Sure::Conflicts)];
+        rows[1].clashes = vec![clash("b1", Sure::Conflicts), clash("b3", Sure::Clean)];
+        let flight = Flight {
+            rows,
+            ..Default::default()
+        };
+        let said = |repo: &str| -> Vec<(String, String)> {
+            let pairs = flight.clashing(Path::new(repo));
+            let words = |p: Pair| (p.branch.to_string(), p.clash.with.clone());
+            pairs.into_iter().map(words).collect()
+        };
+        let of = |a: &str, b: &str| (a.to_string(), b.to_string());
+        assert_eq!(said("/dev/api"), [of("b1", "b2"), of("b1", "main")]);
+        assert!(said("/dev/site").is_empty());
     }
 }

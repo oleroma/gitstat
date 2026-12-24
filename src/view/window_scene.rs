@@ -14,9 +14,9 @@
 
 use super::panel_scene::{BUTTON_RADIUS, centred, count_words, hit, measure, put, width};
 use super::{
-    Cell, Mode, Palette, StatusView, cell_of, filter_key, prs_block, refresh, repo_row, rim,
-    rim_width, section_color, section_text, section_tint, spine, status_color, table_cells,
-    title_bar, titles, tone_counts,
+    Cell, Mode, Palette, StatusView, cell_of, day, digest, filter_key, flight, glance, refresh,
+    repo_color, repo_row, rim, rim_width, section_color, section_text, section_tint, spine,
+    table_cells, title_bar, titles, tone_counts,
 };
 use crate::config::Section;
 use crate::git::RepoStatus;
@@ -129,6 +129,7 @@ pub(super) struct WindowScene {
     subline: SharedString,
     /// The health bar's counts, and whether a check runs.
     health: Option<([usize; 3], bool)>,
+    day: Option<day::DayPart>,
     /// The button that lays the table out in time, and whether it is.
     chrono: Option<AnyElement>,
     chrono_on: bool,
@@ -140,6 +141,9 @@ pub(super) struct WindowScene {
     /// The time ruler at the table's left: how wide it is now, logical
     /// px, and what draws it.
     ruler: (f32, Option<AnyElement>),
+    /// What came in since you looked, under the top bar: how tall it is
+    /// now, logical px, and what draws it.
+    digest: (f32, Option<AnyElement>),
     /// What shows in the table's place when there is no table.
     body: Option<AnyElement>,
     prs: Option<AnyElement>,
@@ -251,6 +255,8 @@ impl WindowScene {
             scale: s,
             size: (w, h),
             health,
+            day: self.day.as_ref().map(|day| day.width(window)),
+            digest: self.digest.0,
             refresh: width(&self.refresh_words, SMALL, window),
             cells: specs,
             scroll: wanted,
@@ -265,6 +271,9 @@ impl WindowScene {
                 .scroll
                 .set_offset(point(px(-(layout.scroll as f32) / s), px(0.0)));
         }
+        if self.stage.is_none() {
+            self.reveal(&layout, s, window);
+        }
         Laid {
             layout,
             at,
@@ -272,6 +281,23 @@ impl WindowScene {
             glances,
             prs: prs.map(|(el, _)| el),
             footer: footer.map(|(el, _)| el),
+        }
+    }
+
+    /// Scrolls the table, gliding, to the column a click asked for.
+    fn reveal(&self, layout: &place::Layout, s: f32, window: &Window) {
+        let Some(path) = glance::take_reveal() else {
+            return;
+        };
+        let find = |cell: &CellPart| matches!(cell, CellPart::Column(Some(part)) if part.repo.path == path);
+        let Some(i) = self.cells.iter().position(find) else {
+            return;
+        };
+        let left = layout.table.left;
+        let at = (layout.cells[i].left - left, layout.cells[i].right - left);
+        if let Some(to) = glance::into_sight(layout.scroll, at, layout.table.width()) {
+            let max = layout.max_scroll as f32 / s;
+            self.scroll.glide_to(to as f32 / s, max, window);
         }
     }
 
@@ -440,6 +466,9 @@ impl WindowScene {
                 ));
             }
         }
+        if let (Some(day), Some(at)) = (&self.day, &h.day) {
+            parts.extend(day.parts(at, sh));
+        }
         if self.chrono_on {
             parts.push(Part::fill(own.clone(), sh(h.chrono), p.hover).radii([6.0; 4]));
         }
@@ -591,6 +620,20 @@ impl WindowScene {
         }
         if let Some(slot) = self.settings.take() {
             top.push(put(slot, layout.header.settings, at, s, alpha, window, cx));
+        }
+        if let (Some(day), Some(place)) = (&self.day, &layout.header.day) {
+            top.push(put(
+                day.slot(place, s),
+                place.strip,
+                at,
+                s,
+                alpha,
+                window,
+                cx,
+            ));
+        }
+        if let (Some(slot), Some(r)) = (self.digest.1.take(), layout.digest) {
+            top.push(put(slot, r, at, s, alpha, window, cx));
         }
         if let (Some(slot), Some(r)) = (self.ruler.1.take(), layout.ruler) {
             top.push(put(slot, r, at, s, alpha, window, cx));
@@ -1146,7 +1189,7 @@ impl StatusView {
                                 Timelines::column(t, i, repo, &p, body.then_some(tree), window, cx);
                             Box::new(ColumnPart {
                                 repo: Arc::new(repo.clone()),
-                                color: status_color(repo, &p),
+                                color: repo_color(repo, state, &p),
                                 checkout: c.checkout,
                                 status: c.status,
                                 lines: c.lines,
@@ -1208,6 +1251,7 @@ impl StatusView {
             headline_color,
             subline: subline.into(),
             health,
+            day: day::part(state, &p),
             chrono: chrono_slot,
             chrono_on,
             settings,
@@ -1221,8 +1265,9 @@ impl StatusView {
             checking: sweeping,
             cells,
             ruler,
+            digest: digest::part(state, live, &p, window, cx),
             body,
-            prs: prs_block(state, Mode::Window, &p, cx),
+            prs: flight::block(state, Mode::Window, &p, cx),
             footer: Some(footer(state, &p)),
             caption: self.caption.clone(),
             scroll: table,
@@ -1261,6 +1306,10 @@ impl StatusView {
                     return;
                 }
                 if event.keystroke.key == "escape" {
+                    if glance::unfold_digest(None) {
+                        window.refresh();
+                        return;
+                    }
                     // Esc first closes the table's levels, one a press.
                     let level = esc_timelines
                         .as_ref()

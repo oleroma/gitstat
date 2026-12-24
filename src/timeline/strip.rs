@@ -26,7 +26,7 @@ const END_SLACK: f32 = 0.5;
 
 impl Timelines {
     /// What `status`'s row says and how tall it is now.
-    pub fn strip_words(&self, status: &RepoStatus, within: StripIn) -> StripWords {
+    pub fn strip_words(&self, status: &RepoStatus, within: StripIn, cx: &App) -> StripWords {
         let slot = self.slots.get(&status.path);
         let unread = slot.is_some_and(|s| s.error.is_some()) && status.error.is_none();
         let now = crate::motion::now();
@@ -38,7 +38,7 @@ impl Timelines {
             checkout: checkout_label(slot.and_then(|s| s.graph.as_deref())),
             status: match unread {
                 true => "history unreadable".to_string(),
-                false => status.label(),
+                false => self.standing(status, cx),
             },
             // The ruler is the panel's own, at its top.
             ruler: 0.0,
@@ -90,7 +90,7 @@ impl Timelines {
                 grey_level(at_end, t.all_scroll, max, first_x, open_t)
             }
         };
-        let words = t.strip_words(status, within);
+        let words = t.strip_words(status, within, cx);
         let (ruler, below) = (words.ruler, words.below);
         let width = t.chrono_width;
         let colors = Colors::new(p);
@@ -207,6 +207,7 @@ impl Timelines {
             lines.push((words.checkout.clone(), p.muted));
         }
         lines.push((words.status.clone(), status_color));
+        lines.extend(t.main_failing(status, cx).map(|words| (words, p.red)));
         lines.extend(crate::view::status_details(status, p));
         let label = strip_label(this, status, p, within, lines, wheel);
         Strip {

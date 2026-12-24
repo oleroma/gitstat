@@ -23,11 +23,15 @@ use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
 
+mod day;
+mod digest;
+mod flight;
+mod glance;
 mod panel_scene;
 pub(crate) use panel_scene::put;
 mod prs;
 pub(crate) use prs::pr_tone;
-use prs::{prs_block, remote_problem_row};
+use prs::remote_problem_row;
 mod stage;
 mod window_scene;
 pub(crate) use window_scene::caption_font;
@@ -695,6 +699,7 @@ impl StatusView {
         cx.observe(&state, |_, _, cx| cx.notify()).detach();
         // A new panel or window starts unfiltered.
         state.update(cx, |s, _| s.filter.clear());
+        glance::opened(&state, cx);
         if mode == Mode::Window {
             cx.observe_in(&state, window, |this: &mut Self, state, window, cx| {
                 this.fit_to_repos(&state, window, cx)
@@ -810,7 +815,7 @@ impl StatusView {
 
 /// How many rows the panel opens with, for its first size before it is
 /// measured: the unsynced repos, the collapsed "N synced" row, or the one
-/// empty-state line; then the pull requests unless folded.
+/// empty-state line; then what is in flight unless folded.
 pub fn panel_rows(state: &AppState) -> usize {
     use crate::config::Section;
     // A section's heading, and its rows unless folded.
@@ -828,12 +833,7 @@ pub fn panel_rows(state: &AppState) -> usize {
         .map(|(i, repos)| section(repos.len(), Section::Category(i as u8)))
         .sum::<usize>()
         .max(1);
-    // The pull requests' heading and rows, or the one GitHub problem line.
-    let prs = match state.open_prs().len() {
-        0 => usize::from(state.github_problem.is_some()),
-        n => section(n, Section::PullRequests),
-    };
-    repos + prs + section(state.remote_statuses.len(), Section::GithubOnly)
+    repos + flight::count(state) + section(state.remote_statuses.len(), Section::GithubOnly)
 }
 
 /// Folds or opens `section` everywhere, saved in config.json. Not while
@@ -1071,6 +1071,15 @@ fn mode_text(mode: &WatchMode) -> String {
         WatchMode::Events => "Watching for changes".to_string(),
         WatchMode::Polling { reason } => format!("Polling ({reason})"),
         WatchMode::Off => "Interval only".to_string(),
+    }
+}
+
+/// The colour a repo's row says how it stands in: [`status_color`], or red
+/// while its default branch's checks fail.
+fn repo_color(s: &RepoStatus, state: &AppState, p: &Palette) -> Hsla {
+    match state.fleet.main_failing.contains_key(&s.path) {
+        true => p.red,
+        false => status_color(s, p),
     }
 }
 
@@ -1441,6 +1450,9 @@ pub struct Palette {
     pub green: Hsla,
     pub red: Hsla,
     pub amber: Hsla,
+    /// Agents' commits, and what was merged, as on the trees.
+    pub blue: Hsla,
+    pub purple: Hsla,
     pub button: Hsla,
     pub button_text: Hsla,
 }
@@ -1474,6 +1486,8 @@ impl Palette {
                 green: rgb(0x3fb950).into(),
                 red: rgb(0xf26b6b).into(),
                 amber: rgb(0xd6a33b).into(),
+                blue: rgb(0x4493f8).into(),
+                purple: rgb(0xa371f7).into(),
                 button: rgb(0x3d6fe0).into(),
                 button_text: rgb(0xffffff).into(),
             }
@@ -1490,6 +1504,8 @@ impl Palette {
                 green: rgb(0x1a7f37).into(),
                 red: rgb(0xcf222e).into(),
                 amber: rgb(0x9a6700).into(),
+                blue: rgb(0x0969da).into(),
+                purple: rgb(0x8250df).into(),
                 button: rgb(0x2f5fd0).into(),
                 button_text: rgb(0xffffff).into(),
             }

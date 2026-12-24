@@ -52,7 +52,6 @@ pub enum Sure {
 
 impl Clash {
     /// `clashes with claude/login`: committed work only, which the tooltip should say.
-    #[allow(dead_code)] // Shown by the UI's builder next.
     pub fn words(&self) -> String {
         match self.sure {
             Sure::Conflicts => format!("clashes with {}", self.with),

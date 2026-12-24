@@ -38,6 +38,7 @@ pub(in crate::timeline) use geometry::ColumnGeo;
 pub(super) use geometry::bend_start;
 use geometry::{Geometry, Times};
 mod glance;
+mod glide;
 pub(in crate::timeline) use glance::Glance;
 
 /// A column's width.
@@ -502,7 +503,7 @@ impl Timelines {
             .map(|t| t.pos)
             .collect();
 
-        let header = t.header(this, index, status, p, &colors);
+        let header = t.header(this, index, status, p, &colors, cx);
 
         let health_view = (health > 0.0).then(|| {
             let state = t.state.read(cx);
@@ -514,8 +515,17 @@ impl Timelines {
                 .or_insert_with(|| Rolling::new(gpui::Axis::Vertical))
                 .clone();
             scroll.step(window);
-            super::health::view(index, status, graph.as_deref(), &prs, p, &colors, scroll)
-                .opacity(health)
+            let clashes = state.fleet.flight.clashing(&path);
+            super::health::view(
+                index,
+                status,
+                graph.as_deref(),
+                (&prs, &clashes),
+                p,
+                &colors,
+                scroll,
+            )
+            .opacity(health)
         });
         // The rows' text, for the rows that fit the window; the body clips
         // the rest. An open row's cell shows its card under its first line.
@@ -1186,6 +1196,7 @@ impl Timelines {
         status: &RepoStatus,
         p: &Palette,
         colors: &Colors,
+        cx: &App,
     ) -> Head {
         let path = &status.path;
         let slot = self.slots.get(path);
@@ -1201,13 +1212,14 @@ impl Timelines {
         };
         let label = match error {
             Some(_) if status.error.is_none() => "history unreadable".to_string(),
-            _ => status.label(),
+            _ => self.standing(status, cx),
         };
         let repo = path.to_path_buf();
         let mut tip_lines = vec![
             (status.name.clone(), p.text),
             (label.clone(), crate::view::status_color(status, p)),
         ];
+        tip_lines.extend(self.main_failing(status, cx).map(|words| (words, p.red)));
         tip_lines.extend(crate::view::status_details(status, p));
         let title = div()
             .id(("column-title", index))

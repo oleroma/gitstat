@@ -6,9 +6,11 @@
 //! the panel's corner, so neighbours share their edge: no gap and no
 //! overlap at any scale.
 
+use super::day;
 pub use super::px;
 use crate::config::Section;
 use crate::layout::Rect;
+use gitstat_core::day::BARS;
 
 /// The panel's width, logical px: wide enough for a timeline strip next to
 /// each repo's name.
@@ -69,6 +71,8 @@ pub struct Spec {
     pub max_height: i32,
     /// The health row's three counts' widths, when it shows.
     pub health: Option<[i32; 3]>,
+    /// The width of the words beside the day's strip, when it shows.
+    pub day: Option<i32>,
     /// How many buttons the top bar has.
     pub buttons: usize,
     pub sections: Vec<SectionSpec>,
@@ -80,6 +84,9 @@ pub struct Spec {
     pub scroll: i32,
     /// The label column's width, logical px: `LABEL` when 0.
     pub label: f32,
+    /// How tall what came in since you looked is under the top bar, logical
+    /// px: 0 while it doesn't show.
+    pub digest: f32,
     /// How tall the time ruler under the top bar is, logical px: 0 while
     /// no row is open into its chronology.
     pub ruler: f32,
@@ -128,6 +135,7 @@ pub struct Header {
     /// The health bar, and its counts' line boxes.
     pub bar: Option<Rect>,
     pub counts: [Rect; 3],
+    pub day: Option<day::Place>,
     /// The buttons, left to right.
     pub buttons: Vec<Rect>,
 }
@@ -179,6 +187,7 @@ pub struct Layout {
     pub max_scroll: i32,
     pub headings: Vec<Heading>,
     pub rows: Vec<Row>,
+    pub digest: Option<Rect>,
     /// The time ruler across the panel under its top bar, when it shows:
     /// its time runs over the trees, its words over their labels.
     pub ruler: Option<Rect>,
@@ -197,7 +206,10 @@ fn lay_header(spec: &Spec, s: f32, w: i32) -> (Header, f32) {
         } else {
             0.0
         };
-    let header_h = PAD_Y + titles_h + PAD_Y + 1.0;
+    // The day's strip lies under the titles and the buttons, which stay
+    // where they are without it.
+    let day_h = spec.day.map_or(0.0, |_| day::OVER + day::TALL);
+    let header_h = PAD_Y + titles_h + day_h + PAD_Y + 1.0;
     let n = spec.buttons as i32;
     let button = e(BUTTON);
     let buttons_left = w - e(PAD_X) - n * button - (n - 1).max(0) * e(GAP);
@@ -251,6 +263,10 @@ fn lay_header(spec: &Spec, s: f32, w: i32) -> (Header, f32) {
         subline,
         bar,
         counts,
+        day: spec.day.map(|words| {
+            let top = e(PAD_Y + titles_h + day::OVER);
+            day::place(titles_left, w - e(PAD_X), top, words, BARS, s)
+        }),
         buttons,
     };
     (header, header_h)
@@ -301,10 +317,11 @@ pub fn layout(spec: &Spec) -> Layout {
             top
         })
         .collect();
-    // The time ruler, while rows are open into their chronology: under the
-    // top bar, over the list.
+    // What came in since you looked, and the time ruler while rows are open
+    // into their chronology: under the top bar, over the list.
+    let digest_h = spec.digest.max(0.0);
     let ruler_h = spec.ruler.max(0.0);
-    let top_h = header_h + ruler_h;
+    let top_h = header_h + digest_h + ruler_h;
     let content = e(top_h + y) - e(top_h);
 
     // The bottom bar, and the list between the bars: as tall as what it
@@ -325,7 +342,9 @@ pub fn layout(spec: &Spec) -> Layout {
     let label_l = if spec.label > 0.0 { spec.label } else { LABEL };
     let label_w = e(label_l).min((w - e(TREES_MIN)).max(e(LABEL_MIN)));
     let label_left = (w - label_w).max(0);
-    let ruler = (ruler_h > 0.0).then(|| Rect::new(0, e(header_h), w, list_top));
+    let digest_bottom = e(header_h + digest_h);
+    let digest = (digest_h > 0.0).then(|| Rect::new(0, e(header_h), w, digest_bottom));
+    let ruler = (ruler_h > 0.0).then(|| Rect::new(0, digest_bottom, w, list_top));
     let mut headings = Vec::new();
     let mut rows = Vec::new();
     for p in &placed {
@@ -435,6 +454,7 @@ pub fn layout(spec: &Spec) -> Layout {
         max_scroll,
         headings,
         rows,
+        digest,
         ruler,
         tail,
         footer,
@@ -454,6 +474,7 @@ mod tests {
             width: e(WIDTH),
             max_height: e(900.0),
             health: Some([e(22.0), e(20.0), e(14.0)]),
+            day: None,
             buttons: 3,
             sections: vec![
                 SectionSpec {
@@ -493,6 +514,7 @@ mod tests {
             footer: Some(e(36.0)),
             scroll: 0,
             label: LABEL,
+            digest: 0.0,
             ruler: 0.0,
         }
     }
@@ -624,6 +646,33 @@ mod tests {
             assert_eq!(unscrolled.footer, scrolled.footer);
             s.scroll = 1_000_000;
             assert_eq!(layout(&s).scroll, unscrolled.max_scroll);
+        }
+    }
+
+    #[test]
+    fn the_day_and_the_digest_push_the_list_down_and_move_nothing_else() {
+        for scale in SCALES {
+            let plain = layout(&spec(scale));
+            let l = layout(&Spec {
+                day: Some(px(28.0, scale)),
+                digest: 35.0,
+                ruler: 22.0,
+                ..spec(scale)
+            });
+            let (h, was) = (&l.header, &plain.header);
+            assert_eq!(
+                (&h.buttons, h.bar, h.headline),
+                (&was.buttons, was.bar, was.headline)
+            );
+            let day = h.day.unwrap();
+            assert!(day.strip.top >= h.counts[0].bottom, "scale {scale}");
+            assert!(inside(day.strip, h.rect) && inside(day.words, h.rect));
+            assert!(day.strip.bottom < h.line.top);
+            let (digest, ruler) = (l.digest.unwrap(), l.ruler.unwrap());
+            assert_eq!(digest.top, h.rect.bottom);
+            assert_eq!(digest.bottom, ruler.top);
+            assert_eq!(ruler.bottom, l.list.top);
+            assert_eq!(l.rows.len(), plain.rows.len());
         }
     }
 }

@@ -95,6 +95,8 @@ pub enum TrayAction {
     OpenSettings,
     /// A pick from a repo's right-click menu.
     RepoMenu(crate::repo_menu::RepoAction, crate::repo_menu::Target),
+    /// A pick from another right-click menu: a row's in flight, or the day's.
+    Pick(crate::repo_menu::Pick),
     Quit,
 }
 

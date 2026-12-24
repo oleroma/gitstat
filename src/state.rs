@@ -925,11 +925,9 @@ pub enum Input {
     /// The panel or the window opened with none open before (true), or the
     /// last of them closed: "since you looked", and how often running
     /// checks are asked about.
-    #[allow(dead_code)] // Sent by the UI's builder next.
     Looking(bool),
     /// An in flight row (its id) set aside until it changes, or brought
     /// back.
-    #[allow(dead_code)] // Sent by the UI's builder next.
     SetAside(String, bool),
     /// An install left a new build next to the exe (self_update.rs).
     NewBuild,

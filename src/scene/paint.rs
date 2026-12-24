@@ -1,6 +1,7 @@
 //! The painters of the parts that aren't words: filled and rounded
-//! boxes and the health bar, on the whole device px their layout gives.
+//! boxes, the health bar and the day's bars, on the whole device px their layout gives.
 
+use super::day;
 use crate::layout::Rect;
 use gpui::{Bounds, Hsla, Pixels, Window, point, px, size};
 
@@ -84,6 +85,39 @@ pub fn health(
         let part = Rect::new(edge(done), bar.top, edge(done + n), bar.bottom);
         done += n;
         fill(window, bounds(part, at, s), dim(color));
+    }
+}
+
+/// The day's bars across `strip`, device px: agents' commits at the bottom
+/// of each bar, others' over them, a tick where there were none, and a line
+/// before the bar `look`.
+pub fn day(
+    window: &mut Window,
+    strip: Rect,
+    bars: &[(u32, u32)],
+    look: Option<usize>,
+    [agents, others, none, line]: [Hsla; 4],
+) {
+    let s = window.scale_factor();
+    let most = bars.iter().map(|b| b.0 + b.1).max().unwrap_or(0);
+    let tick = super::px(1.0, s).max(1);
+    let mut part = |left, top, right, bottom, color| {
+        let r = Rect::new(left, top, right, bottom);
+        fill(window, bounds(r, (0, 0), s), color);
+    };
+    for (i, &bar) in bars.iter().enumerate() {
+        let (left, right) = day::across(strip, i, bars.len(), s);
+        let bottom = strip.bottom;
+        match day::heights(bar, most, strip.height()) {
+            (_, 0) => part(left, bottom - tick, right, bottom, none),
+            (by_agents, whole) => {
+                part(left, bottom - whole, right, bottom - by_agents, others);
+                part(left, bottom - by_agents, right, bottom, agents);
+            }
+        }
+        if look == Some(i) && i > 0 {
+            part(left - day::gap(s), strip.top, left, bottom, line);
+        }
     }
 }
 

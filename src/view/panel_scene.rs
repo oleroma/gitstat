@@ -7,14 +7,14 @@
 //! it first lists as a picture (`scene::parts`) and then paints from that
 //! list: the list the flip carries to the big window's. What only the
 //! mouse or the list needs (a row's tree and where its label is clicked,
-//! the buttons, the pull requests, the bottom bar) are ordinary GPUI
+//! the buttons, what is in flight, the bottom bar) are ordinary GPUI
 //! elements, the slots, laid out at the device px the layout gives them
 //! and painted between the picture's fills and its words.
 
 use super::{
-    Chips, Palette, StatusView, filter_key, fold, mode_text, prs_block, refresh,
-    remote_problem_row, rim, rim_width, section_color, section_text, section_tint, status_color,
-    tip, title_bar, titles, tone_counts,
+    Chips, Palette, StatusView, day, digest, filter_key, flight, fold, glance, mode_text, refresh,
+    remote_problem_row, repo_color, rim, rim_width, section_color, section_text, section_tint, tip,
+    title_bar, titles, tone_counts,
 };
 use crate::config::Section;
 use crate::git::RepoStatus;
@@ -65,6 +65,8 @@ type BuildStrip = Box<dyn FnOnce(&App) -> (AnyElement, AnyElement)>;
 struct RowPart {
     repo: Arc<RepoStatus>,
     color: Hsla,
+    /// Its default branch's checks fail.
+    red: bool,
     checkout: SharedString,
     status: SharedString,
     /// Makes its tree and where the mouse finds its label, once the list
@@ -85,6 +87,7 @@ pub(super) struct PanelScene {
     subline: SharedString,
     /// The health bar's counts, and whether a check runs.
     health: Option<([usize; 3], bool)>,
+    day: Option<day::DayPart>,
     buttons: Vec<Button>,
     sections: Vec<SectionPart>,
     tail: Vec<AnyElement>,
@@ -98,6 +101,8 @@ pub(super) struct PanelScene {
     /// The time ruler under its top bar while rows are open into their
     /// chronology: how tall, logical px, and what draws it.
     ruler: (f32, Option<AnyElement>),
+    /// What came in since you looked, under its top bar: the same.
+    digest: (f32, Option<AnyElement>),
 }
 
 /// How wide the panel's inner edge is held, logical px.
@@ -255,7 +260,7 @@ impl PanelScene {
                         .map(|row| place::RowSpec {
                             checkout: width(&row.checkout, TINY, window),
                             status: width(&row.status, TINY, window),
-                            edge: !row.repo.is_synced() && !row.repo.remote_only,
+                            edge: row.red || !row.repo.is_synced() && !row.repo.remote_only,
                             ruler: row.ruler,
                             below: row.below,
                         })
@@ -280,12 +285,14 @@ impl PanelScene {
             width: room_w,
             max_height: room_h,
             health,
+            day: self.day.as_ref().map(|day| day.width(window)),
             buttons: self.buttons.len(),
             sections,
             tail: tail_heights,
             footer: footer.as_ref().map(|(_, h)| *h),
             scroll: wanted,
             label: panel::label_width(cx),
+            digest: self.digest.0,
             ruler: self.ruler.0,
         });
         // Scrolled past its end (rows went, a section folded): back to it.
@@ -294,6 +301,7 @@ impl PanelScene {
                 .scroll
                 .set_offset(point(px(0.0), px(-(layout.scroll as f32) / s)));
         }
+        self.reveal(&layout, s, window);
         let (at, moving) = match panel::sheet(layout.size.1, window, cx) {
             Some(sheet) => (sheet.at, sheet.moving),
             None => ((dev(bounds.origin.x), dev(bounds.origin.y)), false),
@@ -311,6 +319,24 @@ impl PanelScene {
             counts,
             tail,
             footer: footer.map(|(el, _)| el),
+        }
+    }
+
+    /// Scrolls the list, gliding, to the row a click asked for.
+    fn reveal(&self, layout: &place::Layout, s: f32, window: &Window) {
+        let Some(path) = glance::take_reveal() else {
+            return;
+        };
+        let shown = self.sections.iter().filter(|sec| sec.open);
+        let mut rows = shown.flat_map(|sec| &sec.rows).zip(&layout.rows);
+        let Some((_, row)) = rows.find(|(part, _)| part.repo.path == path) else {
+            return;
+        };
+        let top = layout.list.top;
+        let at = (row.rect.top - top, row.rect.bottom - top);
+        if let Some(to) = glance::into_sight(layout.scroll, at, layout.list.height()) {
+            let max = layout.max_scroll as f32 / s;
+            self.scroll.glide_to(to as f32 / s, max, window);
         }
     }
 
@@ -373,6 +399,9 @@ impl PanelScene {
                     Look::new(TINY, *color),
                 ));
             }
+        }
+        if let (Some(day), Some(at)) = (&self.day, &h.day) {
+            parts.extend(day.parts(at, sh));
         }
         for (button, r) in self.buttons.iter().zip(&h.buttons) {
             let color = if button.enabled {
@@ -546,6 +575,20 @@ impl PanelScene {
             } else {
                 Rect::new(w - grip, 0, w, h)
             };
+            top.push(put(slot, r, at, s, alpha, window, cx));
+        }
+        if let (Some(day), Some(place)) = (&self.day, &layout.header.day) {
+            top.push(put(
+                day.slot(place, s),
+                place.strip,
+                at,
+                s,
+                alpha,
+                window,
+                cx,
+            ));
+        }
+        if let (Some(slot), Some(r)) = (self.digest.1.take(), layout.digest) {
             top.push(put(slot, r, at, s, alpha, window, cx));
         }
         if let (Some(slot), Some(r)) = (self.ruler.1.take(), layout.ruler) {
@@ -844,6 +887,7 @@ impl StatusView {
             headline_color,
             subline: subline.into(),
             health,
+            day: day::part(state, &p),
             buttons,
             sections,
             tail,
@@ -859,6 +903,7 @@ impl StatusView {
                 Some(t) if !staged => Timelines::ruler_bar(t, &p, cx),
                 _ => (0.0, None),
             },
+            digest: digest::part(state, !staged, &p, window, cx),
             split: (!staged).then(|| {
                 let line = LitLook {
                     hover: p.muted.opacity(0.4),
@@ -909,6 +954,10 @@ impl StatusView {
                     return;
                 }
                 if event.keystroke.key == "escape" {
+                    if glance::unfold_digest(None) {
+                        window.refresh();
+                        return;
+                    }
                     // Esc first closes the chronology's levels, one a press.
                     let level = esc_timelines
                         .as_ref()
@@ -1045,7 +1094,7 @@ fn panel_sections(
             repos
                 .iter()
                 .enumerate()
-                .map(|(i, s)| row_part(s, index + i, timelines, p, tree, cx))
+                .map(|(i, s)| row_part(s, index + i, (state, timelines), p, tree, cx))
                 .collect()
         } else {
             Vec::new()
@@ -1069,20 +1118,22 @@ fn panel_sections(
 fn row_part(
     s: &RepoStatus,
     index: usize,
-    timelines: Option<&gpui::Entity<Timelines>>,
+    (state, timelines): (&AppState, Option<&gpui::Entity<Timelines>>),
     p: &Palette,
     tree: TreeBy,
     cx: &App,
 ) -> RowPart {
-    let color = status_color(s, p);
+    let color = repo_color(s, state, p);
+    let red = state.fleet.main_failing.contains_key(&s.path);
     match timelines {
         Some(t) => {
-            let words = t.read(cx).strip_words(s, StripIn::Panel);
+            let words = t.read(cx).strip_words(s, StripIn::Panel, cx);
             let repo = Arc::new(s.clone());
             let (t, status, p) = (t.clone(), repo.clone(), *p);
             RowPart {
                 repo,
                 color,
+                red,
                 checkout: words.checkout.into(),
                 status: words.status.into(),
                 strip: Some(Box::new(move |cx| {
@@ -1096,6 +1147,7 @@ fn row_part(
         None => RowPart {
             repo: Arc::new(s.clone()),
             color,
+            red,
             checkout: SharedString::default(),
             status: s.label().into(),
             strip: None,
@@ -1105,9 +1157,9 @@ fn row_part(
     }
 }
 
-/// What follows the rows: why GitHub's repos can't be read (the pull
-/// requests say it when they show), the pull requests, and that there is
-/// no repo here.
+/// What follows the rows: why GitHub's repos can't be read (what is in
+/// flight says it when pull requests are read), what is in flight, and that
+/// there is no repo here.
 fn panel_tail(state: &AppState, p: &Palette, cx: &App) -> Vec<AnyElement> {
     let mut tail = Vec::new();
     let remote_problem = if state.config.github_prs || !state.config.github_repos {
@@ -1120,7 +1172,7 @@ fn panel_tail(state: &AppState, p: &Palette, cx: &App) -> Vec<AnyElement> {
     {
         tail.push(remote_problem_row(problem, p));
     }
-    tail.extend(prs_block(state, super::Mode::Panel, p, cx));
+    tail.extend(flight::block(state, super::Mode::Panel, p, cx));
     let problem = state.problem();
     if state.has_result && state.statuses.is_empty() && problem.is_none() {
         let words = match state.config.depth() {

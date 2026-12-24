@@ -57,6 +57,7 @@ pub enum Setting {
     RecordFrames,
     NotifyReview,
     NotifyChecks,
+    NotifyReady,
     NotifyBehind,
     NotifyNewPr,
     NotifyNewBranch,
@@ -87,6 +88,7 @@ impl Setting {
             Setting::RecordFrames => cfg.record_frames,
             Setting::NotifyReview => cfg.notify.review_requested,
             Setting::NotifyChecks => cfg.notify.checks_failed,
+            Setting::NotifyReady => cfg.notify.ready,
             Setting::NotifyBehind => cfg.notify.behind,
             Setting::NotifyNewPr => cfg.notify.new_pr,
             Setting::NotifyNewBranch => cfg.notify.new_branch,
@@ -117,6 +119,7 @@ impl Setting {
             Setting::RecordFrames => &mut cfg.record_frames,
             Setting::NotifyReview => &mut cfg.notify.review_requested,
             Setting::NotifyChecks => &mut cfg.notify.checks_failed,
+            Setting::NotifyReady => &mut cfg.notify.ready,
             Setting::NotifyBehind => &mut cfg.notify.behind,
             Setting::NotifyNewPr => &mut cfg.notify.new_pr,
             Setting::NotifyNewBranch => &mut cfg.notify.new_branch,
@@ -174,7 +177,7 @@ const SORTS: [(RepoSort, &str, &str); 7] = [
     (RepoSort::HangingBranches, "Most hanging branches", ""),
 ];
 
-const BADGE_NUMBERS: [(BadgeNumber, &str, &str); 7] = [
+const BADGE_NUMBERS: [(BadgeNumber, &str, &str); 8] = [
     (
         BadgeNumber::Unsynced,
         "Unsynced repos",
@@ -190,6 +193,11 @@ const BADGE_NUMBERS: [(BadgeNumber, &str, &str); 7] = [
         "A review asked of you, failing checks, conflicts or requested changes",
     ),
     (BadgeNumber::ReviewRequests, "Reviews asked of you", ""),
+    (
+        BadgeNumber::NeedsYou,
+        "In flight, needing you",
+        "Reviews, failed checks, conflicts, and work that is ready",
+    ),
 ];
 
 const CORNERS: [(Corner, &str); 4] = [
@@ -798,6 +806,15 @@ fn notifications(cfg: &Config, p: &Palette) -> AnyElement {
                 "Checks fail",
                 "When an open pull request's checks turn red.",
                 Setting::NotifyChecks,
+                cfg.github_prs,
+                cfg,
+                p,
+            ),
+            flag(
+                "notify-ready",
+                "Work is ready for you",
+                "When a pull request has gone quiet and its checks pass.",
+                Setting::NotifyReady,
                 cfg.github_prs,
                 cfg,
                 p,

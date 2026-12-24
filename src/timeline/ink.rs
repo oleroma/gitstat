@@ -343,6 +343,92 @@ pub fn circle(
     paint(window, (ox, oy), (iw, ih), image);
 }
 
+/// A ring around `center`, `width` thick inside radius `r`: `share` of it,
+/// clockwise from the top, in `done`, all of it under that in `rest`. As
+/// thick as its radius, it is a dot.
+pub fn ring(
+    window: &mut Window,
+    center: P,
+    (r, width): (f32, f32),
+    share: f32,
+    done: Hsla,
+    rest: Hsla,
+) {
+    let s = window.scale_factor();
+    let (cx, cy, rd, w) = (center.0 * s, center.1 * s, r * s, width.min(r) * s);
+    if rd <= 0.0 || w <= 0.0 {
+        return;
+    }
+    let (ox, oy) = ((cx - rd - 1.0).floor(), (cy - rd - 1.0).floor());
+    let side = |c: f32, o: f32| ((c + rd + 1.0).ceil() - o) as u32;
+    let (iw, ih) = (side(cx, ox), side(cy, oy));
+    if masked(window, (ox, oy), (iw, ih)) {
+        return;
+    }
+    let (lx, ly, middle) = (cx - ox, cy - oy, rd - w / 2.0);
+    let (done, rest) = (done.to_rgb(), rest.to_rgb());
+    let q = |v: f32| (v * 8.0).round() as i32;
+    // Finer than a px along the ring.
+    let degrees = (share.clamp(0.0, 1.0) * 360.0).round();
+    let byte = |c: Rgba| [c.r, c.g, c.b, c.a].map(|v| (v * 255.0).round() as u8);
+    let mut h = DefaultHasher::new();
+    ("ring", q(lx), q(ly), q(rd), q(w), degrees as i32).hash(&mut h);
+    (byte(done), byte(rest)).hash(&mut h);
+    let Some(image) = kept(h.finish(), || {
+        let mut pixmap = tiny_skia::Pixmap::new(iw, ih)?;
+        let stroke = tiny_skia::Stroke {
+            width: w,
+            ..Default::default()
+        };
+        let mut draw = |path: tiny_skia::Path, c: Rgba| {
+            let mut paint = tiny_skia::Paint::default();
+            paint.set_color(tiny_skia::Color::from_rgba(c.r, c.g, c.b, c.a)?);
+            paint.anti_alias = true;
+            let id = tiny_skia::Transform::identity();
+            pixmap.stroke_path(&path, &paint, &stroke, id, None);
+            Some(())
+        };
+        let whole = tiny_skia::PathBuilder::from_circle(lx, ly, middle);
+        if degrees < 360.0 && rest.a > 0.0 {
+            draw(whole.clone()?, rest)?;
+        }
+        if degrees >= 360.0 {
+            draw(whole?, done)?;
+        } else if degrees > 0.0 {
+            draw(arc((lx, ly), middle, degrees.to_radians())?, done)?;
+        }
+        to_image(pixmap)
+    }) else {
+        return;
+    };
+    paint(window, (ox, oy), (iw, ih), image);
+}
+
+/// `angle` of the circle of radius `r` around `c`, clockwise from its top,
+/// as cubics of at most a quarter each.
+fn arc(c: P, r: f32, angle: f32) -> Option<tiny_skia::Path> {
+    let n = (angle / std::f32::consts::FRAC_PI_2).ceil().max(1.0);
+    let step = angle / n;
+    // How far a cubic's inner points lie from its ends along the tangent.
+    let k = 4.0 / 3.0 * (step / 4.0).tan() * r;
+    let at = |a: f32| (c.0 + r * a.sin(), c.1 - r * a.cos());
+    let mut path = tiny_skia::PathBuilder::new();
+    path.move_to(c.0, c.1 - r);
+    for i in 0..n as usize {
+        let (a, b) = (step * i as f32, step * (i + 1) as f32);
+        let (from, to) = (at(a), at(b));
+        path.cubic_to(
+            from.0 + k * a.cos(),
+            from.1 + k * a.sin(),
+            to.0 - k * b.cos(),
+            to.1 - k * b.sin(),
+            to.0,
+            to.1,
+        );
+    }
+    path.finish()
+}
+
 /// A tiny-skia picture as the straight-alpha BGRA GPUI takes.
 pub(crate) fn to_image(pixmap: tiny_skia::Pixmap) -> Option<Arc<RenderImage>> {
     let (iw, ih) = (pixmap.width(), pixmap.height());

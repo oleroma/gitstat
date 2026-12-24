@@ -2,7 +2,7 @@
 //! its place in a `ScrollHandle`, for all that draws by it, and what
 //! carries it on.
 
-use super::{Wheel, step_of};
+use super::{Step, Wheel, step_of};
 use gpui::{Axis, Pixels, ScrollHandle, ScrollWheelEvent, Window, point, px};
 use std::cell::Cell;
 use std::rc::Rc;
@@ -105,6 +105,17 @@ impl Rolling {
         if wheel.fling(-speed, self.at(), f32::from(max), super::now()) {
             self.wheel.set(wheel);
             window.refresh();
+        }
+    }
+
+    /// Glides to `to`, of `max`: as a view lays itself out, which knows
+    /// where its parts are.
+    pub fn glide_to(&self, to: f32, max: f32, window: &Window) {
+        self.max.set(max);
+        let mut wheel = Wheel::default();
+        if wheel.by(to - self.at(), self.at(), max, Step::Notch, super::now()) {
+            self.wheel.set(wheel);
+            window.request_animation_frame();
         }
     }
 

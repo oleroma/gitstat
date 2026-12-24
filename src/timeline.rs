@@ -548,6 +548,12 @@ pub enum StripIn {
     Float,
 }
 
+/// The time of day, or the day and time when that isn't today: `14:05`.
+pub fn clock(time: i64) -> String {
+    let here = |t: i64| t + chrono::offset_at(t as f64);
+    history::clock(here(time), here(crate::state::unix_now()))
+}
+
 /// A repo's strip in the panel ([`Timelines::strip`]).
 pub struct Strip {
     /// Its tree, as big as the row's graph box.
@@ -712,6 +718,28 @@ impl Timelines {
     /// The repo's GitHub page, once its graph has loaded.
     pub fn web(&self, path: &Path) -> Option<String> {
         self.slots.get(path)?.graph.as_ref()?.info.web.clone()
+    }
+
+    /// How `status`'s repo stands, in words: first that its default branch's
+    /// checks fail, when they do.
+    fn standing(&self, status: &RepoStatus, cx: &App) -> String {
+        let label = status.label();
+        match self.state.read(cx).fleet.main_failing.get(&status.path) {
+            Some(red) => red.label(&label, status.is_synced()),
+            None => label,
+        }
+    }
+
+    /// The same at length, for its tooltip.
+    fn main_failing(&self, status: &RepoStatus, cx: &App) -> Option<String> {
+        let red = self.state.read(cx).fleet.main_failing.get(&status.path)?;
+        Some(red.detail(crate::state::unix_now()))
+    }
+
+    /// The page of the agent's session that made the commit checked out in `path`.
+    pub fn session(&self, path: &Path) -> Option<String> {
+        let g = self.slots.get(path)?.graph.as_ref()?;
+        g.commits.get(g.head_row?)?.session.clone()
     }
 
     /// Sets the PR states `path`'s graph colours its branches by. Cheap

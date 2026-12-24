@@ -4,6 +4,8 @@
 
 use super::Colors;
 use super::column::Glance;
+use crate::clash::Sure;
+use crate::flight::Pair;
 use crate::git::RepoStatus;
 use crate::github::{Checks, Mergeable, Pr, PrState, Review};
 use crate::history;
@@ -18,6 +20,8 @@ use gitstat_core::health::DAYS;
 const CHART: f32 = 44.0;
 /// Merged pull requests listed under the open ones.
 const MERGED: usize = 5;
+/// Files named of a clash.
+const CLASH_FILES: usize = 6;
 
 /// The health view of `status`'s repo, as tall as its body, scrolling
 /// down on its own.
@@ -25,7 +29,7 @@ pub(super) fn view(
     index: usize,
     status: &RepoStatus,
     g: Option<&RepoGraph>,
-    prs: &[Pr],
+    (prs, clashes): (&[Pr], &[Pair]),
     p: &Palette,
     colors: &Colors,
     scroll: Rolling,
@@ -53,6 +57,14 @@ pub(super) fn view(
         .flex_col()
         .gap(px(14.));
     out = out.child(pull_requests(index, prs, p, colors, now));
+    if !clashes.is_empty() {
+        let pairs = div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .children(clashes.iter().map(|pair| clash(pair, p)));
+        out = out.child(section("Branches that clash", pairs.into_any_element(), p));
+    }
     if let Some(g) = g {
         out = out.child(section(
             "Branches",
@@ -77,6 +89,37 @@ fn section(title: &'static str, body: AnyElement, p: &Palette) -> AnyElement {
                 .child(title.to_uppercase()),
         )
         .child(body)
+        .into_any_element()
+}
+
+/// Two branches that touch the same files, and which: amber when merging
+/// them conflicts.
+fn clash(pair: &Pair, p: &Palette) -> AnyElement {
+    let clash = pair.clash;
+    let color = match clash.sure {
+        Sure::Conflicts => p.amber,
+        Sure::Clean | Sure::SameFiles => p.text,
+    };
+    let named = clash.files.iter().take(CLASH_FILES);
+    let mut files: Vec<&str> = named.map(String::as_str).collect();
+    let more = format!("and {} more", clash.files.len() - files.len());
+    if clash.files.len() > files.len() {
+        files.push(&more);
+    }
+    div()
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .truncate()
+                .text_color(color)
+                .child(format!("{} ⇄ {}", pair.branch, clash.with)),
+        )
+        .children(
+            files
+                .into_iter()
+                .map(|f| div().truncate().text_color(p.muted).child(f.to_string())),
+        )
         .into_any_element()
 }
 

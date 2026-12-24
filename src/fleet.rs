@@ -43,6 +43,30 @@ pub struct MainFailing {
     pub job: Option<(String, Option<String>)>,
 }
 
+impl MainFailing {
+    /// What the repo's row says of itself: `main failing`, then how it stands (`label`) when
+    /// it isn't `synced`.
+    pub fn label(&self, label: &str, synced: bool) -> String {
+        match synced {
+            true => format!("{} failing", self.branch),
+            false => format!("{} failing · {label}", self.branch),
+        }
+    }
+
+    /// The same at length: `Checks on main fail since 1a2b3c4, 2h ago: lint`.
+    pub fn detail(&self, now: i64) -> String {
+        let commit: String = self.began.chars().take(7).collect();
+        let ago = match crate::history::ago(now, self.since) {
+            ago if ago == "now" => "just now".to_string(),
+            ago => format!("{ago} ago"),
+        };
+        let job = self.job.as_ref().map(|(name, _)| format!(": {name}"));
+        let branch = &self.branch;
+        let job = job.unwrap_or_default();
+        format!("Checks on {branch} fail since {commit}, {ago}{job}")
+    }
+}
+
 /// A run of work with what the views show beside it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RunRow {
@@ -70,8 +94,6 @@ pub struct Fleet {
     pub main_failing: HashMap<PathBuf, MainFailing>,
 }
 
-// What the UI's builder connects next.
-#[allow(dead_code)]
 impl Fleet {
     /// What a view that opened at `opened` shows as new: against the last look, or the one
     /// before when that was a moment ago. Show the line when it is
@@ -121,8 +143,6 @@ pub struct Worker {
     tx: mpsc::Sender<Cmd>,
 }
 
-// `opened`, `closed` and `set_aside` are what the UI's builder connects next.
-#[allow(dead_code)]
 impl Worker {
     /// `sink` gets each new state and the lines of what became ready for you since the last.
     /// `dir` is gitstat's data folder.
@@ -821,5 +841,21 @@ mod tests {
         for d in [dir, repo] {
             let _ = std::fs::remove_dir_all(d);
         }
+    }
+
+    #[test]
+    fn a_red_main_says_so_beside_how_the_repo_stands() {
+        let red = MainFailing {
+            branch: "main".into(),
+            began: "1a2b3c4d5e".into(),
+            since: 1_000,
+            job: Some(("lint".into(), None)),
+        };
+        assert_eq!(red.label("✓ current", true), "main failing");
+        assert_eq!(red.label("⬆2", false), "main failing · ⬆2");
+        let said = red.detail(1_000 + 7_200);
+        assert_eq!(said, "Checks on main fail since 1a2b3c4, 2h ago: lint");
+        let said = MainFailing { job: None, ..red }.detail(1_000);
+        assert_eq!(said, "Checks on main fail since 1a2b3c4, just now");
     }
 }

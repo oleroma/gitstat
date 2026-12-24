@@ -537,6 +537,22 @@ pub fn ago(now: i64, time: i64) -> String {
     }
 }
 
+/// `14:05`, and the day before it unless it is today: `yesterday 14:05`, `Mon 14:05`, or the
+/// date. Both are local times, in seconds.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn clock(time: i64, now: i64) -> String {
+    const DAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
+    let day = |t: i64| t.div_euclid(86_400);
+    let at = utc(time);
+    let (date, clock) = at.split_at(10);
+    match day(now) - day(time) {
+        0 => clock.trim_start().to_string(),
+        1 => format!("yesterday{clock}"),
+        2..7 => format!("{}{clock}", DAYS[day(time).rem_euclid(7) as usize]),
+        _ => date.to_string(),
+    }
+}
+
 /// `2026-10-21 18:35` UTC.
 pub fn utc(time: i64) -> String {
     let days = time.div_euclid(86_400);
@@ -1022,5 +1038,17 @@ pub(crate) mod tests {
             1
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_time_says_its_day_unless_it_is_today() {
+        // Friday 2 January 1970, 14:05.
+        let time = 86_400 + 14 * 3_600 + 5 * 60;
+        let said = |later: i64| clock(time, time + later);
+        assert_eq!(said(0), "14:05");
+        assert_eq!(said(9 * 3_600), "14:05");
+        assert_eq!(said(10 * 3_600), "yesterday 14:05");
+        assert_eq!(said(3 * 86_400), "Fri 14:05");
+        assert_eq!(said(7 * 86_400), "1970-01-02");
     }
 }
