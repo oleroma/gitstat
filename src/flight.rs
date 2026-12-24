@@ -76,8 +76,8 @@ const FIRST: usize = 8;
 pub struct Listed<'a> {
     pub first: Vec<&'a Row>,
     pub rest: Vec<&'a Row>,
-    /// How many need you, move and are quiet, and how many are older.
-    counts: [usize; 4],
+    /// How many need you, move and are quiet.
+    counts: [usize; 3],
     more: bool,
 }
 
@@ -106,16 +106,22 @@ impl Listed<'_> {
         parts.insert(0, "In flight".into());
         parts.join(" · ")
     }
+}
 
-    /// What the line over the rest says: `2 more · 9 older`.
-    pub fn rest_words(&self) -> String {
-        let older = self.counts[3];
-        [(self.rest.len() - older, "more"), (older, "older")]
-            .into_iter()
-            .filter(|(n, _)| *n > 0)
-            .map(|(n, words)| format!("{n} {words}"))
-            .collect::<Vec<_>>()
-            .join(" · ")
+/// What the line over `rest` says: `2 more · 9 older`.
+pub fn rest_words(rest: &[&Row]) -> String {
+    let older = rest.iter().filter(|r| r.is_older()).count();
+    [(rest.len() - older, "more"), (older, "older")]
+        .into_iter()
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, words)| format!("{n} {words}"))
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+impl Row {
+    fn is_older(&self) -> bool {
+        self.aside || self.state == State::Older
     }
 }
 
@@ -129,15 +135,14 @@ pub struct Pair<'a> {
 impl Flight {
     /// The rows `keep` lets through, as a view shows them.
     pub fn listed(&self, keep: impl Fn(&Row) -> bool) -> Listed<'_> {
-        let (older, mut first): (Vec<&Row>, Vec<&Row>) = (self.rows.iter().filter(|r| keep(r)))
-            .partition(|r| r.aside || r.state == State::Older);
+        let (older, mut first): (Vec<&Row>, Vec<&Row>) =
+            (self.rows.iter().filter(|r| keep(r))).partition(|r| r.is_older());
         let count = |f: fn(&State) -> bool| first.iter().filter(|r| f(&r.state)).count();
         let needs_you = count(|s| matches!(s, State::NeedsYou(_)));
         let counts = [
             needs_you,
             count(|s| *s == State::Working),
             count(|s| *s == State::Quiet),
-            older.len(),
         ];
         let mut rest = first.split_off(first.len().min(FIRST.max(needs_you)));
         rest.extend(older);
@@ -932,7 +937,7 @@ mod tests {
             let f = flight(n);
             let l = f.listed(|_| true);
             assert_eq!(l.first.len() + l.rest.len(), f.rows.len());
-            (l.first.len(), l.heading(), l.rest_words())
+            (l.first.len(), l.heading(), rest_words(&l.rest))
         };
         let of = |first, heading: &str, rest: &str| (first, heading.into(), rest.into());
         assert_eq!(said([0; 4]), of(0, "In flight", ""));
@@ -960,7 +965,7 @@ mod tests {
         let l = flight.listed(|_| true);
         assert_eq!((l.first.len(), l.needs_you()), (1, 0));
         assert_eq!(l.heading(), "In flight · 1 working · more on GitHub");
-        assert_eq!(l.rest_words(), "1 older");
+        assert_eq!(rest_words(&l.rest), "1 older");
     }
 
     #[test]

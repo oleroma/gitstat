@@ -159,7 +159,10 @@ fn github_lists_stay_until_a_poll_brings_others() {
     s.set_slot_repos(0, vec![root.join("a"), root.join("b")], None);
     s.swept(0);
     assert!(s.fetched());
-    assert_eq!(s.badge(), Badge::Checking, "the number is the last run's");
+    // Red for sure; without that, the number is only the last run's.
+    assert!(matches!(s.badge(), Badge::Unsynced(_)));
+    s.statuses.retain(RepoStatus::is_synced);
+    assert_eq!(s.badge(), Badge::Checking);
     // An empty answer, then a failed poll.
     s.github_report(Report::default());
     assert_eq!(s.badge(), Badge::Checking);

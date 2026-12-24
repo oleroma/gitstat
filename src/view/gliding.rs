@@ -10,6 +10,7 @@ use gpui::{
     InspectorElementId, IntoElement, LayoutId, Pixels, Style, Window, fill, point, px, relative,
 };
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 /// A line of the list.
@@ -27,6 +28,8 @@ pub(super) enum Line {
 #[derive(Default)]
 struct Moving {
     order: Order<String>,
+    /// What was typed as it showed that order.
+    filter: String,
     shifts: Shifts<Line>,
     /// Where the list was last painted, as far as it shows.
     at: Option<Bounds<Pixels>>,
@@ -70,18 +73,34 @@ pub(super) fn opened(mode: Mode, cx: &mut Context<StatusView>) {
     .detach();
 }
 
-/// The order to show the rows in that `is` theirs now. Not `live`, a flip
-/// draws them as they were.
-pub(super) fn order(mode: Mode, is: Order<String>, live: bool, window: &Window) -> Order<String> {
+/// The lists take their own order again, also under the mouse.
+pub(super) fn let_go() {
+    for mode in [Mode::Panel, Mode::Window] {
+        with(mode, |m| m.order = Order::default());
+    }
+}
+
+/// The order to show the rows in that `is` theirs now, `aside` those set
+/// aside and `filter` what is typed. Not `live`, a flip draws them as they
+/// were.
+pub(super) fn order(
+    mode: Mode,
+    is: Order<String>,
+    aside: &HashSet<&str>,
+    filter: &str,
+    live: bool,
+    window: &Window,
+) -> Order<String> {
     with(mode, |m| {
         let mouse = window.mouse_position();
         let over = window.is_window_hovered() && m.at.is_some_and(|at| at.contains(&mouse));
-        let order = match over || !live {
-            true => held(&m.order, is),
+        let order = match over && m.filter == filter || !live {
+            true => held(&m.order, &is, |id| aside.contains(id.as_str())),
             false => is,
         };
         if live {
             m.order.clone_from(&order);
+            filter.clone_into(&mut m.filter);
         }
         order
     })

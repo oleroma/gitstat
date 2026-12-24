@@ -249,7 +249,8 @@ fn read_added(
     args.extend(tags.then_some("--tags"));
     args.extend(remotes.then_some("--remotes"));
     args.push("--");
-    let out = git::git(repo, &args, git::LOCAL_TIMEOUT).ok()?;
+    // An old tip may be gone since, and a partial clone would ask its remote for it.
+    let out = git::git_offline(repo, &args, git::LOCAL_TIMEOUT).ok()?;
     let (commits, times) = parse_dated(&String::from_utf8_lossy(&out.stdout));
     (out.status.success() && commits.len() < page).then_some((commits, times))
 }

@@ -18,7 +18,8 @@ const INCLUDES_FRESH: Duration = Duration::from_secs(10);
 /// off both a hook command and Git's own daemon.
 pub const SAFE_ARGS: [&str; 2] = ["-c", "core.fsmonitor=false"];
 
-/// Set on every git call in a [`Guard::Risky`] repo, so it stays offline:
+/// Set on every git call in a [`Guard::Risky`] repo, and on the ones made in
+/// the background that could want a file's content, so they stay offline:
 /// a partial clone downloads a missing file whenever a call wants it. The
 /// first is git 2.45's own switch; the second, which every git knows,
 /// allows only a transport that doesn't exist.

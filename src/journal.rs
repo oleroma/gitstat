@@ -186,6 +186,19 @@ impl Store {
         self.prs_read = read.filter_map(|k| Some(k.as_str()?.to_string())).collect();
     }
 
+    /// Notes once a day that the repos with these shared git folders are still there: one that
+    /// was quiet for as long as the journal remembers would else count as new.
+    pub fn still_there<'a>(&mut self, commons: impl Iterator<Item = &'a Path>, now: i64) {
+        for common in commons {
+            if let Some(tips) = self.tips.get_mut(common.to_string_lossy().as_ref())
+                && now - tips.seen > SEEN_EVERY
+            {
+                tips.seen = now;
+                self.tips_changed = true;
+            }
+        }
+    }
+
     /// Writes where the branches are, when that changed, and drops what is old once a day, and
     /// as soon as there is too much.
     pub fn flush(&mut self, now: i64) {
@@ -241,12 +254,7 @@ impl Store {
         }
         let common = place.common.to_string_lossy().into_owned();
         let refs: BTreeMap<String, String> = status.tips.iter().cloned().collect();
-        if let Some(same) = self.tips.get_mut(&common).filter(|o| o.refs == refs) {
-            // Or a repo quiet for as long as the journal remembers would count as new.
-            if now - same.seen > SEEN_EVERY {
-                same.seen = now;
-                self.tips_changed = true;
-            }
+        if self.tips.get(&common).is_some_and(|o| o.refs == refs) {
             return Ok(false);
         }
         let old = self.tips.get(&common);
@@ -421,10 +429,11 @@ fn log(repo: &Path, tips: &[&str], known: &[&str], first: bool) -> Result<Vec<Fo
         return Ok(Vec::new());
     }
     let read = |counts: bool| {
-        let mut args = vec![
-            "-c",
-            "core.quotePath=false",
-            "log",
+        let mut args = vec!["-c", "core.quotePath=false", "log"];
+        if counts {
+            args.extend(["--numstat", "--summary"]);
+        }
+        args.extend([
             "--no-color",
             // An old tip git has since thrown away is no reason to read nothing.
             "--ignore-missing",
@@ -433,10 +442,7 @@ fn log(repo: &Path, tips: &[&str], known: &[&str], first: bool) -> Result<Vec<Fo
             "--no-textconv",
             "--no-renames",
             FORMAT,
-        ];
-        if counts {
-            args.extend(["--numstat", "--summary"]);
-        }
+        ]);
         if first {
             args.push(FIRST_SINCE);
         }
@@ -446,13 +452,14 @@ fn log(repo: &Path, tips: &[&str], known: &[&str], first: bool) -> Result<Vec<Fo
             args.extend(known.iter().map(String::as_str));
         }
         args.push("--");
-        git::git(repo, &args, git::LOCAL_TIMEOUT)
+        git::git_offline(repo, &args, git::LOCAL_TIMEOUT)
     };
-    let mut out = read(true)?;
-    if !out.status.success() {
-        // A partial clone hasn't the files to count lines in, and gitstat fetches none.
-        out = read(false)?;
-    }
+    let out = match read(true) {
+        Ok(out) if out.status.success() => out,
+        // A partial clone hasn't the files to count lines in, and gitstat fetches none; or
+        // counting them took too long, as it would the next time.
+        _ => read(false)?,
+    };
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
@@ -516,6 +523,29 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// Every file under the repo's git dir, with what is in it. Not its time: git renews the
+    /// one of an object it would have written again.
+    pub fn on_disk(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+        let mut all = Vec::new();
+        for e in std::fs::read_dir(dir).unwrap().flatten() {
+            match e.path().is_dir() {
+                true => all.extend(on_disk(&e.path())),
+                false => all.push((e.path(), std::fs::read(e.path()).unwrap())),
+            }
+        }
+        all.sort();
+        all
+    }
+
+    /// A clone of `origin` in `dir` that has every commit, and no file.
+    pub fn partial_clone(origin: &Path, dir: &Path) -> PathBuf {
+        run(origin, &["config", "uploadpack.allowFilter", "true"]);
+        let url = format!("file://{}", origin.to_string_lossy().replace('\\', "/"));
+        let clone = ["clone", "-q", "--no-checkout", "--filter=blob:none"];
+        run(dir, &[&clone[..], &[&url, "clone"]].concat());
+        dir.join("clone")
     }
 
     fn arrive(store: &mut Store, repo: &Path, now: i64) -> Vec<Entry> {
@@ -662,6 +692,42 @@ pub(crate) mod tests {
         }
     }
 
+    /// Counting lines takes the files' contents, which nobody asked gitstat to download.
+    #[test]
+    fn a_partial_clones_commits_come_in_and_nothing_is_downloaded() {
+        let (dir, origin) = (
+            temp_dir("journal-partial"),
+            temp_repo("journal-partial-origin"),
+        );
+        write(&origin, "a", "1\n", "one");
+        write(&origin, "a", "2\n", "two");
+        let repo = partial_clone(&origin, &dir);
+        let before = on_disk(&repo.join(".git/objects"));
+        let mut store = Store::open(&dir.join("data"), 1);
+        let new = arrive(&mut store, &repo, 1);
+        assert!(on_disk(&repo.join(".git/objects")) == before);
+        assert_eq!(subjects(&new), ["one", "two"]);
+        assert!(new.iter().all(|e| e.touched == Touched::default()));
+        for d in [dir, origin] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    #[test]
+    fn commits_come_in_without_counts_when_counting_takes_too_long() {
+        let (dir, repo) = (temp_dir("journal-slow-data"), temp_repo("journal-slow"));
+        write(&repo, "a", "1\n", "one");
+        let mut store = Store::open(&dir, 1);
+        git::calls::stick(&repo, Some("log --numstat"));
+        let new = arrive(&mut store, &repo, 1);
+        git::calls::stick(&repo, None);
+        assert_eq!(subjects(&new), ["one"]);
+        assert_eq!(new[0].touched, Touched::default());
+        for d in [dir, repo] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
     #[test]
     fn a_torn_or_odd_file_loses_only_its_bad_lines() {
         let (dir, repo) = (temp_dir("journal-torn-data"), temp_repo("journal-torn"));
@@ -747,8 +813,10 @@ pub(crate) mod tests {
         let mut store = Store::open(&dir, 1);
         commit_now(&repo, "root");
         arrive(&mut store, &repo, 1);
-        // Checked all along, though nothing came.
-        arrive(&mut store, &repo, KEEP_SECS);
+        // There all along, though nothing came.
+        let common = std::fs::canonicalize(repo.join(".git")).unwrap();
+        store.still_there([common.as_path()].into_iter(), KEEP_SECS);
+        store.flush(KEEP_SECS);
         let mut store = Store::open(&dir, KEEP_SECS + 100);
         commit_now(&repo, "while it was off");
         let new = arrive(&mut store, &repo, KEEP_SECS + 100);

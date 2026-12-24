@@ -147,7 +147,7 @@ impl AppState {
             Badge::Checking
         } else if self.problem().is_some() {
             Badge::Problem
-        } else if (self.provisional && self.unsynced() == 0) || self.counts_old_prs() {
+        } else if self.unsynced() == 0 && (self.provisional || self.counts_old_prs()) {
             Badge::Checking
         } else {
             match (self.unsynced(), self.badge_count()) {
@@ -527,6 +527,17 @@ impl AppState {
             .iter()
             .flat_map(|(r, _)| r.iter().cloned())
             .collect()
+    }
+
+    /// [`all_repos`](Self::all_repos), and until every folder has been looked through, also the
+    /// last run's, which may be in one that hasn't.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn kept_repos(&self) -> Vec<PathBuf> {
+        let listed = self.all_repos();
+        let known: HashSet<&PathBuf> = listed.iter().collect();
+        let paths = self.statuses.iter().map(|s| &s.path);
+        let last: Vec<PathBuf> = paths.filter(|p| !known.contains(p)).cloned().collect();
+        [listed, last].concat()
     }
 
     fn refresh_slots(&mut self) -> (bool, bool) {
@@ -1518,6 +1529,22 @@ mod tests {
         assert!(s.all_listed());
     }
 
+    /// Folders report one after the other: what is known of the last run's repos in the others
+    /// must not go with the first one's list.
+    #[test]
+    fn the_last_runs_repos_are_kept_until_every_folder_is_listed() {
+        let mut s = state(vec![repo("/a/old"), repo("/b/r"), repo("/b/gone")]);
+        s.config.path = "/a".into();
+        s.config.more_paths = vec!["/b".into()];
+        let paths = |all: &[&str]| all.iter().map(PathBuf::from).collect::<Vec<_>>();
+        s.set_slot_repos(0, paths(&["/a/new"]), None);
+        let mut kept = s.kept_repos();
+        kept.sort();
+        assert_eq!(kept, paths(&["/a/new", "/a/old", "/b/gone", "/b/r"]));
+        s.set_slot_repos(1, paths(&["/b/r"]), None);
+        assert_eq!(s.kept_repos(), paths(&["/a/new", "/b/r"]));
+    }
+
     #[test]
     fn the_badge_can_count_what_needs_you() {
         let mut s = state(Vec::new());
@@ -1526,6 +1553,15 @@ mod tests {
         fleet.flight.needs_you = 2;
         s.has_result = true;
         assert_eq!(s.badge(), Badge::Checking, "GitHub wasn't read yet");
+        s.statuses.push(RepoStatus {
+            ahead: 1,
+            ..repo("a")
+        });
+        assert_eq!(
+            s.badge(),
+            Badge::Unsynced(0),
+            "to push, whatever GitHub says"
+        );
         fleet.prs_known = true;
         s.fleet = std::sync::Arc::new(fleet);
         assert_eq!(s.badge_count(), 2);

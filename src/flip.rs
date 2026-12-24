@@ -928,7 +928,10 @@ pub fn flip_back(big: &mut Window, cx: &mut App) -> bool {
     if !enabled(cx) || panel::guess_place(cx).is_none() {
         return false;
     }
-    clear_filter(cx);
+    if clear_filter(cx) {
+        // The rows it hid come back before the flip starts.
+        view::note_settling(view::Mode::Window, true);
+    }
     let direction = if minimized {
         Direction::Minimize
     } else {

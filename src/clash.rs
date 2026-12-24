@@ -224,9 +224,8 @@ impl Clashes {
             let (files, sure) = match merge(&a.tip, &b.tip) {
                 Some(Some(files)) if !files.is_empty() => (files, Sure::Conflicts),
                 Some(Some(_)) => (shared, Sure::Clean),
-                // No common history, or git gave up.
-                Some(None) => continue,
-                None => (shared, Sure::SameFiles),
+                // Not tried, or git gave up: a partial clone lacks the files' contents.
+                Some(None) | None => (shared, Sure::SameFiles),
             };
             for (one, other) in [(a, b), (b, a)] {
                 if let Some(found) = out.get_mut(&one.branch) {
@@ -257,8 +256,8 @@ fn is_id(id: &str) -> bool {
 /// What git printed; `None` when it failed.
 fn text(repo: &Path, args: &[&str]) -> Result<Option<String>, NoAnswer> {
     // A partial clone would fetch the files a call misses.
-    let env = [("GIT_NO_LAZY_FETCH", "1")];
-    let out = git::git_env(repo, args, &env, git::LOCAL_TIMEOUT).map_err(|_| NoAnswer)?;
+    let env = &repo_config::OFFLINE_ENV;
+    let out = git::git_env(repo, args, env, git::LOCAL_TIMEOUT).map_err(|_| NoAnswer)?;
     let done = out.status.success();
     Ok(done.then(|| String::from_utf8_lossy(&out.stdout).into_owned()))
 }
@@ -372,11 +371,11 @@ impl Merger {
         let Some(objects) = self.objects.0.to_str().filter(|_| is_id(a) && is_id(b)) else {
             return Ok(None);
         };
-        let env = [
+        let own = [
             ("GIT_OBJECT_DIRECTORY", objects),
             ("GIT_ALTERNATE_OBJECT_DIRECTORIES", &self.alternate),
-            ("GIT_NO_LAZY_FETCH", "1"),
         ];
+        let env = [&own[..], &repo_config::OFFLINE_ENV].concat();
         let args = [
             // Renormalizing would run the filters a user's own config sets.
             "-c",
@@ -402,21 +401,7 @@ impl Merger {
 mod tests {
     use super::*;
     use crate::history::tests::{run, temp_repo};
-    use crate::journal::tests::temp_dir;
-
-    /// Every file under the repo's git dir, with what is in it. Not its time: git renews the
-    /// one of an object it would have written again.
-    fn on_disk(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
-        let mut all = Vec::new();
-        for e in std::fs::read_dir(dir).unwrap().flatten() {
-            match e.path().is_dir() {
-                true => all.extend(on_disk(&e.path())),
-                false => all.push((e.path(), std::fs::read(e.path()).unwrap())),
-            }
-        }
-        all.sort();
-        all
-    }
+    use crate::journal::tests::{on_disk, partial_clone, temp_dir};
 
     fn write(repo: &Path, files: &[(&str, &str)]) {
         for (file, text) in files {
@@ -572,6 +557,33 @@ mod tests {
         let second = clashes.look(&repo, &ask);
         assert_eq!((second.whole, unsure(&second)), (true, 0));
         for d in [repo, dir] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    /// The files two branches changed are known without their contents, which stay away.
+    #[test]
+    fn a_partial_clone_downloads_nothing() {
+        let (origin, dir) = (temp_repo("clash-partial"), temp_dir("clash-partial-data"));
+        write(&origin, &[("a", LINES)]);
+        branch(&origin, "one", "main", &[("a", "one")]);
+        branch(&origin, "two", "main", &[("a", "two")]);
+        run(&origin, &["checkout", "-q", "main"]);
+        let repo = partial_clone(&origin, &dir);
+        let live = |branch: &str| Live {
+            branch: branch.into(),
+            tip: run(&repo, &["rev-parse", &format!("origin/{branch}")]),
+        };
+        let ask = Ask {
+            trunk: live("main"),
+            live: vec![live("one"), live("two")],
+        };
+        let before = on_disk(&repo.join(".git"));
+        let looked = Clashes::new(dir.join("m")).look(&repo, &ask);
+        assert!(on_disk(&repo.join(".git")) == before);
+        let one = &looked.found["one"].clashes;
+        assert_eq!((one.len(), one[0].sure), (1, Sure::SameFiles), "{one:?}");
+        for d in [origin, dir] {
             let _ = std::fs::remove_dir_all(d);
         }
     }

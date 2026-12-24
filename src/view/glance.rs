@@ -3,7 +3,7 @@
 //! and whether that shows at all, is settled as it starts, the same in both
 //! views and through a flip from one to the other.
 
-use super::{Mode, StatusView, Ui};
+use super::{Mode, StatusView, Ui, gliding};
 use crate::config::Section;
 use crate::motion::{self, STRENGTH_EPS, SWITCH, Spring};
 use crate::state::{AppState, Input, unix_now};
@@ -281,6 +281,7 @@ pub(super) fn older_open() -> bool {
 
 pub(super) fn toggle_older() {
     with(|look| look.older = !look.older);
+    gliding::let_go();
 }
 
 /// Whether `section`, folded in config, is open for this look.

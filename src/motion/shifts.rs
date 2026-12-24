@@ -203,16 +203,29 @@ fn out_of_order<T: Copy>(kept: &[(usize, bool, T)]) -> Vec<T> {
 pub type Order<K> = [Vec<K>; 2];
 
 /// The order `is` as it shows with the mouse over the list, which showed
-/// `was`: what is there still keeps its place, on its side of the line, and
-/// what is new comes after it.
-pub fn held<K: Clone + Eq + Hash>(was: &Order<K>, is: Order<K>) -> Order<K> {
-    let here: HashSet<&K> = is.iter().flatten().collect();
-    let known: HashSet<&K> = was.iter().flatten().collect();
-    [0, 1].map(|side| {
-        let kept = was[side].iter().filter(|k| here.contains(k));
-        let new = is[side].iter().filter(|k| !known.contains(k));
-        kept.chain(new).cloned().collect()
-    })
+/// `was`: what is there still keeps its place, and what is new, or comes up
+/// from under the line, which may be folded, comes after it. A row the user
+/// `sent` under the line goes there at once.
+pub fn held<K: Clone + Eq + Hash>(
+    was: &Order<K>,
+    is: &Order<K>,
+    sent: impl Fn(&K) -> bool,
+) -> Order<K> {
+    let sides = is.each_ref().map(|s| s.iter().collect::<HashSet<&K>>());
+    let stays = |k: &&K| sides[0].contains(k) || sides[1].contains(k) && !sent(k);
+    let mut first: Vec<K> = was[0].iter().filter(stays).cloned().collect();
+    let known: HashSet<K> = first.iter().cloned().collect();
+    first.extend(is[0].iter().filter(|k| !known.contains(k)).cloned());
+
+    let mut rest: Vec<K> = was[1]
+        .iter()
+        .filter(|k| sides[1].contains(k))
+        .cloned()
+        .collect();
+    let under: HashSet<K> = rest.iter().cloned().collect();
+    let new = |k: &&K| !known.contains(k) && !under.contains(k);
+    rest.extend(is[1].iter().filter(new).cloned());
+    [first, rest]
 }
 
 /// Something shown once and gone again: it comes quickly and goes slowly.
@@ -470,9 +483,16 @@ mod tests {
     fn under_the_mouse_rows_keep_their_places() {
         let order = |a: &str, b: &str| [a.chars().collect(), b.chars().collect()];
         // `c` moved up, `d` grew old, `b` went, `x` is new.
-        let shown = held(&order("abcd", "ef"), order("xca", "dfe"));
+        let held = |was, is, sent: &str| held(&was, &is, |k| sent.contains(*k));
+        let shown = held(order("abcd", "ef"), order("xca", "dfe"), "");
         assert_eq!(shown, order("acdx", "ef"));
-        assert_eq!(held(&order("", ""), order("ab", "c")), order("ab", "c"));
+        assert_eq!(held(order("", ""), order("ab", "c"), ""), order("ab", "c"));
+        // `f`, under the line, is worked on again: it shows at once.
+        let shown = held(order("abc", "ef"), order("fab", "ce"), "");
+        assert_eq!(shown, order("abcf", "e"));
+        // `b` was set aside, and `e` brought back.
+        let shown = held(order("abc", "e"), order("eac", "b"), "b");
+        assert_eq!(shown, order("ace", "b"));
     }
 
     #[test]

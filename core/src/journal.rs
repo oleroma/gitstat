@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 
 /// How long an entry is kept after it was seen.
 pub const KEEP_SECS: i64 = 14 * 86_400;
-/// The most entries kept: about 6 MB.
+/// The most entries kept, but for pull requests' events: about 6 MB.
 const MAX_ENTRIES: usize = 20_000;
 /// The longest a subject, name or branch is kept, in characters.
 const MAX_TEXT: usize = 200;
@@ -204,15 +204,20 @@ impl Journal {
         self.entries.len() > MAX_ENTRIES + MAX_ENTRIES / 10
     }
 
-    /// Drops what is older than [`KEEP_SECS`], and the oldest past the most kept. True when
-    /// anything went.
+    /// Drops what is older than [`KEEP_SECS`], and the oldest commits past the most kept. True
+    /// when anything went. Pull requests' events go by age alone: GitHub still names them, so
+    /// one dropped sooner would come in again as news.
     pub fn compact(&mut self, now: i64) -> bool {
         let before = self.entries.len();
-        let extra = before.saturating_sub(MAX_ENTRIES);
+        let mut extra = before.saturating_sub(MAX_ENTRIES);
         let kept: Vec<Entry> = std::mem::take(&mut self.entries)
             .into_iter()
-            .skip(extra)
-            .filter(|e| e.seen >= now - KEEP_SECS)
+            .filter(|e| {
+                let event = matches!(e.kind, Kind::Merged { .. } | Kind::Failing { .. });
+                let spare = !event && extra > 0;
+                extra -= usize::from(spare);
+                !spare && e.seen >= now - KEEP_SECS
+            })
             .collect();
         self.by_id.clear();
         self.prints.clear();
@@ -321,6 +326,30 @@ pub(crate) mod tests {
         j.compact(15 * day);
         assert_eq!(j.entries().len(), MAX_ENTRIES);
         assert_eq!(j.entries()[0].id, "m5", "the oldest went");
+    }
+
+    #[test]
+    fn a_pull_request_isnt_news_again_after_many_commits() {
+        let mut j = Journal::default();
+        let event = |id: &str, kind| Entry {
+            kind,
+            ..commit("r", id, 5)
+        };
+        let oid = "o".to_string();
+        let merged = event("merged:r#1", Kind::Merged { number: 1, oid });
+        let failing = event("failing:r#2@h", Kind::Failing { number: 2 });
+        j.add(merged.clone());
+        j.add(failing.clone());
+        for i in 0..MAX_ENTRIES {
+            j.add(commit("r", &format!("m{i}"), 5));
+        }
+        assert!(j.compact(6));
+        assert_eq!(j.entries().len(), MAX_ENTRIES);
+        assert_eq!(j.entries()[2].id, "m2", "the oldest commits went");
+        assert!(j.add(merged).is_none() && j.add(failing).is_none());
+        // By age they go like the rest.
+        assert!(j.compact(6 + KEEP_SECS));
+        assert!(j.entries().is_empty());
     }
 
     #[test]

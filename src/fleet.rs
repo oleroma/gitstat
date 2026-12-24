@@ -33,8 +33,10 @@ pub const MAX_RUNS: usize = 200;
 /// none is.
 const CLASH_EVERY: i64 = 60;
 const CLASH_EVERY_UNSEEN: i64 = 10 * 60;
-/// How soon what git gave no answer to is asked again.
+/// How soon what git gave no answer to is asked again: twice as long after each failure in a
+/// row, up to the second.
 const RETRY_SECS: i64 = 60;
+const LONGEST_RETRY_SECS: i64 = 3_600;
 /// The least time between two states worked out, but for what you did yourself: commits that
 /// pour in are taken together.
 const BUILD_GAP: Duration = Duration::from_millis(250);
@@ -108,8 +110,9 @@ pub struct Fleet {
     /// that a digest may lack it, so whether to show one isn't settled yet, and a look that ends
     /// before it marks nothing as seen.
     pub news_in: bool,
-    /// GitHub's pull requests were read in this run (or are turned off): before that,
-    /// `flight.needs_you` is short of them or goes by the last run's.
+    /// A poll of GitHub's pull requests has ended in this run (or they are turned off), so
+    /// `flight.needs_you` is as good as it gets: before that it is short of them or goes by the
+    /// last run's.
     pub prs_known: bool,
 }
 
@@ -343,8 +346,8 @@ struct Desk {
     /// By folder.
     repos: HashMap<PathBuf, Repo>,
     places: HashMap<PathBuf, (Option<crate::repo_config::Stamp>, Place)>,
-    /// The statuses git gave no answer about in time, and when to ask again.
-    unread: HashMap<PathBuf, (RepoStatus, i64)>,
+    /// The statuses git gave no answer about in time.
+    unread: HashMap<PathBuf, Unread>,
     prs: HashMap<PathBuf, Vec<Pr>>,
     /// The repos whose `prs` are the last run's: shown, and no news.
     old_prs: HashSet<PathBuf>,
@@ -352,9 +355,11 @@ struct Desk {
     asked: HashSet<PathBuf>,
     trunks: HashMap<PathBuf, Trunk>,
     prs_on: bool,
-    /// A poll of this run has ended that could read them.
+    /// A poll of this run has ended, whether or not it could read them.
     prs_read: bool,
-    /// Pull requests are off, or GitHub can't be read: a branch isn't held back for them.
+    /// The poll under way has read some repo's.
+    answered: bool,
+    /// The last poll could read no repo's: a branch isn't held back for them.
     prs_failed: bool,
     /// By repo key and pull request, with the head they are of.
     checks: HashMap<(String, u64), (String, Progress)>,
@@ -373,6 +378,15 @@ struct Desk {
     next: Option<i64>,
     /// `inflight.json` as it was last written.
     saved: String,
+}
+
+/// A status git gave no answer about in time.
+struct Unread {
+    status: RepoStatus,
+    /// When to ask again.
+    at: i64,
+    /// How long that was from the last try.
+    wait: i64,
 }
 
 /// A default branch that fails.
@@ -436,6 +450,7 @@ impl Desk {
             trunks: HashMap::new(),
             prs_on: false,
             prs_read: false,
+            answered: false,
             prs_failed: false,
             checks: HashMap::new(),
             trunk_job: HashMap::new(),
@@ -468,6 +483,8 @@ impl Desk {
                 self.prs_on = on;
                 if !on {
                     self.prs_read = false;
+                    self.answered = false;
+                    self.prs_failed = false;
                     self.prs.clear();
                     self.old_prs.clear();
                     self.asked.clear();
@@ -540,7 +557,10 @@ impl Desk {
             Some(()) => self.unread.remove(&status.path),
             None => {
                 let path = status.path.clone();
-                self.unread.insert(path, (status, now + RETRY_SECS))
+                let last = self.unread.get(&path).map(|u| u.wait);
+                let wait = last.map_or(RETRY_SECS, |w| (2 * w).min(LONGEST_RETRY_SECS));
+                let at = now + wait;
+                self.unread.insert(path, Unread { status, at, wait })
             }
         };
     }
@@ -562,8 +582,8 @@ impl Desk {
 
     /// Asks git again about what it gave no answer to, when it is time.
     fn read_again(&mut self, now: i64) {
-        let due = self.unread.extract_if(|_, (_, at)| *at <= now);
-        let due: Vec<RepoStatus> = due.map(|(_, (status, _))| status).collect();
+        let due = self.unread.values().filter(|u| u.at <= now);
+        let due: Vec<RepoStatus> = due.map(|u| u.status.clone()).collect();
         due.into_iter().for_each(|status| self.status(status, now));
     }
 
@@ -576,9 +596,11 @@ impl Desk {
         self.old_prs.retain(|p| !report.asked.contains(p));
         self.asked.extend(report.asked.iter().cloned());
         if report.last {
-            self.prs_failed = report.problem.is_some();
-            let some = self.prs.keys().any(|p| !self.old_prs.contains(p));
-            self.prs_read |= some || !self.prs_failed;
+            let answered = std::mem::take(&mut self.answered);
+            self.prs_failed = report.problem.is_some() && !answered;
+            self.prs_read = true;
+        } else {
+            self.answered |= !report.asked.is_empty();
         }
         for (path, prs) in &report.prs {
             if let Some(repo) = self.repos.get(path) {
@@ -766,7 +788,7 @@ impl Desk {
             let (asked, at) = self.compared.get(key)?;
             (asked.as_ref() != Some(ask)).then_some(at + self.look_every())
         });
-        let unread = self.unread.values().map(|(_, at)| *at);
+        let unread = self.unread.values().map(|u| u.at);
         match self.next.into_iter().chain(clash).chain(unread).min() {
             Some(at) => Duration::from_secs((at - now).clamp(1, 86_400) as u64),
             None => Duration::MAX,
@@ -775,6 +797,8 @@ impl Desk {
 
     /// Writes what changed.
     fn flush(&mut self, now: i64) {
+        let commons = self.repos.values().map(|r| r.place.common.as_path());
+        self.store.still_there(commons, now);
         self.store.flush(now);
         self.memory.forget_old(now);
         let red: serde_json::Map<String, Value> = self
@@ -1146,7 +1170,7 @@ mod tests {
     }
 
     #[test]
-    fn what_github_never_could_read_isnt_known() {
+    fn what_github_never_could_read_is_known_to_be_missing() {
         let dir = temp_dir("fleet-out-data");
         let mut desk = Desk::open(&dir, 0);
         desk.take(Cmd::Prs(true), 0);
@@ -1159,9 +1183,87 @@ mod tests {
             desk.take(Cmd::Github(Box::new(end)), 0);
             desk.build(0).0.prs_known
         };
-        assert!(!poll(Some("signed out")));
+        // Or the badge would say "checking" for as long as `gh` is missing.
+        assert!(poll(Some("signed out")));
         assert!(poll(None));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_repo_in_a_batch_that_failed_isnt_said_to_have_no_pull_request() {
+        let (dir, repo) = (temp_dir("fleet-batch-data"), repo("fleet-batch"));
+        let now = unix_now();
+        let mut desk = Desk::open(&dir, now);
+        desk.take(Cmd::Prs(true), now);
+        git(&repo, &["checkout", "-q", "-b", "claude/one"]);
+        write(&repo, "a", "one\n", "one");
+        desk.take(status(&repo), now);
+        let mut poll = |answers: Option<Report>| {
+            let end = Report {
+                last: true,
+                problem: Some("502".into()),
+                ..Default::default()
+            };
+            for part in answers.into_iter().chain([end]) {
+                desk.take(Cmd::Github(Box::new(part)), now);
+            }
+            desk.build(now).0.flight.rows.len()
+        };
+        let other = || Some(report(Path::new("other"), Vec::new(), Checks::None));
+        assert_eq!(poll(other()), 0, "held back");
+        assert_eq!(poll(None), 1, "GitHub can't be read at all");
+        assert_eq!(poll(other()), 0);
+        let own = Some(report(&repo, Vec::new(), Checks::None));
+        assert_eq!(poll(own), 1, "it has none");
+        for d in [dir, repo] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    /// Its status, sent once, is the only one gitstat gets of it while it runs.
+    #[test]
+    fn a_repo_quiet_while_gitstat_ran_isnt_new_after_a_restart() {
+        use gitstat_core::journal::KEEP_SECS;
+        let (dir, repo) = (temp_dir("fleet-quiet-data"), repo("fleet-quiet"));
+        let now = unix_now();
+        let mut desk = Desk::open(&dir, now);
+        desk.take(status(&repo), now);
+        desk.flush(now);
+        desk.flush(now + KEEP_SECS);
+        write(&repo, "a", "off", "while it was off");
+        let later = now + KEEP_SECS + 100;
+        let mut desk = Desk::open(&dir, later);
+        desk.take(status(&repo), later);
+        let last = desk.store.journal.entries().last().unwrap();
+        assert_eq!(
+            (last.subject.as_str(), last.old),
+            ("while it was off", false)
+        );
+        for d in [dir, repo] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    #[test]
+    fn what_git_keeps_failing_at_is_tried_ever_less_often() {
+        let (dir, repo) = (temp_dir("fleet-slow-data"), repo("fleet-slow"));
+        let now = unix_now();
+        let mut desk = Desk::open(&dir, now);
+        crate::git::calls::stick(&repo, Some("log"));
+        desk.take(status(&repo), now);
+        let mut at = now;
+        for wait in [60, 120, 240, 480, 960, 1_920, 3_600, 3_600] {
+            let unread = &desk.unread[&repo];
+            assert_eq!((unread.wait, unread.at), (wait, at + wait));
+            at += wait;
+            desk.read_again(at);
+        }
+        crate::git::calls::stick(&repo, None);
+        desk.read_again(at + LONGEST_RETRY_SECS);
+        assert!(desk.unread.is_empty());
+        for d in [dir, repo] {
+            let _ = std::fs::remove_dir_all(d);
+        }
     }
 
     #[test]

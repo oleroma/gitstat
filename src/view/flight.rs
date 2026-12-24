@@ -10,7 +10,7 @@ use super::{
 };
 use crate::clash::{Clash, Sure};
 use crate::config::Section;
-use crate::flight::{Listed, Row};
+use crate::flight::{Listed, Row, rest_words};
 use crate::git::RepoStatus;
 use crate::history::ago;
 use crate::motion::{self, STRENGTH_EPS, Spring};
@@ -135,7 +135,9 @@ fn lines(
         let now = unix_now();
         let ids = |rows: &[&Row]| rows.iter().map(|r| r.id.clone()).collect::<Vec<_>>();
         let is = [ids(&list.first), ids(&list.rest)];
-        let [first, rest] = gliding::order(mode, is, live, window);
+        let aside = list.rest.iter().filter(|r| r.aside);
+        let aside = aside.map(|r| r.id.as_str()).collect();
+        let [first, rest] = gliding::order(mode, is, &aside, &state.filter, live, window);
         let by_id: HashMap<&str, &Row> = list
             .first
             .iter()
@@ -149,8 +151,10 @@ fn lines(
         };
         if !folded {
             out.extend(first.into_iter().filter_map(row));
-            if !list.rest.is_empty() {
-                out.push((Line::Rest, rest_line(&list, older, p)));
+            if !rest.is_empty() {
+                let rest = rest.iter().filter_map(|id| by_id.get(id.as_str()).copied());
+                let words = rest_words(&rest.collect::<Vec<_>>());
+                out.push((Line::Rest, rest_line(words, older, p)));
             }
             if older {
                 out.extend(rest.into_iter().filter_map(row));
@@ -215,7 +219,7 @@ fn heading(list: &Listed, folded: bool, p: &Palette) -> AnyElement {
 }
 
 /// `9 older`: opens the rest of the rows, or folds them again.
-fn rest_line(list: &Listed, open: bool, p: &Palette) -> AnyElement {
+fn rest_line(words: String, open: bool, p: &Palette) -> AnyElement {
     div()
         .id("prs-older")
         .flex()
@@ -227,13 +231,7 @@ fn rest_line(list: &Listed, open: bool, p: &Palette) -> AnyElement {
         .text_color(p.muted)
         .cursor_pointer()
         .child(motion::lit(p.wash(0.0), true))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .child(text(list.rest_words())),
-        )
+        .child(div().flex_1().min_w_0().truncate().child(text(words)))
         .child(div().flex_none().child(text(if open { "▾" } else { "▸" })))
         .on_click(|_, window, cx| {
             // A flip under way turns the list as it is.

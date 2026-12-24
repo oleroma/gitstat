@@ -1079,6 +1079,17 @@ fn git_within(repo: &Path, args: &[&str], limit: Limit) -> Result<Output, String
     }
 }
 
+/// Like [`git`], but a partial clone downloads nothing for it: the call fails where it needs an
+/// object that isn't there. For what gitstat reads by itself, that nobody asked to see.
+pub(crate) fn git_offline(repo: &Path, args: &[&str], timeout: Duration) -> Result<Output, String> {
+    let limit = Limit::total(timeout);
+    match repo_config::guard(repo) {
+        Guard::Safe => run_git(Some(repo), args, &repo_config::OFFLINE_ENV, limit),
+        // Offline already.
+        _ => git_within(repo, args, limit),
+    }
+}
+
 /// Like [`git`] with `env` set, for a repo whose config is known to be harmless only.
 #[cfg(any(windows, test))]
 pub(crate) fn git_env(

@@ -113,9 +113,9 @@ fn sync_monitors(cx: &mut App) {
 /// Tells the readers beside the monitors which repos there are.
 fn send_repos(cx: &App) {
     let state = cx.global::<Ui>().state.read(cx);
-    let (repos, complete) = (state.all_repos(), state.all_listed());
     let shared = cx.global::<Shared>();
-    shared.fleet.keep(repos.clone());
+    shared.fleet.keep(state.kept_repos());
+    let (repos, complete) = (state.all_repos(), state.all_listed());
     shared.github.set_repos(repos, complete);
 }
 
