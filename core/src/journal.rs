@@ -199,6 +199,11 @@ impl Journal {
         self.entries.last()
     }
 
+    /// Whether there are enough entries past the most kept to be worth dropping.
+    pub fn overfull(&self) -> bool {
+        self.entries.len() > MAX_ENTRIES + MAX_ENTRIES / 10
+    }
+
     /// Drops what is older than [`KEEP_SECS`], and the oldest past the most kept. True when
     /// anything went.
     pub fn compact(&mut self, now: i64) -> bool {
@@ -312,8 +317,10 @@ pub(crate) mod tests {
         for i in 0..MAX_ENTRIES + 5 {
             j.add(commit("r", &format!("m{i}"), 15 * day));
         }
+        assert!(!j.overfull());
         j.compact(15 * day);
         assert_eq!(j.entries().len(), MAX_ENTRIES);
+        assert_eq!(j.entries()[0].id, "m5", "the oldest went");
     }
 
     #[test]

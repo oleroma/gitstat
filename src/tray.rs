@@ -407,6 +407,12 @@ impl Tray {
     }
 }
 
+/// Whether how the repos stand is known: not "all current" by the last run
+/// or by what is on disk alone, until each was fetched once.
+pub fn known(state: &crate::state::AppState) -> bool {
+    state.has_result && (!state.provisional || state.unsynced() > 0)
+}
+
 pub fn summary(snap: &TraySnapshot, unsynced: usize) -> String {
     if let Some(problem) = snap.problem {
         return problem.to_string();

@@ -129,8 +129,9 @@ pub struct Spec {
     pub size: (i32, i32),
     /// The health row's three counts' widths, when it shows.
     pub health: Option<[i32; 3]>,
-    /// The width of the words beside the day's strip, when it shows.
-    pub day: Option<i32>,
+    /// The width of the words beside the day's strip, when it shows, and how
+    /// far its room is open, 0 to 1.
+    pub day: Option<(i32, f32)>,
     /// How tall what came in since you looked is under the top bar, logical
     /// px: 0 while it doesn't show.
     pub digest: f32,
@@ -265,7 +266,7 @@ pub fn layout(spec: &Spec) -> Layout {
     let top = CAPTION;
     // The day's strip lies under the titles and the buttons, which stay
     // where they are without it.
-    let day_h = spec.day.map_or(0.0, |_| day::OVER + day::TALL);
+    let day_h = spec.day.map_or(0.0, |(_, open)| day::room(open, s));
     let header_h = PAD_Y + titles_h + day_h + PAD_Y + 1.0;
     // The refresh button: its words with room around them.
     let refresh_h = line_height(SMALL) + 8.0;
@@ -337,7 +338,7 @@ pub fn layout(spec: &Spec) -> Layout {
         subline: line_box(top + PAD_Y + line_height(HEADLINE), TINY),
         bar,
         counts,
-        day: spec.day.map(|words| {
+        day: spec.day.map(|(words, _)| {
             let at = e(top + PAD_Y + titles_h + day::OVER);
             day::place(titles_left, w - e(PAD_X), at, words, BARS, s)
         }),
@@ -626,7 +627,7 @@ mod tests {
         for scale in SCALES {
             let plain = layout(&spec(scale));
             let l = layout(&Spec {
-                day: Some(px(28.0, scale)),
+                day: Some((px(28.0, scale), 1.0)),
                 digest: 275.0,
                 ..spec(scale)
             });

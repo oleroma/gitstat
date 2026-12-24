@@ -5,7 +5,7 @@
 //! something in it changed, and the views read that as it is. Nothing here writes to a repo or to
 //! GitHub, and it wakes up by itself only when time alone changes what is shown.
 
-use crate::clash::{Ask, Clashes, Found};
+use crate::clash::{Ask, Clashes, Found, Looked};
 use crate::flight::{self, Flight, Repo, Row, Sources};
 use crate::git::RepoStatus;
 use crate::github::{Checks, Pr, Report, Trunk};
@@ -24,13 +24,25 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How far back the runs of work go, and how many there are at most.
-const RUNS_SECS: i64 = 2 * 86_400;
-const MAX_RUNS: usize = 200;
-/// The least time between two looks for clashes in one repo.
+pub const RUNS_SECS: i64 = 2 * 86_400;
+pub const MAX_RUNS: usize = 200;
+/// The least time between two looks for clashes in one repo, while a view is open and while
+/// none is.
 const CLASH_EVERY: i64 = 60;
+const CLASH_EVERY_UNSEEN: i64 = 10 * 60;
+/// How soon what git gave no answer to is asked again.
+const RETRY_SECS: i64 = 60;
+/// The least time between two states worked out, but for what you did yourself: commits that
+/// pour in are taken together.
+const BUILD_GAP: Duration = Duration::from_millis(250);
+/// A default branch that failed counts as fine once its commits have had no checks for this
+/// long: a new commit has none at first, and one may touch nothing they run for.
+const NO_CHECKS_SECS: i64 = 6 * 3_600;
+/// The longest gitstat's quitting waits for the fleet.
+const LONGEST_FINISH: Duration = Duration::from_secs(3);
 
 /// A default branch whose checks fail.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -92,6 +104,13 @@ pub struct Fleet {
     pub runs: Vec<RunRow>,
     /// By folder.
     pub main_failing: HashMap<PathBuf, MainFailing>,
+    /// What came in while gitstat was off is in: the first fetch of every repo has ended. Before
+    /// that a digest may lack it, so whether to show one isn't settled yet, and a look that ends
+    /// before it marks nothing as seen.
+    pub news_in: bool,
+    /// GitHub's pull requests were read in this run (or are turned off): before that,
+    /// `flight.needs_you` is short of them or goes by the last run's.
+    pub prs_known: bool,
 }
 
 impl Fleet {
@@ -132,9 +151,17 @@ enum Cmd {
     Keep(Vec<PathBuf>),
     Github(Box<Report>),
     Prs(bool),
+    /// The pull requests the last run left.
+    Restored(HashMap<PathBuf, Vec<Pr>>),
+    /// The first fetch of every repo has ended.
+    Swept,
+    /// What a look for clashes found, by the repo's key and what was asked.
+    Looked(String, Ask, Looked),
     Opened(i64),
     Closed(i64),
     Aside(String, bool),
+    /// Writes all there is to keep, says so, and ends.
+    Finish(mpsc::Sender<()>),
     Shutdown,
 }
 
@@ -148,9 +175,10 @@ impl Worker {
     /// `dir` is gitstat's data folder.
     pub fn start(dir: PathBuf, sink: impl Fn(Arc<Fleet>, Vec<String>) + Send + 'static) -> Worker {
         let (tx, rx) = mpsc::channel();
+        let looks = look_for_clashes(dir.join("merge"), tx.clone());
         let _ = thread::Builder::new()
             .name("gitstat-fleet".into())
-            .spawn(move || run(Desk::open(&dir, unix_now()), rx, sink));
+            .spawn(move || run(Desk::open(&dir, unix_now()), rx, looks, sink));
         Worker { tx }
     }
 
@@ -170,6 +198,24 @@ impl Worker {
     /// Whether pull requests are read at all.
     pub fn prs(&self, on: bool) {
         let _ = self.tx.send(Cmd::Prs(on));
+    }
+
+    /// The pull requests the last run left, to show until GitHub is read: nothing in them is
+    /// news. After [`Worker::prs`].
+    pub fn restored(&self, prs: HashMap<PathBuf, Vec<Pr>>) {
+        let _ = self.tx.send(Cmd::Restored(prs));
+    }
+
+    /// The first fetch of every repo has ended, and its status was sent.
+    pub fn swept(&self) {
+        let _ = self.tx.send(Cmd::Swept);
+    }
+
+    /// Ends the thread and waits until all it keeps is written, though not for ever.
+    pub fn finish(&self) {
+        let (done, wait) = mpsc::channel();
+        let _ = self.tx.send(Cmd::Finish(done));
+        let _ = wait.recv_timeout(LONGEST_FINISH);
     }
 
     /// The panel or the window opened, the first of them.
@@ -194,39 +240,90 @@ impl Drop for Worker {
     }
 }
 
-fn run(mut desk: Desk, rx: mpsc::Receiver<Cmd>, sink: impl Fn(Arc<Fleet>, Vec<String>)) {
+/// For the thread that looks for clashes, one repo at a time.
+enum Look {
+    At(PathBuf, String, Ask),
+    /// The repos there are.
+    Keep(Vec<PathBuf>),
+}
+
+/// Starts the thread that looks for clashes, which can take many git calls: the rest doesn't
+/// wait for them. It answers with [`Cmd::Looked`] and ends when nothing can ask it any more.
+fn look_for_clashes(dir: PathBuf, tx: mpsc::Sender<Cmd>) -> mpsc::Sender<Look> {
+    let (looks, asked) = mpsc::channel();
+    let look = move || {
+        let mut clashes = Clashes::new(dir);
+        for look in asked {
+            match look {
+                Look::At(path, key, ask) => {
+                    let looked = clashes.look(&path, &ask);
+                    let _ = tx.send(Cmd::Looked(key, ask, looked));
+                }
+                Look::Keep(repos) => clashes.forget(|p| repos.iter().any(|r| r == p)),
+            }
+        }
+    };
+    let _ = thread::Builder::new()
+        .name("gitstat-clashes".into())
+        .spawn(look);
+    looks
+}
+
+fn run(
+    mut desk: Desk,
+    rx: mpsc::Receiver<Cmd>,
+    looks: mpsc::Sender<Look>,
+    sink: impl Fn(Arc<Fleet>, Vec<String>),
+) {
     let mut last = Fleet::default();
     let mut wait = Duration::MAX;
+    let mut built: Option<Instant> = None;
     loop {
         let mut cmd = match wait {
             Duration::MAX => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
             wait => rx.recv_timeout(wait),
         };
         // Everything that is waiting, then one state for all of it.
+        let mut yours = false;
         loop {
             match cmd {
+                Ok(Cmd::Finish(done)) => {
+                    desk.flush(unix_now());
+                    let _ = done.send(());
+                    return;
+                }
                 Ok(Cmd::Shutdown) | Err(RecvTimeoutError::Disconnected) => {
                     desk.flush(unix_now());
                     return;
                 }
-                Ok(c) => desk.take(c, unix_now()),
+                Ok(c) => {
+                    yours |= matches!(c, Cmd::Aside(..) | Cmd::Opened(_) | Cmd::Closed(_));
+                    if let Cmd::Keep(repos) = &c {
+                        let _ = looks.send(Look::Keep(repos.clone()));
+                    }
+                    desk.take(c, unix_now());
+                }
                 Err(RecvTimeoutError::Timeout) => break,
             }
-            cmd = rx.try_recv().map_err(|_| RecvTimeoutError::Timeout);
+            let left = built.map_or(Duration::ZERO, |at| BUILD_GAP.saturating_sub(at.elapsed()));
+            cmd = match yours || left.is_zero() {
+                true => rx.try_recv().map_err(|_| RecvTimeoutError::Timeout),
+                false => rx.recv_timeout(left),
+            };
         }
         let now = unix_now();
+        desk.read_again(now);
         let (fleet, ready) = desk.build(now);
+        built = Some(Instant::now());
         if fleet != last || !ready.is_empty() {
             sink(Arc::new(fleet.clone()), ready);
             last = fleet;
         }
         desk.flush(now);
-        // The slowest part last, one repo at a time, so a commit that lands meanwhile waits for
-        // no more than that.
-        wait = match desk.look_for_clashes(now) {
-            true => Duration::ZERO,
-            false => desk.wait(unix_now()),
-        };
+        if let Some((path, key, ask)) = desk.next_look(now) {
+            let _ = looks.send(Look::At(path, key, ask));
+        }
+        wait = desk.wait(unix_now());
     }
 }
 
@@ -238,31 +335,68 @@ struct Desk {
     /// The view that is open: the journal's place when it opened, and when.
     open: Option<(u64, i64)>,
     memory: Memory,
-    /// Each red default branch by repo key: the commit it began at, and when.
-    red: BTreeMap<String, (String, i64)>,
+    /// The first fetch of every repo has ended.
+    swept: bool,
+    /// Each red default branch by repo key.
+    red: BTreeMap<String, Red>,
     past: Past,
     /// By folder.
     repos: HashMap<PathBuf, Repo>,
     places: HashMap<PathBuf, (Option<crate::repo_config::Stamp>, Place)>,
+    /// The statuses git gave no answer about in time, and when to ask again.
+    unread: HashMap<PathBuf, (RepoStatus, i64)>,
     prs: HashMap<PathBuf, Vec<Pr>>,
+    /// The repos whose `prs` are the last run's: shown, and no news.
+    old_prs: HashSet<PathBuf>,
+    /// The repos GitHub was asked about.
+    asked: HashSet<PathBuf>,
     trunks: HashMap<PathBuf, Trunk>,
     prs_on: bool,
+    /// A poll of this run has ended that could read them.
+    prs_read: bool,
     /// Pull requests are off, or GitHub can't be read: a branch isn't held back for them.
     prs_failed: bool,
     /// By repo key and pull request, with the head they are of.
     checks: HashMap<(String, u64), (String, Progress)>,
     /// The failed job of each default branch, by repo key, with its commit.
     trunk_job: HashMap<String, (String, (String, Option<String>))>,
-    clashes: Clashes,
-    /// By repo key: what was compared, and when.
-    compared: HashMap<String, (Ask, i64)>,
+    /// By repo key: what was compared, and when. Nothing when that isn't finished.
+    compared: HashMap<String, (Option<Ask>, i64)>,
+    /// A look for clashes is under way.
+    looking: bool,
     asks: Vec<(PathBuf, String, Ask)>,
     found: HashMap<String, HashMap<String, Found>>,
     rows: Vec<Row>,
+    /// The ids of those whose pull requests this run read.
+    shown: HashSet<String>,
     /// When time alone next changes something.
     next: Option<i64>,
     /// `inflight.json` as it was last written.
     saved: String,
+}
+
+/// A default branch that fails.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Red {
+    /// The first commit seen failing, and when it was seen.
+    began: String,
+    since: i64,
+    /// Since when its newest commits have had no checks at all.
+    unchecked: Option<i64>,
+}
+
+impl Red {
+    fn to_json(&self) -> Value {
+        json!([self.began, self.since, self.unchecked])
+    }
+
+    fn from_json(v: &Value) -> Option<Red> {
+        Some(Red {
+            began: v[0].as_str()?.to_string(),
+            since: v[1].as_i64()?,
+            unchecked: v[2].as_i64(),
+        })
+    }
 }
 
 const INFLIGHT: &str = "inflight.json";
@@ -287,26 +421,30 @@ impl Desk {
             store,
             seen,
             open: None,
+            swept: false,
             memory: Memory::from_json(&inflight["rows"]),
             red: red
-                .filter_map(|(k, v)| {
-                    Some((k.clone(), (v[0].as_str()?.to_string(), v[1].as_i64()?)))
-                })
+                .filter_map(|(k, v)| Some((k.clone(), Red::from_json(v)?)))
                 .collect(),
             past: load_json(&dir.join(CHECKS)).map_or_else(Past::default, |v| Past::from_json(&v)),
             repos: HashMap::new(),
             places: HashMap::new(),
+            unread: HashMap::new(),
             prs: HashMap::new(),
+            old_prs: HashSet::new(),
+            asked: HashSet::new(),
             trunks: HashMap::new(),
             prs_on: false,
+            prs_read: false,
             prs_failed: false,
             checks: HashMap::new(),
             trunk_job: HashMap::new(),
-            clashes: Clashes::new(dir.join("merge")),
             compared: HashMap::new(),
+            looking: false,
             asks: Vec::new(),
             found: HashMap::new(),
             rows: Vec::new(),
+            shown: HashSet::new(),
             next: None,
             saved: String::new(),
         }
@@ -314,23 +452,44 @@ impl Desk {
 
     fn take(&mut self, cmd: Cmd, now: i64) {
         match cmd {
-            Cmd::Status(status) => self.status(&status, now),
+            Cmd::Status(status) => self.status(*status, now),
             Cmd::Keep(repos) => {
                 let keep = |p: &Path| repos.iter().any(|r| r == p);
                 self.repos.retain(|p, _| keep(p));
                 self.places.retain(|p, _| keep(p));
+                self.unread.retain(|p, _| keep(p));
                 self.prs.retain(|p, _| keep(p));
+                self.old_prs.retain(|p| keep(p));
+                self.asked.retain(|p| keep(p));
                 self.trunks.retain(|p, _| keep(p));
-                self.clashes.forget(keep);
             }
             Cmd::Github(report) => self.github(&report, now),
             Cmd::Prs(on) => {
                 self.prs_on = on;
                 if !on {
+                    self.prs_read = false;
                     self.prs.clear();
+                    self.old_prs.clear();
+                    self.asked.clear();
                     self.trunks.clear();
                     self.checks.clear();
                 }
+            }
+            Cmd::Restored(prs) if self.prs_on => {
+                for (path, prs) in prs {
+                    if !self.prs.contains_key(&path) {
+                        self.old_prs.insert(path.clone());
+                        self.prs.insert(path, prs);
+                    }
+                }
+            }
+            Cmd::Restored(_) => {}
+            Cmd::Swept => self.swept = true,
+            Cmd::Looked(key, ask, looked) => {
+                self.looking = false;
+                self.found.insert(key.clone(), looked.found);
+                self.compared
+                    .insert(key, (looked.whole.then_some(ask), now));
             }
             Cmd::Opened(at) => {
                 let place = self.store.journal.next_at_least(0);
@@ -338,6 +497,7 @@ impl Desk {
             }
             Cmd::Closed(at) => {
                 if let Some((place, opened)) = self.open.take()
+                    && self.swept
                     && self.seen.looked(place, opened, at)
                 {
                     let text = self.seen.to_json().to_string();
@@ -351,7 +511,7 @@ impl Desk {
                     flight::set_aside(row, pr, aside, &mut self.memory);
                 }
             }
-            Cmd::Shutdown => {}
+            Cmd::Finish(_) | Cmd::Shutdown => {}
         }
     }
 
@@ -370,21 +530,41 @@ impl Desk {
         Some(place)
     }
 
-    fn status(&mut self, status: &RepoStatus, now: i64) {
+    fn status(&mut self, status: RepoStatus, now: i64) {
         // One that couldn't be read keeps what it had.
         if status.remote_only || status.tips.is_empty() {
             return;
         }
-        let Some(place) = self.place(status) else {
-            return;
+        // The next check may find the same status, and then it isn't sent again.
+        match self.read(&status, now) {
+            Some(()) => self.unread.remove(&status.path),
+            None => {
+                let path = status.path.clone();
+                self.unread.insert(path, (status, now + RETRY_SECS))
+            }
         };
-        self.store.arrived(&place, status, now);
+    }
+
+    /// Takes in a status and what arrived with it; `None` when git gave no answer.
+    fn read(&mut self, status: &RepoStatus, now: i64) -> Option<()> {
+        let place = self.place(status)?;
+        let arrived = self.store.arrived(&place, status, now);
         // Pull requests that came in before the repo's first status.
-        if let Some(prs) = self.prs.get(&status.path) {
+        if let Some(prs) = self.prs.get(&status.path)
+            && !self.old_prs.contains(&status.path)
+        {
             self.store.pulls(&place.key, prs, now);
         }
         self.repos
             .insert(status.path.clone(), Repo::new(place, status));
+        arrived.ok().map(drop)
+    }
+
+    /// Asks git again about what it gave no answer to, when it is time.
+    fn read_again(&mut self, now: i64) {
+        let due = self.unread.extract_if(|_, (_, at)| *at <= now);
+        let due: Vec<RepoStatus> = due.map(|(_, (status, _))| status).collect();
+        due.into_iter().for_each(|status| self.status(status, now));
     }
 
     fn github(&mut self, report: &Report, now: i64) {
@@ -393,8 +573,12 @@ impl Desk {
         }
         report.merge(&report.prs, &mut self.prs);
         report.merge(&report.trunks, &mut self.trunks);
+        self.old_prs.retain(|p| !report.asked.contains(p));
+        self.asked.extend(report.asked.iter().cloned());
         if report.last {
             self.prs_failed = report.problem.is_some();
+            let some = self.prs.keys().any(|p| !self.old_prs.contains(p));
+            self.prs_read |= some || !self.prs_failed;
         }
         for (path, prs) in &report.prs {
             if let Some(repo) = self.repos.get(path) {
@@ -444,13 +628,14 @@ impl Desk {
         let src = Sources {
             repos: repos.clone(),
             prs: &self.prs,
+            asked: &self.asked,
             prs_on: self.prs_on && !self.prs_failed,
             checks: &self.checks,
             journal: &self.store.journal,
             clashes: &self.found,
             now,
         };
-        let built = flight::build(&src, &mut self.memory, &self.rows);
+        let built = flight::build(&src, &mut self.memory, &self.shown);
         let main_failing = main_failing(&repos, &self.trunks, &mut self.red, &self.trunk_job, now);
 
         let mut places: HashMap<String, (PathBuf, String)> = HashMap::new();
@@ -502,10 +687,14 @@ impl Desk {
             flight: built.flight,
             places,
             day,
+            news_in: self.swept,
+            prs_known: self.prs_read || !self.prs_on,
         };
         let bars = (!fleet.day.bars.is_empty()).then_some(fleet.day.end);
         self.next = built.next.into_iter().chain(bars).min();
         self.rows.clone_from(&fleet.flight.rows);
+        let read = self.rows.iter().filter(|r| !self.old_prs.contains(&r.repo));
+        self.shown = read.map(|r| r.id.clone()).collect();
         self.asks = built.asks;
         let ready = built.ready.into_iter().map(|(repo, title, passed)| {
             let checks = if passed { ", checks pass" } else { "" };
@@ -540,32 +729,45 @@ impl Desk {
         })
     }
 
-    /// Compares the live branches of the first repo whose branches moved since they last were,
-    /// no sooner than a minute after. True when it did.
-    fn look_for_clashes(&mut self, now: i64) -> bool {
+    /// The least time between two looks at one repo: they cost many git calls when main moves,
+    /// and with no view open nobody sees them.
+    fn look_every(&self) -> i64 {
+        match self.open {
+            Some(_) => CLASH_EVERY,
+            None => CLASH_EVERY_UNSEEN,
+        }
+    }
+
+    /// The first repo whose live branches moved since they were last compared, to compare them
+    /// again: one at a time, until [`Cmd::Looked`] says it is done.
+    fn next_look(&mut self, now: i64) -> Option<(PathBuf, String, Ask)> {
         let known: HashSet<&String> = self.asks.iter().map(|(_, key, _)| key).collect();
         self.found.retain(|key, _| known.contains(key));
         self.compared.retain(|key, _| known.contains(key));
+        if self.looking {
+            return None;
+        }
+        let every = self.look_every();
         let due = self.asks.iter().find(|(_, key, ask)| {
             let last = self.compared.get(key);
-            last.is_none_or(|(asked, at)| asked != ask && !(0..CLASH_EVERY).contains(&(now - at)))
+            last.is_none_or(|(asked, at)| {
+                asked.as_ref() != Some(ask) && !(0..every).contains(&(now - at))
+            })
         });
-        let Some((path, key, ask)) = due.cloned() else {
-            return false;
-        };
-        let found = self.clashes.look(&path, &ask);
-        self.found.insert(key.clone(), found);
-        self.compared.insert(key, (ask, now));
-        true
+        self.looking = due.is_some();
+        due.cloned()
     }
 
     /// How long until something changes by itself.
     fn wait(&self, now: i64) -> Duration {
-        let clash = self.asks.iter().filter_map(|(_, key, ask)| {
+        // The look under way says so itself when it is done.
+        let asks = self.asks.iter().filter(|_| !self.looking);
+        let clash = asks.filter_map(|(_, key, ask)| {
             let (asked, at) = self.compared.get(key)?;
-            (asked != ask).then_some(at + CLASH_EVERY)
+            (asked.as_ref() != Some(ask)).then_some(at + self.look_every())
         });
-        match self.next.into_iter().chain(clash).min() {
+        let unread = self.unread.values().map(|(_, at)| *at);
+        match self.next.into_iter().chain(clash).chain(unread).min() {
             Some(at) => Duration::from_secs((at - now).clamp(1, 86_400) as u64),
             None => Duration::MAX,
         }
@@ -578,7 +780,7 @@ impl Desk {
         let red: serde_json::Map<String, Value> = self
             .red
             .iter()
-            .map(|(k, (id, at))| (k.clone(), json!([id, at])))
+            .map(|(k, red)| (k.clone(), red.to_json()))
             .collect();
         let text = json!({"rows": self.memory.to_json(), "red": red}).to_string();
         if text != self.saved && save(&self.dir.join(INFLIGHT), text.as_bytes()) {
@@ -587,12 +789,12 @@ impl Desk {
     }
 }
 
-/// The default branches that fail now. One stays red while its next commit's checks run, and
-/// `red` keeps the commit it began at until one passes.
+/// The default branches that fail now. One stays red while its next commit's checks run or
+/// haven't begun, and `red` keeps the commit it began at until one passes.
 fn main_failing(
     repos: &[&Repo],
     trunks: &HashMap<PathBuf, Trunk>,
-    red: &mut BTreeMap<String, (String, i64)>,
+    red: &mut BTreeMap<String, Red>,
     jobs: &HashMap<String, (String, (String, Option<String>))>,
     now: i64,
 ) -> HashMap<PathBuf, MainFailing> {
@@ -604,15 +806,29 @@ fn main_failing(
         };
         match trunk.checks {
             Checks::Failing => {
-                red.entry(key.clone())
-                    .or_insert_with(|| (trunk.oid.clone(), now));
+                let new = || Red {
+                    began: trunk.oid.clone(),
+                    since: now,
+                    unchecked: None,
+                };
+                red.entry(key.clone()).or_insert_with(new).unchecked = None;
             }
-            Checks::Passing | Checks::None => {
+            Checks::Passing => {
                 red.remove(key);
             }
-            Checks::Pending => {}
+            Checks::None => {
+                let left = |r: &mut Red| now - *r.unchecked.get_or_insert(now) < NO_CHECKS_SECS;
+                if red.get_mut(key).is_some_and(|r| !left(r)) {
+                    red.remove(key);
+                }
+            }
+            Checks::Pending => {
+                if let Some(red) = red.get_mut(key) {
+                    red.unchecked = None;
+                }
+            }
         }
-        let Some((began, since)) = red.get(key) else {
+        let Some(Red { began, since, .. }) = red.get(key) else {
             continue;
         };
         let job = jobs.get(key).filter(|(head, _)| *head == trunk.oid);
@@ -671,6 +887,17 @@ mod tests {
             trunks: HashMap::from([(repo.into(), trunk)]),
             ..Default::default()
         }
+    }
+
+    /// What the clash thread does with the next repo to look at; false when there is none.
+    fn look(desk: &mut Desk, clashes: &mut Clashes, now: i64) -> bool {
+        let Some((path, key, ask)) = desk.next_look(now) else {
+            return false;
+        };
+        assert!(desk.next_look(now).is_none(), "one at a time");
+        let looked = clashes.look(&path, &ask);
+        desk.take(Cmd::Looked(key, ask, looked), now);
+        true
     }
 
     /// The base commit's run and one for each agent, also as text to copy.
@@ -737,6 +964,7 @@ mod tests {
                     started: Some(now),
                     ended: None,
                     url: None,
+                    workflow: String::new(),
                 }],
                 more: false,
             },
@@ -747,8 +975,12 @@ mod tests {
         };
         desk.take(Cmd::Github(Box::new(answer)), now);
         desk.build(now);
-        assert!(desk.look_for_clashes(now), "both are live");
-        assert!(!desk.look_for_clashes(now + 999), "nothing moved since");
+        let mut clashes = Clashes::new(dir.join("merge"));
+        assert!(look(&mut desk, &mut clashes, now), "both are live");
+        assert!(
+            !look(&mut desk, &mut clashes, now + 999),
+            "nothing moved since"
+        );
         let later = now + 700;
         let (f, ready) = desk.build(later);
         assert!(ready.is_empty());
@@ -767,6 +999,7 @@ mod tests {
         assert_runs(&f, later);
 
         // Looked at, then gitstat starts again: the wait goes on, nothing is new.
+        desk.take(Cmd::Swept, later);
         desk.take(Cmd::Opened(later), later);
         desk.take(Cmd::Closed(later + 5), later + 5);
         desk.flush(later);
@@ -841,6 +1074,188 @@ mod tests {
         for d in [dir, repo] {
             let _ = std::fs::remove_dir_all(d);
         }
+    }
+
+    #[test]
+    fn a_red_main_stays_red_while_a_commit_has_no_checks_yet() {
+        let (dir, repo) = (temp_dir("fleet-red-data"), repo("fleet-red"));
+        let mut desk = Desk::open(&dir, 0);
+        desk.take(Cmd::Prs(true), 0);
+        desk.take(status(&repo), 0);
+        let mut red = |checks, now| {
+            let report = report(&repo, Vec::new(), checks);
+            desk.take(Cmd::Github(Box::new(report)), now);
+            let failing = desk.build(now).0.main_failing;
+            failing.get(&repo).map(|f| f.since)
+        };
+        assert_eq!(red(Checks::Failing, 1_000), Some(1_000));
+        assert_eq!(red(Checks::None, 2_000), Some(1_000));
+        assert_eq!(red(Checks::Pending, 3_000), Some(1_000));
+        assert_eq!(red(Checks::None, 4_000), Some(1_000));
+        assert_eq!(red(Checks::None, 3_999 + NO_CHECKS_SECS), Some(1_000));
+        assert_eq!(red(Checks::None, 4_000 + NO_CHECKS_SECS), None);
+        assert_eq!(red(Checks::Failing, 90_000), Some(90_000));
+        assert_eq!(red(Checks::Passing, 90_001), None);
+        for d in [dir, repo] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    #[test]
+    fn the_last_runs_pull_requests_show_and_are_no_news() {
+        let (dir, repo) = (temp_dir("fleet-old-data"), repo("fleet-old"));
+        let now = unix_now();
+        let mut desk = Desk::open(&dir, now);
+        desk.take(Cmd::Prs(true), now);
+        git(&repo, &["checkout", "-q", "-b", "claude/one"]);
+        write(&repo, "a", "one\n", "one");
+        let mut pr = Pr {
+            head_branch: "claude/one".into(),
+            head_oid: git(&repo, &["rev-parse", "HEAD"]),
+            checks: Checks::Pending,
+            ..tests_pr()
+        };
+        let merged = Pr {
+            number: 9,
+            state: crate::github::PrState::Merged,
+            merged_at: "2999-01-01T00:00:00Z".into(),
+            ..tests_pr()
+        };
+        let restored = HashMap::from([(repo.clone(), vec![pr.clone(), merged])]);
+        desk.take(Cmd::Restored(restored), now);
+        desk.take(status(&repo), now);
+        let later = now + 7_200;
+        let (f, ready) = desk.build(later);
+        assert_eq!((f.flight.rows.len(), f.flight.working), (1, 1));
+        assert!(ready.is_empty() && !f.prs_known);
+        assert_eq!(f.digest(later).counts.merged, 0);
+        // The first poll finds it ready: it may have been for long.
+        pr.checks = Checks::Passing;
+        let mut end = report(&repo, vec![pr.clone()], Checks::Passing);
+        end.last = true;
+        desk.take(Cmd::Github(Box::new(end)), later);
+        let (f, ready) = desk.build(later);
+        assert_eq!((f.flight.needs_you, ready.len()), (1, 0));
+        assert!(f.prs_known);
+        // Turned off, there is nothing to wait for.
+        desk.take(Cmd::Prs(false), later);
+        assert!(desk.build(later).0.prs_known);
+        for d in [dir, repo] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    #[test]
+    fn what_github_never_could_read_isnt_known() {
+        let dir = temp_dir("fleet-out-data");
+        let mut desk = Desk::open(&dir, 0);
+        desk.take(Cmd::Prs(true), 0);
+        let mut poll = |problem: Option<&str>| {
+            let end = Report {
+                last: true,
+                problem: problem.map(str::to_string),
+                ..Default::default()
+            };
+            desk.take(Cmd::Github(Box::new(end)), 0);
+            desk.build(0).0.prs_known
+        };
+        assert!(!poll(Some("signed out")));
+        assert!(poll(None));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_journal_read_git_gave_no_answer_to_is_tried_again() {
+        use crate::git::calls::stick;
+        let (dir, repo) = (temp_dir("fleet-retry-data"), repo("fleet-retry"));
+        let now = unix_now();
+        let mut desk = Desk::open(&dir, now);
+        for stuck in ["log", "remote get-url"] {
+            // With another config the repo's address is asked for again.
+            git(&repo, &["config", "x.y", stuck]);
+            write(&repo, "a", stuck, stuck);
+            let new = status(&repo);
+            stick(&repo, Some(stuck));
+            let before = desk.store.journal.entries().len();
+            desk.take(new, now);
+            assert_eq!(desk.store.journal.entries().len(), before, "{stuck}");
+            desk.build(now);
+            assert!(desk.wait(now) <= Duration::from_secs(RETRY_SECS as u64));
+            stick(&repo, None);
+            desk.read_again(now + RETRY_SECS - 1);
+            assert_eq!(desk.store.journal.entries().len(), before, "{stuck}");
+            desk.read_again(now + RETRY_SECS);
+            let last = desk.store.journal.entries().last().unwrap();
+            assert_eq!((last.subject.as_str(), last.repo.as_str()), (stuck, "o/r"));
+            assert!(desk.unread.is_empty());
+        }
+        for d in [dir, repo] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    #[test]
+    fn clashes_are_looked_for_seldom_while_nobody_looks() {
+        let dir = temp_dir("fleet-idle-data");
+        let mut desk = Desk::open(&dir, 0);
+        let live = |tip: &str| crate::clash::Live {
+            branch: "b".into(),
+            tip: tip.into(),
+        };
+        let ask = |trunk: &str| Ask {
+            trunk: live(trunk),
+            live: Vec::new(),
+        };
+        let done = |whole| Looked {
+            found: HashMap::new(),
+            whole,
+        };
+        let key = || "r".to_string();
+        desk.asks = vec![("r".into(), key(), ask("1"))];
+        assert!(desk.next_look(0).is_some());
+        desk.take(Cmd::Looked(key(), ask("1"), done(true)), 0);
+        assert!(desk.next_look(9_999).is_none(), "nothing moved");
+        desk.asks[0].2 = ask("2");
+        assert!(desk.next_look(CLASH_EVERY_UNSEEN - 1).is_none());
+        desk.take(Cmd::Opened(CLASH_EVERY), CLASH_EVERY);
+        assert!(desk.next_look(CLASH_EVERY).is_some(), "at once");
+        // Not finished: it goes on after a while, though nothing moved.
+        desk.take(Cmd::Looked(key(), ask("2"), done(false)), CLASH_EVERY);
+        assert!(desk.next_look(CLASH_EVERY + 1).is_none());
+        assert_eq!(desk.wait(CLASH_EVERY), Duration::from_secs(60));
+        assert!(desk.next_look(2 * CLASH_EVERY).is_some());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Opened right after a start, before what came in while gitstat was off is fetched.
+    #[test]
+    fn a_look_before_the_first_sweep_ended_marks_nothing_as_seen() {
+        let dir = temp_dir("fleet-early-data");
+        let mut desk = Desk::open(&dir, 1_000);
+        let look = |desk: &mut Desk, at| {
+            desk.take(Cmd::Opened(at), at);
+            desk.take(Cmd::Closed(at + 9), at + 9);
+            let fleet = desk.build(at + 9).0;
+            (fleet.news_in, fleet.last_looked())
+        };
+        assert_eq!(look(&mut desk, 2_000), (false, 1_000));
+        desk.take(Cmd::Swept, 2_100);
+        assert_eq!(look(&mut desk, 3_000), (true, 3_009));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Quitting with a view open: the look counts, and is on disk when `finish` returns.
+    #[test]
+    fn finishing_writes_the_look_that_just_ended() {
+        let dir = temp_dir("fleet-finish");
+        let worker = Worker::start(dir.clone(), |_, _| ());
+        worker.swept();
+        worker.opened(1_000);
+        worker.closed(1_010);
+        worker.finish();
+        let seen = load_json(&dir.join(SEEN)).and_then(|v| Seen::from_json(&v));
+        assert_eq!(seen.unwrap().last.closed, 1_010);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

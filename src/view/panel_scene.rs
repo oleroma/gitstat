@@ -12,9 +12,9 @@
 //! and painted between the picture's fills and its words.
 
 use super::{
-    Chips, Palette, StatusView, day, digest, filter_key, flight, fold, glance, mode_text, refresh,
-    remote_problem_row, repo_color, rim, rim_width, section_color, section_text, section_tint, tip,
-    title_bar, titles, tone_counts,
+    Chips, Palette, StatusView, day, digest, filter_key, flight, fold, folded, glance, mode_text,
+    refresh, remote_problem_row, repo_color, rim, rim_width, section_color, section_text,
+    section_tint, tip, title_bar, titles, tone_counts,
 };
 use crate::config::Section;
 use crate::git::RepoStatus;
@@ -64,6 +64,9 @@ struct SectionPart {
     rows: Vec<RowPart>,
 }
 
+/// The words of how much is in flight, and what takes their clicks.
+type Flying = ([(SharedString, Hsla); 2], Option<AnyElement>);
+
 /// Makes a row's tree and its label's hit area.
 type BuildStrip = Box<dyn FnOnce(&App) -> (AnyElement, AnyElement)>;
 
@@ -106,6 +109,10 @@ pub(super) struct PanelScene {
     buttons: Vec<Button>,
     sections: Vec<SectionPart>,
     tail: Vec<AnyElement>,
+    /// Which of the tail is what is in flight; how many of that need you
+    /// and are worked on, in words, and where a click takes the list there.
+    flight: Option<usize>,
+    flying: Option<Flying>,
     footer: Option<AnyElement>,
     scroll: Rolling,
     /// Its inner edge, which a drag resizes it by, and whether that is
@@ -310,7 +317,11 @@ impl PanelScene {
             width: room_w,
             max_height: room_h,
             health,
-            day: self.day.as_ref().map(|day| day.width(window)),
+            day: self.day.as_ref().map(|day| day.room(window)),
+            flight: self
+                .flying
+                .as_ref()
+                .map(|(words, _)| [0, 1].map(|i| width(&words[i].0, TINY, window))),
             buttons: self.buttons.len(),
             sections,
             tail: tail_heights,
@@ -326,7 +337,9 @@ impl PanelScene {
                 .scroll
                 .set_offset(point(px(0.0), px(-(layout.scroll as f32) / s)));
         }
-        self.reveal(&layout, s, window);
+        if self.live {
+            self.reveal(&layout, s, window);
+        }
         let frame = Frame {
             rows: self
                 .sections
@@ -344,7 +357,7 @@ impl PanelScene {
             .borrow_mut()
             .frame(&mut layout, &frame, motion::now());
         if self.live {
-            let settling = shown.settling || self.shares.is_some();
+            let settling = shown.settling || self.shares.is_some() || glance::moving();
             super::note_settling(super::Mode::Panel, settling);
         }
         let (at, moving) = match panel::sheet(layout.size.1, window, cx) {
@@ -368,18 +381,23 @@ impl PanelScene {
         }
     }
 
-    /// Scrolls the list, gliding, to the row a click asked for.
+    /// Scrolls the list, gliding, to what a click asked for.
     fn reveal(&self, layout: &place::Layout, s: f32, window: &Window) {
-        let Some(path) = glance::take_reveal() else {
-            return;
+        let found = match glance::take_reveal(super::Mode::Panel) {
+            Some(glance::Reveal::Repo(path)) => {
+                let shown = self.sections.iter().filter(|sec| sec.open);
+                let mut rows = shown.flat_map(|sec| &sec.rows).zip(&layout.rows);
+                let row = rows.find(|(part, _)| part.repo.path == path);
+                row.map(|(_, row)| row.rect)
+            }
+            Some(glance::Reveal::Flight) => self.flight.and_then(|i| layout.tail.get(i)).copied(),
+            None => None,
         };
-        let shown = self.sections.iter().filter(|sec| sec.open);
-        let mut rows = shown.flat_map(|sec| &sec.rows).zip(&layout.rows);
-        let Some((_, row)) = rows.find(|(part, _)| part.repo.path == path) else {
+        let Some(r) = found else {
             return;
         };
         let top = layout.list.top;
-        let at = (row.rect.top - top, row.rect.bottom - top);
+        let at = (r.top - top, r.bottom - top);
         if let Some(to) = glance::into_sight(layout.scroll, at, layout.list.height()) {
             let max = layout.max_scroll as f32 / s;
             self.scroll.glide_to(to as f32 / s, max, window);
@@ -425,6 +443,13 @@ impl PanelScene {
             self.subline.clone(),
             Look::new(TINY, p.muted),
         ));
+
+        if let (Some(at), Some((words, _))) = (h.flight, &self.flying) {
+            for ((words, color), r) in words.iter().zip(at) {
+                let look = Look::new(TINY, *color);
+                parts.push(Part::words(own.clone(), sh(r), words.clone(), look));
+            }
+        }
 
         if let (Some(bar), Some((counts, checking))) = (h.bar, self.health) {
             parts.push(Part::new(
@@ -483,15 +508,8 @@ impl PanelScene {
         let corners = if l.footer.is_some() { 0.0 } else { inner };
         parts
             .push(Part::fill(Key::Body, sh(l.list), p.surface).radii([0.0, 0.0, corners, corners]));
-        if let Some(mark) = laid.shown.cursor {
-            let line = Rect::new(
-                mark.left,
-                mark.top,
-                mark.left + place::px(MARK_LINE, s),
-                mark.bottom,
-            );
-            parts.push(Part::fill(own.clone(), sh(mark), p.press).clipped());
-            parts.push(Part::fill(own.clone(), sh(line), p.button).clipped());
+        if let Some((mark, _)) = laid.shown.cursor {
+            parts.extend(self.mark(mark, mark, at, s));
         }
         // What comes in shows as the ground over it goes.
         let coming = |r: Rect, strength: f32| {
@@ -559,6 +577,17 @@ impl PanelScene {
             body: sh(l.list),
             parts,
         }
+    }
+
+    /// The keyboard's mark at `mark`, as much of it as lies in `within`.
+    fn mark(&self, mark: Rect, within: Rect, at: (i32, i32), s: f32) -> [Part; 2] {
+        let top = mark.top.max(within.top) + at.1;
+        let bottom = (mark.bottom.min(within.bottom) + at.1).max(top);
+        let (left, right) = (mark.left + at.0, mark.right + at.0);
+        let line = left + place::px(MARK_LINE, s);
+        [(right, self.p.press), (line, self.p.button)].map(|(right, color)| {
+            Part::fill(Key::Own, Rect::new(left, top, right, bottom), color).clipped()
+        })
     }
 
     /// A row's parts, under and over its slots.
@@ -666,11 +695,17 @@ impl PanelScene {
             .map(|&i| {
                 let row = &laid.layout.rows[i];
                 let ground = Part::fill(Key::Own, sh(row.rect), self.p.surface).clipped();
+                // On its row, which would hide it.
+                let marked = laid.shown.cursor.filter(|(_, of)| *of == i);
+                let mark = marked.map(|(mark, _)| self.mark(mark, row.rect, at, s));
                 let own = self.row_parts(rows[i], row, laid.shown.rows[i], at, s);
                 Picture {
                     sheet: None,
                     body: sh(laid.layout.list),
-                    parts: std::iter::once(ground).chain(own).collect(),
+                    parts: std::iter::once(ground)
+                        .chain(mark.into_iter().flatten())
+                        .chain(own)
+                        .collect(),
                 }
             })
             .collect()
@@ -712,6 +747,11 @@ impl PanelScene {
             if let Some(slot) = button.slot.take() {
                 top.push(put(slot, *r, at, s, alpha, window, cx));
             }
+        }
+        let flying = self.flying.as_mut().and_then(|(_, slot)| slot.take());
+        if let (Some(slot), Some([need, working])) = (flying, layout.header.flight) {
+            let r = Rect::new(need.left, need.top, working.right, need.bottom);
+            top.push(put(slot, r, at, s, alpha, window, cx));
         }
         if let Some((slot, left)) = self.edge.take() {
             let (w, h) = layout.size;
@@ -971,6 +1011,8 @@ impl Element for PanelScene {
     }
 }
 
+/// How round the wash is of how much is in flight.
+const FLYING_RADIUS: f32 = 3.0;
 /// How round the top bar's buttons are.
 pub(super) const BUTTON_RADIUS: f32 = 6.0;
 
@@ -1086,7 +1128,7 @@ impl StatusView {
         // In a flip, the flip draws the trees.
         let tree = if staged { TreeBy::Flip } else { TreeBy::Itself };
         let sections = panel_sections(state, timelines.as_ref(), &p, tree, cx);
-        let tail = panel_tail(state, &p, cx);
+        let (tail, flight) = panel_tail(state, !staged, &p, window, cx);
 
         let scene = PanelScene {
             p,
@@ -1094,7 +1136,7 @@ impl StatusView {
             headline_color,
             subline: subline.into(),
             health,
-            day: day::part(state, &p),
+            day: day::part(state, &p, window),
             shares,
             lists: self.lists.clone(),
             filter: state.filter.clone(),
@@ -1102,6 +1144,8 @@ impl StatusView {
             buttons,
             sections,
             tail,
+            flight,
+            flying: flying(state, &p),
             footer: Some(footer(state, &p)),
             scroll: self.list.clone(),
             edge: (!staged).then(|| {
@@ -1169,7 +1213,7 @@ impl StatusView {
                     return;
                 }
                 if event.keystroke.key == "escape" {
-                    if glance::unfold_digest(None) {
+                    if glance::unfold_digest(None, cx) {
                         window.refresh();
                         return;
                     }
@@ -1350,7 +1394,7 @@ fn panel_sections(
         let n = repos.len();
         let color = section_color(section, &categories, p);
         let words = section_text(section, &categories, n, Chips::of(&repos));
-        let open = !state.folded(section);
+        let open = !folded(state, section);
         let tooltip = match section {
             Section::GithubOnly => Some(vec![
                 (format!("{n} GitHub repos not cloned here"), p.text),
@@ -1438,8 +1482,14 @@ fn row_part(
 
 /// What follows the rows: why GitHub's repos can't be read (what is in
 /// flight says it when pull requests are read), what is in flight, and that
-/// there is no repo here.
-fn panel_tail(state: &AppState, p: &Palette, cx: &App) -> Vec<AnyElement> {
+/// there is no repo here. And which of them is what is in flight.
+fn panel_tail(
+    state: &AppState,
+    live: bool,
+    p: &Palette,
+    window: &Window,
+    cx: &App,
+) -> (Vec<AnyElement>, Option<usize>) {
     let mut tail = Vec::new();
     let remote_problem = if state.config.github_prs || !state.config.github_repos {
         None
@@ -1451,7 +1501,9 @@ fn panel_tail(state: &AppState, p: &Palette, cx: &App) -> Vec<AnyElement> {
     {
         tail.push(remote_problem_row(problem, p));
     }
-    tail.extend(flight::block(state, super::Mode::Panel, p, cx));
+    let block = flight::block(state, (super::Mode::Panel, live), p, window, cx);
+    let flight = block.is_some().then_some(tail.len());
+    tail.extend(block);
     let problem = state.problem();
     if state.has_result && state.statuses.is_empty() && problem.is_none() {
         let words = match state.config.depth() {
@@ -1472,7 +1524,32 @@ fn panel_tail(state: &AppState, p: &Palette, cx: &App) -> Vec<AnyElement> {
                 .into_any_element(),
         );
     }
-    tail
+    (tail, flight)
+}
+
+/// `3 need you · 4 working` in the top bar, for the list further down, which
+/// a click glides to. Not while a filter is typed, which that list goes by.
+fn flying(state: &AppState, p: &Palette) -> Option<Flying> {
+    let flight = &state.fleet.flight;
+    let (need, working) = (flight.needs_you, flight.working);
+    if need + working == 0 || state.filtering() {
+        return None;
+    }
+    let need_you = match need {
+        0 => String::new(),
+        1 => "1 needs you".to_string(),
+        n => format!("{n} need you"),
+    };
+    let working = match (need, working) {
+        (_, 0) => String::new(),
+        (0, n) => format!("{n} working"),
+        (_, n) => format!(" · {n} working"),
+    };
+    let slot = hit("in-flight", true, p.wash(FLYING_RADIUS))
+        .on_click(|_, window, cx| glance::show_flight(window, cx))
+        .into_any_element();
+    let words = [(need_you.into(), p.amber), (working.into(), p.muted)];
+    Some((words, Some(slot)))
 }
 
 /// A grip the mouse holds to drag the panel's edge or its split.

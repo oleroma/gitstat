@@ -1136,7 +1136,9 @@ fn run_git(
     if let Some(repo) = repo {
         command.arg("-C").arg(repo);
         #[cfg(test)]
-        calls::note(repo, args);
+        if calls::note(repo, args) {
+            return Err("timed out".to_string());
+        }
     }
     // gitstat's log and show never want a signature checked, which would
     // run the repo's `gpg.program`.
@@ -1158,8 +1160,20 @@ pub(crate) mod calls {
     use std::sync::{LazyLock, Mutex};
 
     static CALLS: LazyLock<Mutex<HashMap<PathBuf, Vec<String>>>> = LazyLock::new(Default::default);
+    static STUCK: LazyLock<Mutex<HashMap<PathBuf, String>>> = LazyLock::new(Default::default);
 
-    pub fn note(repo: &Path, args: &[&str]) {
+    /// Until told otherwise, calls in `repo` that begin with `command` time
+    /// out at once; `None` for none.
+    pub fn stick(repo: &Path, command: Option<&str>) {
+        let mut stuck = STUCK.lock().unwrap();
+        match command {
+            Some(command) => stuck.insert(repo.to_path_buf(), command.to_string()),
+            None => stuck.remove(repo),
+        };
+    }
+
+    /// True for one that is to time out.
+    pub fn note(repo: &Path, args: &[&str]) -> bool {
         // `-c name=value` comes before the command.
         let command: Vec<&str> = match args {
             ["-c", _, rest @ ..] => rest.to_vec(),
@@ -1167,7 +1181,11 @@ pub(crate) mod calls {
         };
         let mut calls = CALLS.lock().unwrap();
         let of_repo = calls.entry(repo.to_path_buf()).or_default();
-        of_repo.push(command.join(" "));
+        let command = command.join(" ");
+        let stuck = STUCK.lock().unwrap().get(repo).cloned();
+        let stuck = stuck.is_some_and(|c| command.starts_with(&c));
+        of_repo.push(command);
+        stuck
     }
 
     /// The calls since the last time this was asked.

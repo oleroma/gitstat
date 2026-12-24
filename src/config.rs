@@ -913,16 +913,19 @@ impl Config {
         c
     }
 
+    /// What `file` holds, when it isn't `known`, what gitstat last read or
+    /// wrote there: a hand edit it hasn't reloaded yet. `None` also when it
+    /// can't be read.
+    pub fn edited(file: &Path, known: &Config) -> Option<Config> {
+        let on_disk = serde_json::from_str(&read_text(file).ok()?).ok()?;
+        (on_disk != *known).then_some(on_disk)
+    }
+
     /// Writes `file` like [`save`](Self::save), but only while `file` still
     /// holds `base` (what the app last read or wrote): a hand edit the app
-    /// hasn't reloaded yet is never overwritten. The reload that follows
-    /// brings the edit in.
+    /// hasn't taken in ([`edited`](Self::edited)) is never overwritten.
     pub fn save_over(&self, file: &Path, base: &Config) -> Result<(), String> {
-        if let Ok(text) = read_text(file)
-            && let Ok(on_disk) = serde_json::from_str::<Config>(&text)
-            && on_disk != *base
-            && on_disk != *self
-        {
+        if Config::edited(file, base).is_some_and(|on_disk| on_disk != *self) {
             return Err(format!(
                 "{} was changed outside gitstat; not overwriting it",
                 file.display()

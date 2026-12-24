@@ -336,6 +336,7 @@ impl Local {
             end: self.end,
             read,
             dates: HashMap::new(),
+            moved: Default::default(),
             stash_log: self.stash_log.map(String::into_bytes),
         };
         graph.dates = graph.tips().dates();

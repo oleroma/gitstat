@@ -14,6 +14,7 @@ const OVER: f32 = 2.0;
 impl Timelines {
     /// Glides every strip and column to its last commit up to `time`, Unix seconds.
     pub fn glide_to_time(&mut self, time: i64, cx: &mut Context<Self>) {
+        self.seek_commit = None;
         let rows: Vec<(PathBuf, usize)> = self
             .slots
             .iter()

@@ -397,7 +397,7 @@ pub struct Timelines {
     unseen: alive::Unseen,
     unseen_waits: bool,
     /// The commit to glide to once its history is read.
-    seek_commit: Option<(PathBuf, String)>,
+    seek_commit: Option<alive::Seek>,
     /// A repo whose column big mode should bring into view.
     focus: Option<PathBuf>,
     /// Each repo's GitHub PRs by branch, given to its graph as it lands.
@@ -1020,6 +1020,7 @@ impl Timelines {
                 slot.loading = false;
                 slot.failed = false;
                 slot.error = None;
+                self.go_on_seeking(&path, cx);
             }
             // The last frame's paint has let go of the graph, so this
             // appends in place rather than copying it all.
@@ -1046,11 +1047,13 @@ impl Timelines {
                 slot.failed |= slot.loading;
                 slot.loading = false;
                 slot.loading_more = false;
+                self.stop_seeking(&path);
             }
             Err(e) => {
                 slot.loading = false;
                 slot.loading_more = false;
                 slot.error = Some(e);
+                self.stop_seeking(&path);
             }
         }
         // A check that ended during the load has news this one may have
@@ -1100,10 +1103,17 @@ impl Timelines {
             let repos = s.statuses.iter().filter(|s| s.dirty);
             repos.map(|s| s.path.clone()).collect()
         };
-        // Every strip at once: one scroll for all, as far as the longest
-        // goes; each stops at its oldest commit, and the ones stopped
-        // grey out.
+        // Every strip at once: one scroll for all, on from the one under the
+        // mouse, as far as the longest goes; each stops at its oldest
+        // commit, and the ones stopped grey out.
         if all {
+            let own = self.slots.get(path).and_then(|s| {
+                let g = s.graph.as_deref()?;
+                Some((s.scroll, scroll_max(g, width, dirty.contains(path))))
+            });
+            if let Some(own) = own {
+                self.all_scroll = motion::scrolled_from(self.all_scroll, own, motion::PLACE_EPS);
+            }
             let top = self
                 .slots
                 .iter()

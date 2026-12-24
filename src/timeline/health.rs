@@ -45,6 +45,11 @@ pub(super) fn view(
         .overflow_y_hidden()
         .track_scroll(&scroll.scroll)
         .on_scroll_wheel(move |e, window, cx| {
+            // Sideways it turns the table, as over the commits.
+            let d = e.delta.pixel_delta(window.line_height());
+            if e.modifiers.shift || d.x.abs() > d.y.abs() {
+                return;
+            }
             cx.stop_propagation();
             scroll.turned_list(e, window);
         })

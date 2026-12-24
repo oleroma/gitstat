@@ -135,10 +135,11 @@ pub fn words(
 pub fn fingerprint(head: &str, pr: Option<&Pr>) -> String {
     let pr = pr.map(|p| {
         format!(
-            "{} {} {:?} {} {}",
+            "{} {} {} {} {}",
             p.checks.name(),
             p.review.name(),
-            p.mergeable,
+            // Not whether GitHub knows: it forgets with every push to main.
+            p.mergeable == Mergeable::Conflicts,
             p.review_requested,
             p.state == PrState::Draft
         )
@@ -159,6 +160,8 @@ struct Kept {
     aside: Option<String>,
     /// When it was last listed.
     listed: i64,
+    /// The head it is known to be ready at.
+    told: Option<String>,
 }
 
 /// What [`Memory::note`] says about a row.
@@ -176,6 +179,7 @@ impl Memory {
     /// Takes in the row `id` in `state`. A state begins at the last `sign` when that is what
     /// brought it (work that ended is waited on from its end), else now.
     pub fn note(&mut self, id: &str, state: State, sign: i64, print: &str, now: i64) -> Noted {
+        let state_now = state;
         let state = format!("{state:?}");
         let sign = sign.min(now);
         let known = self.0.get(id);
@@ -198,6 +202,10 @@ impl Memory {
             state,
             since,
             aside,
+            // Whatever else it needed of you first makes ready news again.
+            told: known
+                .and_then(|k| k.told.clone())
+                .filter(|_| matches!(state_now, State::NeedsYou(Need::Ready) | State::Working)),
             // By the hour, or keeping it would write the file on every look.
             listed: now - now.rem_euclid(3_600),
         };
@@ -212,13 +220,26 @@ impl Memory {
         }
     }
 
+    /// Notes that the row `id` is known to be ready at commit `head`. False when it was: a
+    /// branch only looked at seems at work for a while, and is ready again without being news.
+    pub fn tell(&mut self, id: &str, head: &str) -> bool {
+        let Some(k) = self.0.get_mut(id) else {
+            return false;
+        };
+        let new = k.told.as_deref() != Some(head);
+        if new {
+            k.told = Some(head.to_string());
+        }
+        new
+    }
+
     /// Forgets rows not listed for as long as a branch can be.
     pub fn forget_old(&mut self, now: i64) {
         self.0.retain(|_, k| now - k.listed <= LISTED_SECS);
     }
 
     pub fn to_json(&self) -> Value {
-        let kept = |k: &Kept| json!([k.state, k.since, k.aside, k.listed]);
+        let kept = |k: &Kept| json!([k.state, k.since, k.aside, k.listed, k.told]);
         self.0.iter().map(|(id, k)| (id.clone(), kept(k))).collect()
     }
 
@@ -229,6 +250,7 @@ impl Memory {
                 since: v[1].as_i64()?,
                 aside: v[2].as_str().map(str::to_string),
                 listed: v[3].as_i64()?,
+                told: v[4].as_str().map(str::to_string),
             })
         };
         let all = v.as_object().into_iter().flatten();
@@ -365,7 +387,11 @@ mod tests {
         assert!(m.note("x", ready, 0, &print, 1).aside);
         let mut m = Memory::from_json(&m.to_json());
         assert!(m.note("x", ready, 0, &print, 2).aside);
+        // GitHub forgets whether it merges when main moves on.
+        let unknown = pr(|p| p.mergeable = Mergeable::Unknown);
+        assert_eq!(fingerprint("h1", Some(&unknown)), print);
         for changed in [
+            fingerprint("h1", Some(&pr(|p| p.mergeable = Mergeable::Conflicts))),
             fingerprint("h2", Some(&p)),
             fingerprint("h1", Some(&pr(|p| p.checks = Checks::Failing))),
             fingerprint("h1", Some(&pr(|p| p.review = Review::Approved))),

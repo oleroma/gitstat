@@ -3,6 +3,7 @@
 
 use super::panel::{TINY, line_height};
 use super::px;
+use crate::fleet::{MAX_RUNS, RUNS_SECS};
 use crate::layout::Rect;
 use gitstat_core::day::{Bar, share};
 
@@ -15,6 +16,19 @@ const PITCH: f32 = 5.0;
 const NARROW: f32 = 300.0;
 /// Between the strip and the words beside it.
 const BESIDE: f32 = 8.0;
+
+pub const DAY_SECS: i64 = 86_400;
+
+/// From when the work since `asked` is known, by when each run kept ended (the last first): as
+/// asked, or later when the older ones are let go. None when there is no work since.
+pub fn work_since(ends: &[i64], asked: i64, now: i64) -> Option<i64> {
+    let kept = match ends.last() {
+        Some(oldest) if ends.len() >= MAX_RUNS => *oldest,
+        _ => now - RUNS_SECS,
+    };
+    let since = asked.max(kept);
+    ends.iter().any(|end| *end >= since).then_some(since)
+}
 
 /// The strip, laid out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,6 +59,12 @@ pub fn place(left: i32, right: i32, top: i32, words: i32, bars: usize, scale: f3
         words: Rect::new(beside, words_top, beside + words, words_top + line),
         halved,
     }
+}
+
+/// How tall the strip and the room over it are in a top bar, logical px, `open` of the way to all
+/// of it: whole device px, so that what lies under it keeps together on the way.
+pub fn room(open: f32, scale: f32) -> f32 {
+    px((OVER + TALL) * open, scale) as f32 / scale
 }
 
 /// The room between two bars, device px.
@@ -165,6 +185,22 @@ mod tests {
         assert_eq!(heights((40, 0), 40, 14), (14, 14));
         let (agents, all) = heights((3, 1), 4, 14);
         assert!(agents > 0 && agents < all && all == 14);
+    }
+
+    #[test]
+    fn only_work_that_is_kept_is_promised() {
+        let now = 100 * DAY_SECS;
+        let ago = |hours: i64| now - hours * 3600;
+        let some = [ago(1), ago(30)];
+        assert_eq!(work_since(&some, ago(5), now), Some(ago(5)));
+        // Away over the weekend: two days of it are kept.
+        assert_eq!(work_since(&some, ago(66), now), Some(ago(48)));
+        // Nothing to copy.
+        assert_eq!(work_since(&[ago(30)], ago(5), now), None);
+        assert_eq!(work_since(&[], ago(66), now), None);
+        // So much that the older runs are let go sooner.
+        let many: Vec<i64> = (0..200).map(|i| now - i * 60).collect();
+        assert_eq!(work_since(&many, ago(10), now), Some(now - 199 * 60));
     }
 
     #[test]

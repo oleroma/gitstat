@@ -6,7 +6,7 @@
 //! their way to 0, and exactly 0 at rest.
 
 use super::{PLACE_EPS, SHIFT, Spring};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use std::time::{Duration, Instant};
 
@@ -24,9 +24,7 @@ pub struct Shifts<K> {
     /// What the list held then, and in which order; none before the first.
     order: Option<u64>,
     offsets: HashMap<K, Spring>,
-    /// What came in, when: waiting for the rest to be still, or showing
-    /// since.
-    coming: HashMap<K, (Instant, Option<Instant>)>,
+    coming: HashMap<K, Coming>,
     /// What crosses the others on its way, the one drawn last at the end.
     crossing: Vec<K>,
 }
@@ -43,10 +41,43 @@ impl<K> Default for Shifts<K> {
     }
 }
 
+/// Something that came in: it waits for the rest to be still, and shows
+/// only while it is.
+struct Coming {
+    came: Instant,
+    shown: StillTime,
+}
+
+impl Coming {
+    /// It is there: it has shown for long enough, or waited too long to.
+    fn over(&self, now: Instant) -> bool {
+        let waited = self.shown.0.is_zero() && now >= self.came + LONGEST_WAIT;
+        self.shown.0 >= COME_IN || waited
+    }
+}
+
+/// How long something has gone on, counting only while nothing moves, and
+/// since when it counts now.
+#[derive(Clone, Copy, Debug, Default)]
+struct StillTime(Duration, Option<Instant>);
+
+impl StillTime {
+    fn count(&mut self, still: bool, now: Instant) -> Duration {
+        if let Some(since) = self.1.filter(|_| still) {
+            self.0 += now.saturating_duration_since(since);
+        }
+        self.1 = still.then_some(now);
+        self.0
+    }
+}
+
 /// Where a thing of the list is laid out now, and how far the list jumped
 /// under it besides (its scroll cut short as it got shorter).
 pub struct Place<K> {
     pub key: K,
+    /// What passes it does so over it: a heading keeps its place under the
+    /// row that leaves it.
+    pub fixed: bool,
     pub at: f32,
     pub jump: f32,
 }
@@ -64,15 +95,13 @@ impl<K: Clone + Eq + Hash> Shifts<K> {
         }
         self.was = places.into_iter().map(|p| (p.key, p.at)).collect();
         self.offsets.retain(|_, s| s.shown(now, PLACE_EPS).1);
-        if self.offsets.is_empty() {
+        let still = self.offsets.is_empty();
+        if still {
             self.crossing.clear();
-            for (_, since) in self.coming.values_mut() {
-                since.get_or_insert(now);
-            }
         }
-        self.coming.retain(|_, (came, since)| match since {
-            Some(since) => now < *since + COME_IN,
-            None => now < *came + LONGEST_WAIT,
+        self.coming.retain(|_, c| {
+            c.shown.count(still, now);
+            !c.over(now)
         });
     }
 
@@ -86,10 +115,12 @@ impl<K: Clone + Eq + Hash> Shifts<K> {
         let mut kept = Vec::new();
         for p in places {
             let Some(&(i, at)) = was.get(&p.key) else {
-                self.coming.insert(p.key.clone(), (now, None));
+                let shown = StillTime::default();
+                self.coming
+                    .insert(p.key.clone(), Coming { came: now, shown });
                 continue;
             };
-            kept.push((i, &p.key));
+            kept.push((i, p.fixed, &p.key));
             let by = at - p.at - p.jump;
             if by != 0.0 {
                 self.offsets
@@ -118,15 +149,12 @@ impl<K: Clone + Eq + Hash> Shifts<K> {
             .map_or(0, |s| s.shown(now, PLACE_EPS).0.round() as i32)
     }
 
-    /// How strongly `key` shows at `now`: 0 while its room opens, 1 at rest.
-    pub fn strength(&self, key: &K, now: Instant) -> f32 {
-        match self.coming.get(key) {
-            None => 1.0,
-            Some((_, None)) => 0.0,
-            Some((_, Some(since))) => (now.saturating_duration_since(*since).as_secs_f32()
-                / COME_IN.as_secs_f32())
-            .min(1.0),
-        }
+    /// How strongly `key` shows as last settled: 0 while its room opens, 1
+    /// at rest.
+    pub fn strength(&self, key: &K) -> f32 {
+        self.coming
+            .get(key)
+            .map_or(1.0, |c| c.shown.0.as_secs_f32() / COME_IN.as_secs_f32())
     }
 
     /// What crosses the others now: drawn over them, in this order.
@@ -144,69 +172,65 @@ impl<K: Clone + Eq + Hash> Shifts<K> {
     }
 }
 
-/// The fewest of `kept` (the index each had, in the order they have now)
-/// that need to pass the others: all but the longest run still in order.
-fn out_of_order<T: Copy>(kept: &[(usize, T)]) -> Vec<T> {
-    // The last of the best run of each length so far, and what each comes
-    // after.
-    let mut ends: Vec<usize> = Vec::new();
-    let mut after: Vec<Option<usize>> = Vec::with_capacity(kept.len());
-    for (i, (was, _)) in kept.iter().enumerate() {
-        let n = ends.partition_point(|&e| kept[e].0 < *was);
-        after.push(n.checked_sub(1).map(|n| ends[n]));
-        match ends.get_mut(n) {
-            Some(end) => *end = i,
-            None => ends.push(i),
-        }
+/// The fewest of `kept` (the index each had and whether it is fixed, in the
+/// order they have now) that need to pass the others: all but the longest
+/// run still in order, one fixed thing counting for more than any rows.
+fn out_of_order<T: Copy>(kept: &[(usize, bool, T)]) -> Vec<T> {
+    // The best run that ends at each, and what comes before it there.
+    let mut runs: Vec<(usize, Option<usize>)> = Vec::with_capacity(kept.len());
+    for (i, &(was, fixed, _)) in kept.iter().enumerate() {
+        let before = (0..i)
+            .filter(|&j| kept[j].0 < was)
+            .max_by_key(|&j| runs[j].0);
+        let counts = if fixed { kept.len() } else { 1 };
+        runs.push((before.map_or(0, |j| runs[j].0) + counts, before));
     }
     let mut stays = vec![false; kept.len()];
-    let mut at = ends.last().copied();
+    let mut at = (0..kept.len()).max_by_key(|&i| runs[i].0);
     while let Some(i) = at {
         stays[i] = true;
-        at = after[i];
+        at = runs[i].1;
     }
     kept.iter()
         .zip(stays)
         .filter(|(_, stays)| !stays)
-        .map(|((_, t), _)| *t)
+        .map(|((.., t), _)| *t)
         .collect()
 }
 
-/// Something shown once and gone again: it comes quickly and goes slowly.
-#[derive(Clone, Copy, Debug)]
-pub struct Pulse {
-    /// None while it waits for the list to be still.
-    since: Option<Instant>,
-    /// How strong it was last drawn.
-    drawn: f32,
+/// The order a list shows: the rows it starts with, and those after its
+/// line for more.
+pub type Order<K> = [Vec<K>; 2];
+
+/// The order `is` as it shows with the mouse over the list, which showed
+/// `was`: what is there still keeps its place, on its side of the line, and
+/// what is new comes after it.
+pub fn held<K: Clone + Eq + Hash>(was: &Order<K>, is: Order<K>) -> Order<K> {
+    let here: HashSet<&K> = is.iter().flatten().collect();
+    let known: HashSet<&K> = was.iter().flatten().collect();
+    [0, 1].map(|side| {
+        let kept = was[side].iter().filter(|k| here.contains(k));
+        let new = is[side].iter().filter(|k| !known.contains(k));
+        kept.chain(new).cloned().collect()
+    })
 }
 
-impl Default for Pulse {
-    fn default() -> Self {
-        Self {
-            since: None,
-            drawn: 0.0,
-        }
-    }
+/// Something shown once and gone again: it comes quickly and goes slowly.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Pulse {
+    shown: StillTime,
+    /// How strong it was last drawn.
+    drawn: f32,
 }
 
 impl Pulse {
     const RISE: f32 = 0.09;
     const FALL: f32 = 0.51;
 
-    /// How strong it is at `now`, 0 to 1, none once it is over; it starts
-    /// as the list is `still`. Not `live` (in a flip) it stays as it was.
-    pub fn at(&mut self, still: bool, live: bool, now: Instant) -> Option<f32> {
-        if !live {
-            return Some(self.drawn);
-        }
-        if still {
-            self.since.get_or_insert(now);
-        }
-        let Some(since) = self.since else {
-            return Some(0.0);
-        };
-        let t = now.saturating_duration_since(since).as_secs_f32();
+    /// How strong it is at `now`, 0 to 1, none once it is over. While the
+    /// list isn't `still` (it moves, or a flip draws it) it stays as it was.
+    pub fn at(&mut self, still: bool, now: Instant) -> Option<f32> {
+        let t = self.shown.count(still, now).as_secs_f32();
         if t >= Self::RISE + Self::FALL {
             return None;
         }
@@ -260,6 +284,8 @@ mod tests {
         let order = keys.chars().fold(7, |h, c| h * 31 + c as u64);
         let places = keys.chars().enumerate().map(|(i, key)| Place {
             key,
+            // A capital is a heading.
+            fixed: key.is_uppercase(),
             at: i as f32 * 40.0,
             jump: 0.0,
         });
@@ -323,19 +349,19 @@ mod tests {
         let mut s = Shifts::default();
         settle(&mut s, "abc", t0);
         settle(&mut s, "axbc", t0);
-        assert_eq!(s.strength(&'x', t0), 0.0);
+        assert_eq!(s.strength(&'x'), 0.0);
         let mut showed = None;
         for i in 0..500 {
             let t = t0 + ms(i);
             settle(&mut s, "axbc", t);
-            let k = s.strength(&'x', t);
+            let k = s.strength(&'x');
             if k > 0.0 {
                 assert!(s.still());
                 showed.get_or_insert(i);
             }
         }
         assert!(showed.is_some_and(|ms| ms < 300), "{showed:?}");
-        assert_eq!(s.strength(&'x', t0 + ms(500)), 1.0);
+        assert_eq!(s.strength(&'x'), 1.0);
         assert!(!s.moving());
     }
 
@@ -349,7 +375,7 @@ mod tests {
             settle(&mut s, keys, t0 + ms(i * 50));
         }
         assert!(!s.still());
-        assert_eq!(s.strength(&'x', t0 + ms(950)), 1.0);
+        assert_eq!(s.strength(&'x'), 1.0);
     }
 
     #[test]
@@ -363,7 +389,7 @@ mod tests {
         assert!(!s.crossing().contains(&'a'));
         // Back while the rest still moves: it comes in like any other.
         settle(&mut s, "abc", t0 + ms(20));
-        assert_eq!(s.strength(&'a', t0 + ms(20)), 0.0);
+        assert_eq!(s.strength(&'a'), 0.0);
     }
 
     #[test]
@@ -382,7 +408,7 @@ mod tests {
     #[test]
     fn only_what_passes_others_lies_over_them() {
         let kept = |order: &[usize]| {
-            let kept: Vec<(usize, usize)> = order.iter().map(|&i| (i, i)).collect();
+            let kept: Vec<_> = order.iter().map(|&i| (i, false, i)).collect();
             out_of_order(&kept)
         };
         assert!(kept(&[0, 1, 2, 5, 9]).is_empty());
@@ -393,15 +419,60 @@ mod tests {
     }
 
     #[test]
-    fn a_pulse_waits_for_the_list_and_is_held_in_a_flip() {
+    fn a_heading_never_passes_over_a_row() {
+        let t0 = Instant::now();
+        // The last row of a section heads the next one, and back again.
+        for (from, to) in [("AabBc", "AaBbc"), ("AaBbc", "AabBc"), ("AaBbCc", "AaCbc")] {
+            let mut s = Shifts::default();
+            settle(&mut s, from, t0);
+            settle(&mut s, to, t0);
+            assert_eq!(s.crossing(), ['b'], "{from} to {to}");
+        }
+    }
+
+    #[test]
+    fn a_row_stays_half_shown_while_the_list_moves_again() {
+        let t0 = Instant::now();
+        let mut s = Shifts::default();
+        settle(&mut s, "abc", t0);
+        // Its room opens at the end: nothing else moves.
+        settle(&mut s, "abcx", t0);
+        settle(&mut s, "abcx", t0 + ms(50));
+        let half = s.strength(&'x');
+        assert!(half > 0.4 && half < 0.6, "{half}");
+        settle(&mut s, "bacx", t0 + ms(50));
+        settle(&mut s, "bacx", t0 + ms(100));
+        assert!(!s.still());
+        assert_eq!(s.strength(&'x'), half);
+        for i in 0..100 {
+            settle(&mut s, "bacx", t0 + ms(100 + i * 5));
+        }
+        assert_eq!(s.strength(&'x'), 1.0);
+        assert!(!s.moving());
+    }
+
+    #[test]
+    fn a_pulse_waits_for_the_list_and_is_held_as_it_moves() {
         let t0 = Instant::now();
         let mut p = Pulse::default();
-        assert_eq!(p.at(false, true, t0), Some(0.0));
-        assert_eq!(p.at(true, true, t0 + ms(100)), Some(0.0));
-        let up = p.at(true, true, t0 + ms(190)).unwrap();
+        assert_eq!(p.at(false, t0), Some(0.0));
+        assert_eq!(p.at(true, t0 + ms(100)), Some(0.0));
+        let up = p.at(true, t0 + ms(190)).unwrap();
         assert!(up > 0.95, "{up}");
-        assert_eq!(p.at(true, false, t0 + ms(900)), Some(up));
-        assert_eq!(p.at(true, true, t0 + ms(900)), None);
+        assert_eq!(p.at(false, t0 + ms(900)), Some(up));
+        // It goes on from there.
+        assert_eq!(p.at(true, t0 + ms(900)), Some(up));
+        assert!(p.at(true, t0 + ms(1100)).unwrap() < up);
+        assert_eq!(p.at(true, t0 + ms(1500)), None);
+    }
+
+    #[test]
+    fn under_the_mouse_rows_keep_their_places() {
+        let order = |a: &str, b: &str| [a.chars().collect(), b.chars().collect()];
+        // `c` moved up, `d` grew old, `b` went, `x` is new.
+        let shown = held(&order("abcd", "ef"), order("xca", "dfe"));
+        assert_eq!(shown, order("acdx", "ef"));
+        assert_eq!(held(&order("", ""), order("ab", "c")), order("ab", "c"));
     }
 
     #[test]

@@ -54,6 +54,44 @@ pub fn landed<T>(old: &[T], new: &[T], id: impl Fn(&T) -> &str) -> Option<(f32, 
     (rows != 0.0 || !ids.is_empty()).then_some((rows, ids))
 }
 
+/// Where a commit to glide to is in the history read so far.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sought {
+    Row(usize),
+    /// Not read yet, it may be: further back.
+    Further,
+    Nowhere,
+}
+
+/// How many commits in a row are older than any sought for it not to be
+/// further back: they are in order of when they were committed, not made.
+const PAST: usize = 64;
+
+/// Looks in `commits`, newest first and all there are at the `end`, for the
+/// one `is` tells. Made at `since` or later, it is on no branch any more
+/// once all of those are read: it was amended or rebased, or its branch
+/// went. Then it is the oldest that `like` tells.
+pub fn seek<T>(
+    commits: &[T],
+    end: bool,
+    (since, time): (i64, impl Fn(&T) -> i64),
+    is: impl Fn(&T) -> bool,
+    like: impl Fn(&T) -> bool,
+) -> Sought {
+    if let Some(row) = commits.iter().position(is) {
+        return Sought::Row(row);
+    }
+    let last = &commits[commits.len().saturating_sub(PAST)..];
+    let past = last.len() == PAST && last.iter().all(|c| time(c) < since);
+    if !end && !past {
+        return Sought::Further;
+    }
+    commits
+        .iter()
+        .rposition(like)
+        .map_or(Sought::Nowhere, Sought::Row)
+}
+
 /// A new commit's dot.
 #[derive(Clone, Debug)]
 struct Born {
@@ -202,6 +240,31 @@ mod tests {
 
     fn what(old: &[&str], new: &[&str]) -> Option<(f32, Vec<String>)> {
         landed(old, new, |s| s)
+    }
+
+    #[test]
+    fn a_rewritten_commit_isnt_sought_through_all_of_history() {
+        // Commits by when they were made, newest first.
+        let times = |n: i64| (0..n).map(|i| 1_000 - i).collect::<Vec<i64>>();
+        let find = |commits: &[i64], end, id| {
+            seek(
+                commits,
+                end,
+                (900, |c: &i64| *c),
+                |c| *c == id,
+                |c| *c > 950,
+            )
+        };
+        assert_eq!(find(&times(50), false, 960), Sought::Row(40));
+        assert_eq!(find(&times(50), false, 910), Sought::Further);
+        // One made long ago among them is no end of what is new.
+        let mut rebased = times(80);
+        rebased.push(5);
+        assert_eq!(find(&rebased, false, -1), Sought::Further);
+        // All that is new is read: the oldest new one that is there.
+        assert_eq!(find(&times(200), false, -1), Sought::Row(49));
+        assert_eq!(find(&[5, 4], true, -1), Sought::Nowhere);
+        assert_eq!(find(&[], false, 1), Sought::Further);
     }
 
     #[test]

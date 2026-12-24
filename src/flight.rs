@@ -4,7 +4,7 @@
 
 use crate::clash::{Ask, Clash, Found, Live, MAX_BRANCHES, Sure};
 use crate::git::RepoStatus;
-use crate::github::{Pr, PrState, unix_time};
+use crate::github::{Checks, Mergeable, Pr, PrState, unix_time};
 use crate::journal::{Place, short};
 use gitstat_core::checks::Progress;
 use gitstat_core::flags::{Flag, Touched};
@@ -13,7 +13,7 @@ use gitstat_core::flight::{
     words,
 };
 use gitstat_core::journal::{Entry, Journal, Kind, plain};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// One pull request, or a branch without one.
@@ -202,8 +202,11 @@ impl Repo {
 pub struct Sources<'a> {
     /// By name, so of the clones of one repo the same one always shows its rows.
     pub repos: Vec<&'a Repo>,
-    /// By folder; a GitHub repo not in it hasn't been read yet.
+    /// By folder.
     pub prs: &'a HashMap<PathBuf, Vec<Pr>>,
+    /// The repos GitHub was asked about: one of them without pull requests above is one it
+    /// can't show, another account's say.
+    pub asked: &'a HashSet<PathBuf>,
     /// Pull requests are read at all, and the last poll could.
     pub prs_on: bool,
     /// By repo key and pull request.
@@ -269,14 +272,17 @@ struct Around<'a> {
     checkouts: Vec<Checkout>,
     /// The journal's commits of each branch, oldest first.
     work: HashMap<&'a str, Vec<&'a Entry>>,
+    /// When a pull request of each branch was last merged.
+    merged: HashMap<&'a str, i64>,
 }
 
 /// More open pull requests in one repo than this aren't all read.
 const PRS_READ: usize = 30;
 
-/// Builds the list. `memory` keeps since when each row is as it is; `shown` are the rows of the
-/// last list, as only one that was there can become ready.
-pub fn build(src: &Sources, memory: &mut Memory, shown: &[Row]) -> Built {
+/// Builds the list. `memory` keeps since when each row is as it is; `shown` are the ids of the
+/// rows in the last list whose pull requests this run had read, as only one of them can become
+/// ready.
+pub fn build(src: &Sources, memory: &mut Memory, shown: &HashSet<String>) -> Built {
     let mut by_key: Vec<Vec<&Repo>> = Vec::new();
     for repo in &src.repos {
         match by_key.iter_mut().find(|g| g[0].place.key == repo.place.key) {
@@ -285,14 +291,20 @@ pub fn build(src: &Sources, memory: &mut Memory, shown: &[Row]) -> Built {
         }
     }
     let mut work: HashMap<&str, HashMap<&str, Vec<&Entry>>> = HashMap::new();
-    for e in src
-        .journal
-        .entries()
-        .iter()
-        .filter(|e| e.kind == Kind::Commit)
-    {
-        let repo = work.entry(&e.repo).or_default();
-        repo.entry(&e.branch).or_default().push(e);
+    let mut merged: HashMap<&str, HashMap<&str, i64>> = HashMap::new();
+    for e in src.journal.entries() {
+        match e.kind {
+            Kind::Commit => {
+                let repo = work.entry(&e.repo).or_default();
+                repo.entry(&e.branch).or_default().push(e);
+            }
+            Kind::Merged { .. } if !e.branch.is_empty() => {
+                let repo = merged.entry(&e.repo).or_default();
+                let last = repo.entry(&e.branch).or_default();
+                *last = e.time.max(*last);
+            }
+            _ => {}
+        }
     }
     let mut out = Built {
         flight: Flight::default(),
@@ -303,7 +315,8 @@ pub fn build(src: &Sources, memory: &mut Memory, shown: &[Row]) -> Built {
     for clones in by_key {
         let prs = clones.iter().find_map(|r| src.prs.get(&r.place.path));
         // Until its pull requests are read, a branch might look like it has none.
-        if prs.is_none() && src.prs_on && on_github(clones[0]) {
+        let asked = clones.iter().any(|r| src.asked.contains(&r.place.path));
+        if prs.is_none() && !asked && src.prs_on && on_github(clones[0]) {
             continue;
         }
         let prs = prs.map(Vec::as_slice).unwrap_or_default();
@@ -314,6 +327,10 @@ pub fn build(src: &Sources, memory: &mut Memory, shown: &[Row]) -> Built {
                 repo,
                 checkouts: checkouts(&repo.place.common),
                 work: work
+                    .get(repo.place.key.as_str())
+                    .cloned()
+                    .unwrap_or_default(),
+                merged: merged
                     .get(repo.place.key.as_str())
                     .cloned()
                     .unwrap_or_default(),
@@ -335,6 +352,7 @@ pub fn build(src: &Sources, memory: &mut Memory, shown: &[Row]) -> Built {
                 let listed = rows
                     .iter()
                     .any(|r| r.number.is_none() && r.branch == *branch);
+                let done = done || a.is_over(branch);
                 if !done && !listed && a.sign(branch, None).0 > src.now - LISTED_SECS {
                     rows.push(a.row(branch, None, memory, &mut out));
                 }
@@ -343,14 +361,19 @@ pub fn build(src: &Sources, memory: &mut Memory, shown: &[Row]) -> Built {
         out.asks.extend(ask(&around, &rows));
         out.flight.rows.append(&mut rows);
     }
-    for r in &out.flight.rows {
-        let was = shown.iter().find(|s| s.id == r.id);
-        let ready = State::NeedsYou(Need::Ready);
-        if was.is_some_and(|w| w.state != ready) && r.state == ready && !r.aside {
-            let passed =
-                src.prs.get(&r.repo).into_iter().flatten().any(|p| {
-                    Some(p.number) == r.number && p.checks == crate::github::Checks::Passing
-                });
+    let ready = State::NeedsYou(Need::Ready);
+    for r in out.flight.rows.iter().filter(|r| r.state == ready) {
+        let mut prs = src.prs.get(&r.repo).into_iter().flatten();
+        let Some(pr) = prs.find(|p| Some(p.number) == r.number) else {
+            continue;
+        };
+        let news = shown.contains(&r.id) && !r.aside;
+        // It may turn out to conflict: told when GitHub knows.
+        if news && pr.mergeable == Mergeable::Unknown {
+            continue;
+        }
+        if memory.tell(&r.id, &r.tip) && news {
+            let passed = pr.checks == Checks::Passing;
             out.ready
                 .push((r.repo_name.clone(), r.title.clone(), passed));
         }
@@ -412,6 +435,19 @@ impl Around<'_> {
 
     fn work(&self, branch: &str) -> &[&Entry] {
         self.work.get(branch).map_or(&[], Vec::as_slice)
+    }
+
+    /// Whether a pull request of `branch` was merged, and nothing came on it since. The journal
+    /// remembers more of them than GitHub is asked for, and the branch may still look unmerged:
+    /// a squash leaves its commits where they were.
+    fn is_over(&self, branch: &str) -> bool {
+        let Some(merged) = self.merged.get(branch) else {
+            return false;
+        };
+        let tip = self.repo.tip(branch, self.src.journal);
+        let tip = tip.and_then(|t| self.src.journal.get(t));
+        let mut work = self.work(branch).iter().copied().chain(tip);
+        work.all(|e| e.time <= *merged)
     }
 
     /// The last sign of life of `branch`, and how long after it things are quiet.
@@ -508,7 +544,7 @@ pub fn set_aside(row: &Row, pr: Option<&Pr>, aside: bool, memory: &mut Memory) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::github::{Checks, tests_pr};
+    use crate::github::tests_pr;
     use gitstat_core::journal::print;
 
     const NOW: i64 = 1_793_000_000;
@@ -525,7 +561,8 @@ mod tests {
         memory: Memory,
         checks: HashMap<(String, u64), (String, Progress)>,
         clashes: HashMap<String, HashMap<String, Found>>,
-        shown: Vec<Row>,
+        asked: HashSet<PathBuf>,
+        shown: HashSet<String>,
     }
 
     impl World {
@@ -537,7 +574,8 @@ mod tests {
                 memory: Memory::default(),
                 checks: HashMap::new(),
                 clashes: HashMap::new(),
-                shown: Vec::new(),
+                asked: HashSet::new(),
+                shown: HashSet::new(),
             }
         }
 
@@ -557,6 +595,7 @@ mod tests {
             let src = Sources {
                 repos: self.repos.iter().collect(),
                 prs: &self.prs,
+                asked: &self.asked,
                 prs_on: true,
                 checks: &self.checks,
                 journal: &self.journal,
@@ -564,7 +603,8 @@ mod tests {
                 now,
             };
             let built = build(&src, &mut self.memory, &self.shown);
-            self.shown = built.flight.rows.clone();
+            let rows = built.flight.rows.iter();
+            self.shown = rows.map(|r| r.id.clone()).collect();
             built
         }
 
@@ -599,6 +639,7 @@ mod tests {
             head_branch: branch.into(),
             head_oid: oid(head),
             checks: Checks::Passing,
+            mergeable: Mergeable::Yes,
             ..tests_pr()
         }
     }
@@ -650,6 +691,10 @@ mod tests {
         w.commit("feat", 2, MIN);
         w.prs.clear();
         assert!(w.said(NOW).is_empty());
+        // One GitHub can't show, another account's say: it never will be.
+        w.asked.insert("api".into());
+        assert_eq!(w.said(NOW), said(&[("feat", "working · 1 commit")]));
+        w.asked.clear();
         // No repo of GitHub: there is nothing to wait for.
         w.repos[0].place.key = "/nowhere/api/.git".into();
         w.journal = Journal::default();
@@ -680,6 +725,33 @@ mod tests {
         let f = w.at(NOW).flight;
         assert_eq!((f.rows.len(), f.older), (1, 1));
         assert!(w.at(NOW + 11 * 86_400).flight.rows.is_empty());
+    }
+
+    /// Of the pull requests merged GitHub is asked for the last thirty alone.
+    #[test]
+    fn a_branch_whose_merge_only_the_journal_knows_is_over() {
+        let mut w = World::new();
+        w.commit("feat", 2, 60 * MIN);
+        let merged = |branch: &str| Entry {
+            repo: "o/api".into(),
+            id: format!("merged:{branch}"),
+            kind: Kind::Merged {
+                number: 5,
+                oid: String::new(),
+            },
+            time: NOW - 30 * MIN,
+            branch: branch.into(),
+            ..Default::default()
+        };
+        // A fork's says nothing of your branch.
+        w.journal.add(merged(""));
+        assert_eq!(w.at(NOW).flight.rows.len(), 1);
+        w.journal.add(merged("feat"));
+        assert!(w.at(NOW).flight.rows.is_empty());
+        // Its name used again.
+        w.repos[0].tips[1].1 = oid(9);
+        w.commit("feat", 9, MIN);
+        assert_eq!(w.at(NOW).flight.rows.len(), 1);
     }
 
     #[test]
@@ -729,6 +801,35 @@ mod tests {
         let ready = w.at(NOW + 10 * MIN).ready;
         assert_eq!(ready, [("api".to_string(), "Login".to_string(), true)]);
         assert!(w.at(NOW + 11 * MIN).ready.is_empty());
+    }
+
+    /// Its branch looked at in a checkout seems at work again, and GitHub works out anew
+    /// whether it merges.
+    #[test]
+    fn a_pull_request_is_told_ready_once_a_head_and_when_sure() {
+        let mut w = World::new();
+        w.commit("feat", 2, 0);
+        let mut p = pr("feat", 2);
+        p.mergeable = Mergeable::Unknown;
+        w.prs.insert("api".into(), vec![p]);
+        let at = |w: &mut World, minutes| w.at(NOW + minutes * MIN).ready.len();
+        assert_eq!(at(&mut w, 0), 0);
+        assert_eq!(at(&mut w, 11), 0, "it may conflict");
+        w.prs.insert("api".into(), vec![pr("feat", 2)]);
+        assert_eq!(at(&mut w, 12), 1);
+        let key = ("o/api".to_string(), 7);
+        let looked_at = Progress {
+            started: Some(NOW + 13 * MIN),
+            ..Default::default()
+        };
+        w.checks.insert(key, (oid(2), looked_at));
+        assert_eq!(w.at(NOW + 14 * MIN).flight.working, 1);
+        assert_eq!(at(&mut w, 30), 0, "the same head");
+        // Checks that failed and pass now are news.
+        w.prs.get_mut(Path::new("api")).unwrap()[0].checks = Checks::Failing;
+        assert_eq!(at(&mut w, 31), 0);
+        w.prs.insert("api".into(), vec![pr("feat", 2)]);
+        assert_eq!(at(&mut w, 32), 1);
     }
 
     #[test]

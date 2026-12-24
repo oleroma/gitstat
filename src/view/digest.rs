@@ -36,13 +36,15 @@ pub(super) fn part(
     window: &Window,
     cx: &App,
 ) -> (f32, Option<AnyElement>) {
-    let Some(open) = glance::digest_open(window) else {
+    let Some((out, open)) = glance::digest_open(window) else {
         return (0.0, None);
     };
     let digest = state.fleet.digest(glance::since());
     let (unfolded, rows) = glance::digest_rows();
     let shown = if open > 0.0 { rows } else { 0 };
-    let height = LINE + open * shown as f32 * ROW;
+    // Whole device px: what lies under it keeps together as it opens.
+    let s = window.scale_factor();
+    let height = ((LINE + open * shown as f32 * ROW) * out * s).round() / s;
     // One row says how many there is no room for.
     let named = match digest.repos.len() {
         n if n > shown => shown.saturating_sub(1),
@@ -134,8 +136,8 @@ fn line(digest: &Digest, unfolded: bool, live: bool, p: &Palette) -> AnyElement 
                 .text_color(p.muted)
                 .child(text(if unfolded { "▾" } else { "▸" })),
         )
-        .on_click(move |_, window, _| {
-            if glance::unfold_digest((!unfolded).then_some(rows)) {
+        .on_click(move |_, window, cx| {
+            if glance::unfold_digest((!unfolded).then_some(rows), cx) {
                 window.refresh();
             }
         })
@@ -176,7 +178,10 @@ fn repo_row(
     let status = path
         .as_ref()
         .and_then(|path| state.statuses.iter().find(|s| s.path == *path));
-    let oldest = news.oldest.clone();
+    let (oldest, since) = (
+        news.oldest.clone(),
+        state.fleet.digest(glance::since()).since,
+    );
     div()
         .id(("digest-repo", index))
         .flex()
@@ -221,7 +226,7 @@ fn repo_row(
         )
         .on_click(move |_, window, cx| {
             if let Some(path) = &path {
-                glance::show_commit(path, oldest.as_deref(), window, cx);
+                glance::show_commit(path, (oldest.as_deref(), since), window, cx);
             }
         })
         .into_any_element()

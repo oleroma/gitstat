@@ -12,7 +12,7 @@ use gitstat_core::journal::{Entry, Journal, KEEP_SECS, Kind, plain, print};
 use gitstat_core::who::{Who, first_session};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 const FILE: &str = "journal.jsonl";
@@ -23,8 +23,10 @@ const FIRST_SINCE: &str = "--since=7.days";
 const MAX_READ: &str = "--max-count=2000";
 /// The most tips named in one call: a Windows command line holds 32,000 characters.
 const MAX_TIPS: usize = 300;
-/// A journal file larger than this was not written by gitstat.
+/// Of a journal file larger than this only the end is read: more than the most entries kept.
 const MAX_BYTES: u64 = 64 * 1024 * 1024;
+/// How often `tips.json` notes that a quiet repo is still there.
+const SEEN_EVERY: i64 = 86_400;
 
 /// A NUL can't be in a commit, so nothing in one can pass for a field.
 const FORMAT: &str = "--format=%x00%H%x00%P%x00%an%x00%ae%x00%ct%x00%at%x00%S%x00\
@@ -36,6 +38,20 @@ const FIELDS: usize = 11;
 /// Reads `file` as JSON; `None` when it isn't there or isn't whole.
 pub fn load_json(file: &Path) -> Option<Value> {
     serde_json::from_slice(&std::fs::read(file).ok()?).ok()
+}
+
+/// The end of `file`, `most` bytes of it from the start of a line, and whether that is all.
+fn read_end(file: &Path, most: u64) -> std::io::Result<(Vec<u8>, bool)> {
+    let mut file = std::fs::File::open(file)?;
+    let from = file.metadata()?.len().saturating_sub(most);
+    file.seek(SeekFrom::Start(from))?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    if from > 0 {
+        let line = bytes.iter().position(|&b| b == b'\n');
+        bytes.drain(..line.map_or(bytes.len(), |at| at + 1));
+    }
+    Ok((bytes, from == 0))
 }
 
 /// Writes `file` through a temp file and a rename, so a crash leaves the old one. Best effort:
@@ -62,13 +78,12 @@ pub struct Place {
 }
 
 impl Place {
-    /// One quick git call the first time and when the repo's config changes.
+    /// One quick git call the first time and when the repo's config changes. `None` when git
+    /// gives no answer: by its folder, the repo would be another one than by its address.
     pub fn of(status: &RepoStatus) -> Option<Place> {
         let (_, common) = git::quick_git_dirs(&status.path)?;
         let common = std::fs::canonicalize(&common).unwrap_or(common);
-        let web = crate::repo_info::read_origin_web(&status.path)
-            .ok()
-            .flatten();
+        let web = crate::repo_info::read_origin_web(&status.path).ok()?;
         let key = web
             .as_deref()
             .and_then(|w| w.strip_prefix("https://github.com/"))
@@ -116,12 +131,7 @@ impl Store {
     pub fn open(dir: &Path, now: i64) -> Store {
         let _ = std::fs::create_dir_all(dir);
         let file = dir.join(FILE);
-        let ours = std::fs::metadata(&file).is_ok_and(|m| m.len() <= MAX_BYTES);
-        let bytes = if ours {
-            std::fs::read(&file).unwrap_or_default()
-        } else {
-            Vec::new()
-        };
+        let (bytes, all) = read_end(&file, MAX_BYTES).unwrap_or((Vec::new(), true));
         let text = String::from_utf8_lossy(&bytes);
         let mut store = Store {
             dir: dir.to_path_buf(),
@@ -134,7 +144,7 @@ impl Store {
         };
         // Lines that didn't read go too, or the next one would be added to a torn one.
         let whole = store.journal.entries().len() == text.lines().count() && text.ends_with('\n');
-        if store.journal.compact(now) || !(whole || text.is_empty() && ours) {
+        if store.journal.compact(now) || !(whole || text.is_empty()) || !all {
             store.rewrite();
         }
         store.read_tips(now);
@@ -176,9 +186,10 @@ impl Store {
         self.prs_read = read.filter_map(|k| Some(k.as_str()?.to_string())).collect();
     }
 
-    /// Writes where the branches are, when that changed, and once a day drops what is old.
+    /// Writes where the branches are, when that changed, and drops what is old once a day, and
+    /// as soon as there is too much.
     pub fn flush(&mut self, now: i64) {
-        if now - self.compacted > 86_400 {
+        if now - self.compacted > 86_400 || self.journal.overfull() {
             self.compacted = now;
             if self.journal.compact(now) {
                 self.rewrite();
@@ -217,18 +228,28 @@ impl Store {
 
     /// Reads what arrived in a repo since its branches were last read. No git call when none
     /// moved, so of a repo's worktrees only the first to be checked reads. True when something
-    /// was entered.
-    pub fn arrived(&mut self, place: &Place, status: &RepoStatus, now: i64) -> bool {
+    /// was entered; after an error the old tips stay, so it can be asked again.
+    pub fn arrived(
+        &mut self,
+        place: &Place,
+        status: &RepoStatus,
+        now: i64,
+    ) -> Result<bool, String> {
         // An unreadable repo, or a drive that is gone, keeps what it had.
         if status.tips.is_empty() || (status.error.is_some() && !status.fetch_failed) {
-            return false;
+            return Ok(false);
         }
         let common = place.common.to_string_lossy().into_owned();
         let refs: BTreeMap<String, String> = status.tips.iter().cloned().collect();
-        let old = self.tips.get(&common);
-        if old.is_some_and(|o| o.refs == refs) {
-            return false;
+        if let Some(same) = self.tips.get_mut(&common).filter(|o| o.refs == refs) {
+            // Or a repo quiet for as long as the journal remembers would count as new.
+            if now - same.seen > SEEN_EVERY {
+                same.seen = now;
+                self.tips_changed = true;
+            }
+            return Ok(false);
         }
+        let old = self.tips.get(&common);
         let trunk = |r: &str| status.trunk.is_some() && short(r) == status.trunk.as_deref();
         let before: Vec<&str> = old.map_or(Vec::new(), |o| {
             // The ones that moved first: they are what bounds the read if there are too many.
@@ -251,10 +272,7 @@ impl Store {
         for tips in [&main, &rest] {
             let ids: Vec<&str> = tips.iter().map(|(_, id)| id.as_str()).collect();
             for some in ids.chunks(MAX_TIPS / 2) {
-                let Ok(mut read) = log(&place.path, some, &known, first) else {
-                    // Asked again at the next check: the old tips stay.
-                    return false;
-                };
+                let mut read = log(&place.path, some, &known, first)?;
                 read.reverse();
                 found.append(&mut read);
             }
@@ -266,24 +284,25 @@ impl Store {
             .filter_map(|(r, id)| Some((id.as_str(), short(r)?)))
             .collect();
         let main: HashSet<&str> = main.iter().map(|(_, id)| id.as_str()).collect();
-        let me = self.me(place);
+        let me = self.me(place)?;
         let new = found
             .into_iter()
             .map(|f| f.entry(place, &names, &main, &me, first, now))
             .collect();
         self.tips.insert(common, Tips { seen: now, refs });
         self.tips_changed = true;
-        self.enter(new)
+        Ok(self.enter(new))
     }
 
-    fn me(&mut self, place: &Place) -> String {
-        let read = || {
-            let args = ["config", "--get", "user.email"];
-            let out = git::git(&place.path, &args, git::LOCAL_TIMEOUT).ok()?;
-            Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
-        };
-        let known = self.me.entry(place.common.clone());
-        known.or_insert_with(|| read().unwrap_or_default()).clone()
+    fn me(&mut self, place: &Place) -> Result<String, String> {
+        if let Some(known) = self.me.get(&place.common) {
+            return Ok(known.clone());
+        }
+        let args = ["config", "--get", "user.email"];
+        let out = git::git(&place.path, &args, git::LOCAL_TIMEOUT)?;
+        let me = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        self.me.insert(place.common.clone(), me.clone());
+        Ok(me)
     }
 
     /// Enters the pull requests of the repo `key` that were merged, or whose checks failed, and
@@ -301,7 +320,8 @@ impl Store {
             time,
             author: plain(&p.author),
             subject: plain(&p.title),
-            branch: plain(&p.head_branch),
+            // A fork's branch is none of this repo's.
+            branch: plain(if p.cross_repo { "" } else { &p.head_branch }),
             ..Default::default()
         };
         let new = prs
@@ -502,7 +522,7 @@ pub(crate) mod tests {
         let from = store.journal.next_at_least(0);
         let status = git::check_repo(repo.parent().unwrap(), repo, false);
         let place = Place::of(&status).unwrap();
-        store.arrived(&place, &status, now);
+        store.arrived(&place, &status, now).unwrap();
         store.flush(now);
         let new = store.journal.entries().iter().filter(|e| e.seq >= from);
         new.cloned().collect()
@@ -722,6 +742,51 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_quiet_repo_isnt_new_again_after_a_restart() {
+        let (dir, repo) = (temp_dir("journal-quiet-data"), temp_repo("journal-quiet"));
+        let mut store = Store::open(&dir, 1);
+        commit_now(&repo, "root");
+        arrive(&mut store, &repo, 1);
+        // Checked all along, though nothing came.
+        arrive(&mut store, &repo, KEEP_SECS);
+        let mut store = Store::open(&dir, KEEP_SECS + 100);
+        commit_now(&repo, "while it was off");
+        let new = arrive(&mut store, &repo, KEEP_SECS + 100);
+        assert_eq!(subjects(&new), ["while it was off"]);
+        assert!(!new[0].old);
+        for d in [dir, repo] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    #[test]
+    fn a_journal_that_grew_too_big_is_cut_not_lost() {
+        let dir = temp_dir("journal-big");
+        let mut store = Store::open(&dir, 1);
+        let entry = |i: usize| Entry {
+            id: format!("c{i}"),
+            repo: "r".into(),
+            seen: 1,
+            ..Default::default()
+        };
+        store.enter((0..22_001).map(entry).collect());
+        store.flush(1);
+        let kept = store.journal.entries().len();
+        assert!(kept < 22_001 && kept > 10_000, "{kept}");
+        let file = dir.join(FILE);
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(text.lines().count(), kept);
+        // Of a file larger than is read, the end, by whole lines.
+        let (end, all) = read_end(&file, 1_000).unwrap();
+        assert!(!all && end.len() <= 1_000);
+        let end = String::from_utf8(end).unwrap();
+        assert!(end.lines().count() > 1 && text.ends_with(&end));
+        assert!(end.lines().all(|l| Entry::from_line(l).is_some()));
+        assert!(read_end(&file, MAX_BYTES).unwrap().1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_drive_that_is_gone_brings_nothing_back_as_new() {
         let (dir, repo) = (temp_dir("journal-gone-data"), temp_repo("journal-gone"));
         let mut store = Store::open(&dir, 1);
@@ -730,9 +795,9 @@ pub(crate) mod tests {
         let mut status = git::check_repo(repo.parent().unwrap(), &repo, false);
         let place = Place::of(&status).unwrap();
         let tips = std::mem::take(&mut status.tips);
-        assert!(!store.arrived(&place, &status, 2));
+        assert_eq!(store.arrived(&place, &status, 2), Ok(false));
         status.tips = tips;
-        assert!(!store.arrived(&place, &status, 3));
+        assert_eq!(store.arrived(&place, &status, 3), Ok(false));
         for d in [dir, repo] {
             let _ = std::fs::remove_dir_all(d);
         }

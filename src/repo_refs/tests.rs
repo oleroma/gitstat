@@ -33,7 +33,13 @@ fn parses_refs() {
 
 #[test]
 fn parses_how_far_ahead_a_branch_is() {
-    let l = |s: &str| parse_track(&s.replace('|', "\x1f")).map(|(n, a)| (n.to_string(), a));
+    let l = |s: &str| {
+        let line = s.replacen('|', "\x1faaa\x1f", 1);
+        parse_track(&line).map(|((name, id), ahead)| {
+            assert_eq!(id, "aaa");
+            (name.to_string(), ahead)
+        })
+    };
     let is = |name: &str, n: u32| Some((name.to_string(), n));
     assert_eq!(l("refs/heads/main|[ahead 1]"), is("refs/heads/main", 1));
     assert_eq!(l("even|"), is("even", 0));
@@ -205,6 +211,70 @@ fn worktrees_share_a_list() {
     let now = RefRead::read(&dir, Instant::now()).unwrap();
     let id = run(&wt, &["rev-parse", "HEAD"]);
     assert_eq!(now.tip("refs/heads/x"), Some(id.as_str()));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A branch that moved between the two reads says nothing of the commit it
+/// was on; one still there does.
+#[test]
+fn a_branch_that_moved_meanwhile_leaves_the_others_merged() {
+    let on = |names: [&str; 3]| names.map(|n| line(&format!("refs/heads/{n}"), "c0"));
+    let lines = on(["b1", "b2", "b3"]);
+    let asked: Vec<&Line> = lines.iter().collect();
+    let asked: Vec<&&Line> = asked.iter().collect();
+    let git = |out: &str| merged_ids(&out.replace('|', "\x1f"), &asked);
+    let is = |merged: bool| HashMap::from([("c0".to_string(), merged)]);
+    // b3, the last by name, got a commit; b1 went on to another merged one.
+    assert_eq!(git("refs/heads/b1|c9\nrefs/heads/b2|c0\n"), is(true));
+    assert_eq!(git("refs/heads/b1|c0\n"), is(true));
+    assert_eq!(git(""), is(false));
+    let all_moved = "refs/heads/b1|c9\nrefs/heads/b2|c9\nrefs/heads/b3|c9\n";
+    assert_eq!(git(all_moved), HashMap::new());
+}
+
+/// HEAD on a branch the list has by another spelling, as Windows allows.
+#[test]
+fn head_is_asked_of_git_when_the_list_lacks_its_branch() {
+    let dir = temp_repo("refs-case");
+    commit(&dir, "one", &mut 0);
+    RefRead::whole(&dir).unwrap();
+    // The list is taken for one read later, so it stays without the branch.
+    let later = Instant::now() + std::time::Duration::from_secs(3_600);
+    family(&dir)
+        .lists
+        .lock()
+        .unwrap()
+        .last
+        .as_mut()
+        .unwrap()
+        .started = later;
+    run(&dir, &["checkout", "-q", "-b", "Other"]);
+    let read = RefRead::whole(&dir).unwrap();
+    assert!(read.tip("refs/heads/Other").is_none());
+    let id = run(&dir, &["rev-parse", "HEAD"]);
+    assert_eq!(read.refs.head, Some(id));
+    assert_eq!(read.refs.head_branch.as_deref(), Some("Other"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A read that timed out isn't tried again in the other format, nor by each
+/// of those that waited for it.
+#[test]
+fn a_stuck_git_is_asked_once_for_all_that_wait() {
+    let dir = temp_repo("refs-stuck");
+    commit(&dir, "one", &mut 0);
+    git::calls::stick(&dir, Some("for-each-ref"));
+    git::calls::take(&dir);
+    let asked = Instant::now();
+    for _ in 0..3 {
+        assert_eq!(RefRead::read(&dir, asked), Err("timed out".into()));
+    }
+    let reads = git::calls::take(&dir);
+    let reads = reads.iter().filter(|c| c.starts_with("for-each-ref"));
+    assert_eq!(reads.count(), 1);
+    // One that asks later isn't put off with it.
+    git::calls::stick(&dir, None);
+    assert!(RefRead::read(&dir, Instant::now()).is_ok());
     let _ = std::fs::remove_dir_all(&dir);
 }
 

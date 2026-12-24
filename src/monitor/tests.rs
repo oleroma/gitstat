@@ -931,3 +931,30 @@ fn a_gone_worktree_leaves_its_fetch_to_the_next() {
     assert!(s.followers.is_empty() && s.sweep.contains(&w0));
     assert_eq!(s.debouncer.due(now, all), vec![(w0, Need::Fetch)]);
 }
+
+/// A worktree whose first look ends after the fetch it shares doesn't fetch
+/// again.
+#[test]
+fn a_late_first_look_brings_no_second_fetch() {
+    let h = Harness::new("late-look", |root| with_worktrees(root, 1), |_| {});
+    let (tx, _rx) = mpsc::channel();
+    let mut s = Scheduler::new(h.config_file.clone(), 0, None, Box::new(|_| {}), tx);
+    let now = Instant::now();
+    let (a, w0) = (h.root.join("a"), h.root.join("w0"));
+    s.walk_here(true, now);
+    let status = git::check_repo(&s.name_base, &a, false);
+    s.statuses.insert(a.clone(), status.clone());
+    s.start_sweep(false, now);
+    assert!(s.followers.contains(&w0) && s.local_first.contains(&w0));
+    let all = Room { local: 4, fetch: 6 };
+    s.debouncer.due(now, all);
+    s.debouncer.finished(&w0, now);
+    s.debouncer.finished(&a, now);
+    let group = s.debouncer.group(&a);
+    s.fetch_ended(&a, &group, &status, now);
+    assert_eq!(s.debouncer.due(now, all), [(w0.clone(), Need::Local)]);
+    s.debouncer.finished(&w0, now);
+    s.look_ended(&w0, &group, now);
+    assert_eq!(s.debouncer.due(now, all), []);
+    assert!(!s.sweeping);
+}

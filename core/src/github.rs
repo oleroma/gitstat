@@ -148,16 +148,7 @@ pub const COMMIT_FIELDS: &str =
 /// A pull request read with [`PR_FRAGMENT`]; `viewer` is the signed-in login.
 pub fn pr(n: &Value, viewer: &str) -> Option<Pr> {
     let s = |v: &Value| v.as_str().unwrap_or("").to_string();
-    let state = match (
-        n["state"].as_str()?,
-        n["isDraft"].as_bool().unwrap_or(false),
-    ) {
-        ("OPEN", true) => PrState::Draft,
-        ("OPEN", false) => PrState::Open,
-        ("MERGED", _) => PrState::Merged,
-        ("CLOSED", _) => PrState::Closed,
-        _ => return None,
-    };
+    let state = pr_state(n)?;
     let review = match n["reviewDecision"].as_str() {
         Some("APPROVED") => Review::Approved,
         Some("CHANGES_REQUESTED") => Review::ChangesRequested,
@@ -187,6 +178,18 @@ pub fn pr(n: &Value, viewer: &str) -> Option<Pr> {
         id: s(&n["id"]),
         merged_at: s(&n["mergedAt"]),
         merge_oid: s(&n["mergeCommit"]["oid"]),
+    })
+}
+
+/// A pull request's state, from its `state` and `isDraft`.
+pub fn pr_state(n: &Value) -> Option<PrState> {
+    let draft = n["isDraft"].as_bool().unwrap_or(false);
+    Some(match n["state"].as_str()? {
+        "OPEN" if draft => PrState::Draft,
+        "OPEN" => PrState::Open,
+        "MERGED" => PrState::Merged,
+        "CLOSED" => PrState::Closed,
+        _ => return None,
     })
 }
 

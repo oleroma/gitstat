@@ -52,6 +52,10 @@ struct Shared {
     fleet: crate::fleet::Worker,
     /// The panel or the window is open.
     looking: bool,
+    /// The fleet knows that every repo was fetched once.
+    swept: bool,
+    /// What gitstat last read from config.json, or wrote there.
+    saved: Config,
     /// Where the state is kept for the next start (snapshot.rs).
     snapshot_file: PathBuf,
     /// It is going to be, within `SAVE_EVERY`.
@@ -246,6 +250,8 @@ pub fn run(config_file: PathBuf, self_test: Option<PathBuf>) {
             github,
             fleet,
             looking: false,
+            swept: false,
+            saved: cfg.clone(),
             snapshot_file,
             saving: false,
             order: Vec::new(),
@@ -254,6 +260,11 @@ pub fn run(config_file: PathBuf, self_test: Option<PathBuf>) {
             update_error_shown: false,
         });
         apply_config(&Config::default(), cfg, cx);
+        // After that says whether pull requests are wanted at all.
+        let prs = state.read(cx).prs.clone();
+        let shared = cx.global::<Shared>();
+        shared.github.before(prs.clone());
+        shared.fleet.restored(prs);
         sync_pr_colors(cx);
         update_outputs(false, cx);
 
@@ -297,12 +308,13 @@ struct HeldResults(Vec<Input>);
 
 impl Global for HeldResults {}
 
-/// What to handle now of `batch`: while a flip runs, all but the results
-/// of checks, which wait for it to end; after one, those first.
+/// What to handle now of `batch`: while a flip runs or the panel slides
+/// away after it, all but the results of checks, which wait; after that,
+/// those first.
 fn hold_results(batch: Vec<Input>, cx: &mut App) -> Vec<Input> {
-    let running = crate::flip::running(cx);
+    let busy = crate::flip::busy(cx);
     let held = &mut cx.default_global::<HeldResults>().0;
-    if !running {
+    if !busy {
         let mut all = std::mem::take(held);
         all.extend(batch);
         return all;
@@ -505,6 +517,13 @@ fn handle_batch(batch: Vec<Input>, cx: &mut App) -> bool {
     if prs_stale || state.read(cx).statuses.len() != listed {
         sync_pr_colors(cx);
     }
+    // After the statuses the first sweep brought.
+    if state.read(cx).fetched() {
+        let shared = cx.global_mut::<Shared>();
+        if !std::mem::replace(&mut shared.swept, true) {
+            shared.fleet.swept();
+        }
+    }
     if changed || checked {
         state.update(cx, |_, cx| cx.notify());
         // Checks and fetches go from the top of the panel down.
@@ -537,22 +556,15 @@ fn on_update(slot: usize, update: Update, cx: &mut App) -> (bool, bool) {
         config.folder_icons && config.folder_icon_mode == FolderIconMode::RepoSvg
     };
     match update {
-        Update::Config(Ok(new)) => {
-            let file = state.update(cx, |s, _| {
-                s.config_error = None;
-                s.config_held = false;
-                s.config_file.clone()
-            });
-            new.remember_good(&file);
-            let old = state.read(cx).config.clone();
-            // Our own writes come back equal, and are not re-applied.
-            if new != old {
-                apply_config(&old, new, cx);
+        Update::Config(loaded) => {
+            // As the file is now: gitstat may have written it since the
+            // monitor read it, above all when this waited for a flip, and
+            // that must not undo a later change.
+            let file = state.read(cx).config_file.clone();
+            match crate::monitor::read_config(&file).unwrap_or(loaded) {
+                Ok(new) => take_config(new, cx),
+                Err(e) => state.update(cx, |s, _| s.config_error = Some(config_problem(&e))),
             }
-            (true, false)
-        }
-        Update::Config(Err(e)) => {
-            state.update(cx, |s, _| s.config_error = Some(config_problem(&e)));
             (true, false)
         }
         Update::Repos { repos, capped } => {
@@ -864,8 +876,13 @@ fn on_action(action: TrayAction, cx: &mut App) -> bool {
 fn quit(cx: &mut App) {
     crate::view::remember_open_place(cx);
     save_state(cx);
-    crate::view::flush_disk();
     let shared = cx.global::<Shared>();
+    // The views close only after the input loop ends, too late to say so.
+    if shared.looking {
+        shared.fleet.closed(unix_now());
+    }
+    shared.fleet.finish();
+    crate::view::flush_disk();
     shared.send_monitors(Command::Shutdown);
     shared.tray.hide();
     cx.quit();
@@ -955,10 +972,6 @@ fn ask_folder_icons(cx: &mut App) {
     .detach();
 }
 
-/// A settings change: change one field, save, apply. A save that is refused
-/// (config.json doesn't parse) keeps the change in memory, with one notice
-/// per session. The monitor gets the change directly either way: it only
-/// rereads a file that saved.
 /// The name a repo menu's repo is hidden or pinned by: as gitstat shows
 /// it, `owner/name` for one only on GitHub.
 fn listed_name(target: &crate::repo_menu::Target) -> String {
@@ -977,26 +990,50 @@ fn unix_now() -> i64 {
         .map_or(0, |d| d.as_secs() as i64)
 }
 
+/// Makes `new`, just read from config.json, the app's config.
+fn take_config(new: Config, cx: &mut App) {
+    let state = cx.global::<Ui>().state.clone();
+    let (old, file) = state.update(cx, |s, _| {
+        s.config_error = None;
+        s.config_held = false;
+        (s.config.clone(), s.config_file.clone())
+    });
+    new.remember_good(&file);
+    cx.global_mut::<Shared>().saved = new.clone();
+    // Our own writes come back equal, and are not re-applied.
+    if new != old {
+        apply_config(&old, new, cx);
+    }
+}
+
+/// A settings change: change one field, save, apply. A hand edit of
+/// config.json that isn't reloaded yet comes in first. A save that is refused
+/// (config.json doesn't parse) keeps the change in memory, with one notice
+/// per session. The monitor gets the change directly either way: it only
+/// rereads a file that saved.
 fn change_setting(f: impl FnOnce(&mut Config), cx: &mut App) {
     let state = cx.global::<Ui>().state.clone();
-    let (old, file) = {
-        let s = state.read(cx);
-        (s.config.clone(), s.config_file.clone())
-    };
+    let file = state.read(cx).config_file.clone();
+    if let Some(edit) = Config::edited(&file, &cx.global::<Shared>().saved) {
+        take_config(edit, cx);
+    }
+    let old = state.read(cx).config.clone();
     let mut new = old.clone();
     f(&mut new);
     if new == old {
         return;
     }
-    if let Err(e) = new.save_over(&file, &old) {
-        let shared = cx.global_mut::<Shared>();
-        if !shared.save_notice_shown {
+    let shared = cx.global_mut::<Shared>();
+    match new.save_over(&file, &shared.saved) {
+        Ok(()) => shared.saved = new.clone(),
+        Err(e) if !shared.save_notice_shown => {
             shared.save_notice_shown = true;
             crate::error_box(format!(
                 "Couldn't save config.json, so this change lasts only until config.json \
                  is reloaded, or gitstat quits.\n\n{e}"
             ));
         }
+        Err(_) => {}
     }
     cx.global::<Shared>()
         .send_monitors(Command::Apply(Box::new(new.clone())));

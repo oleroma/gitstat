@@ -2,9 +2,11 @@
 //! needs you first. In the panel the last rows of its list, in the big
 //! window a list under the columns.
 
+use super::gliding::{self, Line};
 use super::prs::{pr_marks, problem_row, remote_problem_row};
 use super::{
-    Mode, OnClick, PRS_SCROLL, Palette, WINDOW_PRS_HEIGHT, fold, glance, status_color, tip,
+    Mode, OnClick, PRS_SCROLL, Palette, Ui, WINDOW_PRS_HEIGHT, fold, folded, glance, settles,
+    status_color, tip_by,
 };
 use crate::clash::{Clash, Sure};
 use crate::config::Section;
@@ -19,11 +21,12 @@ use crate::scene::text::text;
 use crate::state::{AppState, unix_now};
 use crate::timeline::ink;
 use crate::tray::TrayAction;
-use gitstat_core::flight::{Need, State};
+use gitstat_core::flight::{LISTED_SECS, Need, State};
 use gpui::{
     AnyElement, App, ElementId, Hsla, IntoElement, MouseButton, ParentElement, SharedString,
     Styled, Window, canvas, div, prelude::*, px, relative,
 };
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -69,17 +72,25 @@ pub(super) fn count(state: &AppState) -> usize {
     if list.is_empty() {
         return usize::from(state.github_problem.is_some());
     }
-    match state.folded(Section::PullRequests) {
+    match folded(state, Section::PullRequests) {
         true => 1,
         false => 1 + list.first.len() + usize::from(!list.rest.is_empty()),
     }
 }
 
 /// The block; none when there is nothing to list. The big window's scrolls
-/// when there are more rows than it is tall.
-pub(crate) fn block(state: &AppState, mode: Mode, p: &Palette, cx: &App) -> Option<AnyElement> {
-    let rows = rows(state, mode, p, cx);
-    if rows.is_empty() {
+/// when there are more rows than it is tall. Not `live`, a flip draws it.
+pub(crate) fn block(
+    state: &AppState,
+    (mode, live): (Mode, bool),
+    p: &Palette,
+    window: &Window,
+    cx: &App,
+) -> Option<AnyElement> {
+    let lines = lines(state, (mode, live), p, window, cx);
+    let empty = lines.is_empty();
+    let list = gliding::list(mode, lines, live, p.surface);
+    if empty {
         return None;
     }
     let block = div()
@@ -88,7 +99,7 @@ pub(crate) fn block(state: &AppState, mode: Mode, p: &Palette, cx: &App) -> Opti
         .flex_col()
         .flex_none()
         .bg(p.surface)
-        .children(rows);
+        .child(list);
     Some(match mode {
         Mode::Panel => block.into_any_element(),
         Mode::Window => {
@@ -107,30 +118,49 @@ pub(crate) fn block(state: &AppState, mode: Mode, p: &Palette, cx: &App) -> Opti
     })
 }
 
-fn rows(state: &AppState, mode: Mode, p: &Palette, cx: &App) -> Vec<AnyElement> {
+fn lines(
+    state: &AppState,
+    (mode, live): (Mode, bool),
+    p: &Palette,
+    window: &Window,
+    cx: &App,
+) -> Vec<(Line, AnyElement)> {
     let mut out = Vec::new();
     let list = listed(state);
     if !list.is_empty() {
-        let folded = state.folded(Section::PullRequests);
-        out.push(heading(&list, folded, p));
-        let older = glance::older_open();
+        let folded = folded(state, Section::PullRequests);
+        out.push((Line::Heading, heading(&list, folded, p)));
+        // What is typed is looked for in the older ones too.
+        let older = glance::older_open() || state.filtering();
         let now = unix_now();
-        let row =
-            |row: &&Row| status(state, row).map(|s| flight_row(row, s, state, mode, now, p, cx));
+        let ids = |rows: &[&Row]| rows.iter().map(|r| r.id.clone()).collect::<Vec<_>>();
+        let is = [ids(&list.first), ids(&list.rest)];
+        let [first, rest] = gliding::order(mode, is, live, window);
+        let by_id: HashMap<&str, &Row> = list
+            .first
+            .iter()
+            .chain(&list.rest)
+            .map(|r| (r.id.as_str(), *r))
+            .collect();
+        let row = |id: String| {
+            let row = by_id.get(id.as_str())?;
+            let el = flight_row(row, status(state, row)?, state, mode, now, p, cx);
+            Some((Line::Row(id), el))
+        };
         if !folded {
-            out.extend(list.first.iter().filter_map(row));
+            out.extend(first.into_iter().filter_map(row));
             if !list.rest.is_empty() {
-                out.push(rest_line(&list, older, p));
+                out.push((Line::Rest, rest_line(&list, older, p)));
             }
             if older {
-                out.extend(list.rest.iter().filter_map(row));
+                out.extend(rest.into_iter().filter_map(row));
             }
         }
     }
     let problem = state.github_problem.as_deref();
-    match problem {
+    let problem = match problem {
         Some(problem) if state.config.github_prs => {
-            out.push(problem_row(&format!("Pull requests: {problem}"), p));
+            Some(problem_row(&format!("Pull requests: {problem}"), p))
         }
         // The panel says it above its rows.
         Some(problem)
@@ -138,10 +168,11 @@ fn rows(state: &AppState, mode: Mode, p: &Palette, cx: &App) -> Vec<AnyElement> 
                 && mode == Mode::Window
                 && state.remote_statuses.is_empty() =>
         {
-            out.push(remote_problem_row(problem, p));
+            Some(remote_problem_row(problem, p))
         }
-        _ => {}
-    }
+        _ => None,
+    };
+    out.extend(problem.map(|el| (Line::Problem, el)));
     out
 }
 
@@ -204,9 +235,12 @@ fn rest_line(list: &Listed, open: bool, p: &Palette) -> AnyElement {
                 .child(text(list.rest_words())),
         )
         .child(div().flex_none().child(text(if open { "▾" } else { "▸" })))
-        .on_click(|_, window, _| {
-            glance::toggle_older();
-            window.refresh();
+        .on_click(|_, window, cx| {
+            // A flip under way turns the list as it is.
+            if !crate::flip::running(cx) {
+                glance::toggle_older();
+                window.refresh();
+            }
         })
         .into_any_element()
 }
@@ -225,7 +259,16 @@ fn flight_row(
     let color = tone(row, p);
     let needs_you = matches!(row.state, State::NeedsYou(_)) && !row.aside;
     let (url, repo, tip_id) = (row.url.clone(), row.repo.clone(), row.tip.clone());
-    let menu = menu(row);
+    let (fleet, id, palette) = (state.fleet.clone(), row.id.clone(), *p);
+    // What it knows and what it offers, worked out as they are asked for.
+    let known = move || fleet.flight.rows.iter().find(|r| r.id == id).cloned();
+    let menu_of = known.clone();
+    let details = move |cx: &App| {
+        let ui = cx.try_global::<Ui>().zip(known());
+        ui.map_or_else(Vec::new, |(ui, row)| {
+            details(&row, ui.state.read(cx), &palette)
+        })
+    };
     div()
         // Its wash goes along with it as the rows change places.
         .id(ElementId::Name(format!("flight-{}", row.id).into()))
@@ -249,7 +292,7 @@ fn flight_row(
                     .bg(color),
             )
         })
-        .tooltip(tip(details(row, state, p), p))
+        .tooltip(tip_by(details, p))
         .on_click(move |_, window, cx| match &url {
             Some(url) => {
                 cx.open_url(url);
@@ -257,11 +300,16 @@ fn flight_row(
                     panel::dismiss(window, cx);
                 }
             }
-            None => glance::show_commit(&repo, Some(&tip_id), window, cx),
+            None => {
+                let since = now - LISTED_SECS;
+                glance::show_commit(&repo, (Some(&tip_id), since), window, cx);
+            }
         })
         .on_mouse_down(MouseButton::Right, move |_, window, cx| {
             cx.stop_propagation();
-            repo_menu::popup(menu.clone(), crate::win::hwnd(window), cx);
+            if let Some(row) = menu_of() {
+                repo_menu::popup(menu(&row), crate::win::hwnd(window), cx);
+            }
         })
         .child(crate::repo_marks::global_mark(
             status,
@@ -287,7 +335,7 @@ fn flight_row(
                 .child(text(row.title.clone())),
         )
         .children(clash_words(row, mode, p))
-        .child(mark(row, color, p))
+        .child(mark(row, mode, color, p))
         .child(words(row, mode, color))
         .child(
             div()
@@ -465,7 +513,7 @@ fn menu(row: &Row) -> repo_menu::Items {
 /// The dot before a row's words. While its checks run it is a ring, filled
 /// as far as they are, gliding to each new share; done, the ring closes and
 /// draws in to the dot.
-fn mark(row: &Row, color: Hsla, p: &Palette) -> AnyElement {
+fn mark(row: &Row, mode: Mode, color: Hsla, p: &Palette) -> AnyElement {
     let running = row
         .checks
         .as_ref()
@@ -490,6 +538,7 @@ fn mark(row: &Row, color: Hsla, p: &Palette) -> AnyElement {
                 })
             });
             if a || b_moves {
+                settles(mode);
                 window.request_animation_frame();
             }
             // From the dot, solid, to the ring.

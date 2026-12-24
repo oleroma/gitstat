@@ -133,11 +133,7 @@ impl Timelines {
             // Go on from where the columns were scrolled together, unless
             // this column shows something else (scrolled before the setting
             // was on, or moved by a reload): then the rest line up with it.
-            let base = if (self.table_top.min(own.1) - own.0).abs() < 1e-3 {
-                self.table_top
-            } else {
-                own.0
-            };
+            let base = crate::motion::scrolled_from(self.table_top, own, 1e-3);
             let longest = self
                 .slots
                 .values()

@@ -71,8 +71,12 @@ pub struct Spec {
     pub max_height: i32,
     /// The health row's three counts' widths, when it shows.
     pub health: Option<[i32; 3]>,
-    /// The width of the words beside the day's strip, when it shows.
-    pub day: Option<i32>,
+    /// The width of the words beside the day's strip, when it shows, and how
+    /// far its room is open, 0 to 1.
+    pub day: Option<(i32, f32)>,
+    /// The widths of how many things in flight need you and are worked on,
+    /// when there are any.
+    pub flight: Option<[i32; 2]>,
     /// How many buttons the top bar has.
     pub buttons: usize,
     pub sections: Vec<SectionSpec>,
@@ -136,6 +140,9 @@ pub struct Header {
     pub bar: Option<Rect>,
     pub counts: [Rect; 3],
     pub day: Option<day::Place>,
+    /// How many things in flight need you and are worked on, at the end of
+    /// the subline; none when that leaves too little of it.
+    pub flight: Option<[Rect; 2]>,
     /// The buttons, left to right.
     pub buttons: Vec<Rect>,
 }
@@ -245,7 +252,7 @@ fn lay_header(spec: &Spec, s: f32, w: i32) -> (Header, f32) {
         };
     // The day's strip lies under the titles and the buttons, which stay
     // where they are without it.
-    let day_h = spec.day.map_or(0.0, |_| day::OVER + day::TALL);
+    let day_h = spec.day.map_or(0.0, |(_, open)| day::room(open, s));
     let header_h = PAD_Y + titles_h + day_h + PAD_Y + 1.0;
     let n = spec.buttons as i32;
     let button = e(BUTTON);
@@ -268,7 +275,7 @@ fn lay_header(spec: &Spec, s: f32, w: i32) -> (Header, f32) {
         )
     };
     let mut counts = [Rect::new(0, 0, 0, 0); 3];
-    let (headline, subline, bar) = {
+    let (headline, bar) = {
         let health_top = PAD_Y + line_height(HEADLINE) + line_height(TINY) + 4.0;
         let bar = spec.health.map(|widths| {
             let taken: i32 = widths.iter().map(|cw| cw + e(GAP)).sum();
@@ -287,20 +294,34 @@ fn lay_header(spec: &Spec, s: f32, w: i32) -> (Header, f32) {
             let top = e(health_top + (line_height(TINY) - 4.0) / 2.0);
             Rect::new(titles_left, top, right, top + e(4.0))
         });
-        (
-            line_box(PAD_Y, HEADLINE),
-            line_box(PAD_Y + line_height(HEADLINE), TINY),
-            bar,
-        )
+        (line_box(PAD_Y, HEADLINE), bar)
     };
+    let line = line_box(PAD_Y + line_height(HEADLINE), TINY);
+    let flight = spec
+        .flight
+        .filter(|[a, b]| a + b <= line.width() / 2)
+        .map(|[need, working]| {
+            let middle = line.right - working;
+            [
+                Rect::new(middle - need, line.top, middle, line.bottom),
+                Rect::new(middle, line.top, line.right, line.bottom),
+            ]
+        });
+    let subline = Rect::new(
+        line.left,
+        line.top,
+        flight.map_or(line.right, |[need, _]| need.left - e(GAP)),
+        line.bottom,
+    );
     let header = Header {
+        flight,
         rect: Rect::new(0, 0, w, e(header_h)),
         line: Rect::new(0, e(header_h - 1.0), w, e(header_h)),
         headline,
         subline,
         bar,
         counts,
-        day: spec.day.map(|words| {
+        day: spec.day.map(|(words, _)| {
             let top = e(PAD_Y + titles_h + day::OVER);
             day::place(titles_left, w - e(PAD_X), top, words, BARS, s)
         }),
@@ -536,6 +557,7 @@ mod tests {
             max_height: e(900.0),
             health: Some([e(22.0), e(20.0), e(14.0)]),
             day: None,
+            flight: None,
             buttons: 3,
             sections: vec![
                 SectionSpec {
@@ -711,11 +733,60 @@ mod tests {
     }
 
     #[test]
+    fn the_days_room_opens_by_whole_px_and_the_rows_keep_together() {
+        for scale in SCALES {
+            let of = |open: f32| {
+                layout(&Spec {
+                    day: Some((px(28.0, scale), open)),
+                    ..spec(scale)
+                })
+            };
+            let whole = layout(&spec(scale));
+            let mut last = whole.list.top;
+            assert_eq!(of(0.0).list, whole.list, "scale {scale}");
+            for i in 0..=100 {
+                let l = of(i as f32 / 100.0);
+                assert!(l.list.top >= last);
+                last = l.list.top;
+                for (row, was) in l.rows.iter().zip(&whole.rows) {
+                    assert_eq!(row.rect.top - l.list.top, was.rect.top - whole.list.top);
+                    assert_eq!(row.rect.height(), was.rect.height());
+                }
+            }
+            assert_eq!(last, whole.list.top + px(day::OVER + day::TALL, scale));
+        }
+    }
+
+    #[test]
+    fn what_is_in_flight_ends_the_subline_where_there_is_room() {
+        for scale in SCALES {
+            let e = |v: f32| px(v, scale);
+            let plain = layout(&spec(scale)).header;
+            let with = |w: f32| {
+                let flight = Some([e(w), e(60.0)]);
+                layout(&Spec {
+                    flight,
+                    ..spec(scale)
+                })
+                .header
+            };
+            let h = with(70.0);
+            let [need, working] = h.flight.unwrap();
+            assert_eq!(need.right, working.left);
+            assert_eq!(working.right, plain.subline.right);
+            assert!(h.subline.right < need.left && h.subline.left == plain.subline.left);
+            assert_eq!((h.headline, h.bar), (plain.headline, plain.bar));
+            // Too long: the subline has it all.
+            assert_eq!(with(400.0), plain);
+        }
+    }
+
+    #[test]
     fn the_day_and_the_digest_push_the_list_down_and_move_nothing_else() {
         for scale in SCALES {
             let plain = layout(&spec(scale));
             let l = layout(&Spec {
-                day: Some(px(28.0, scale)),
+                day: Some((px(28.0, scale), 1.0)),
                 digest: 35.0,
                 ruler: 22.0,
                 ..spec(scale)

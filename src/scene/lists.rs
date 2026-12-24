@@ -8,8 +8,8 @@ use crate::config::Section;
 use crate::icon::FolderState;
 use crate::layout::Rect;
 use crate::motion::{self, PLACE_EPS, Place, Pulse, STRENGTH_EPS, Shifts, Spring};
-use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -77,8 +77,8 @@ pub struct Shown {
     pub tail: Vec<f32>,
     /// The rows drawn over the others, by index, the last one topmost.
     pub lifted: Vec<usize>,
-    /// Where the keyboard's mark is.
-    pub cursor: Option<Rect>,
+    /// Where the keyboard's mark is, and the row it is of, by index.
+    pub cursor: Option<(Rect, usize)>,
     /// The next frame differs.
     pub moving: bool,
     /// Something is on its way that a flip waits for.
@@ -128,19 +128,17 @@ impl ListMotion {
         if f.live {
             self.shift(layout, f, now, &mut shown);
         }
-        let still = self.shifts.still();
-        self.looks
-            .retain(|path, _| f.rows.iter().any(|(p, ..)| p == path));
+        let still = f.live && self.shifts.still();
         for &(path, state, since) in &f.rows {
             let look = self.looks.entry(path.to_path_buf()).or_default();
             let strength = match f.live {
-                true => self.shifts.strength(&Item::Row(path.to_path_buf()), now),
+                true => self.shifts.strength(&Item::Row(path.to_path_buf())),
                 false => 1.0,
             };
             if f.live && look.state.replace(state).is_some_and(|was| was != state) {
                 look.pulse = Some(Pulse::default());
             }
-            let wash = look.pulse.as_mut().map(|p| p.at(still, f.live, now));
+            let wash = look.pulse.as_mut().map(|p| p.at(still, now));
             if wash == Some(None) {
                 look.pulse = None;
             }
@@ -153,6 +151,11 @@ impl ListMotion {
                 wash: wash.flatten().unwrap_or(0.0),
                 mark: look.mark,
             });
+        }
+        // Every row has its look by now: with more, some are of rows gone.
+        if self.looks.len() > f.rows.len() {
+            let here: HashSet<&Path> = f.rows.iter().map(|(p, ..)| *p).collect();
+            self.looks.retain(|p, _| here.contains(p.as_path()));
         }
         self.mark(layout, f, now, &mut shown);
         shown.moving |= shown.settling;
@@ -193,7 +196,8 @@ impl ListMotion {
         // From the top of what the list holds, however it is scrolled.
         let from = layout.list.top - layout.scroll;
         let jump = (f.wanted - layout.scroll) as f32;
-        let place = |key, top: i32| Place {
+        let place = |key: Item, top: i32| Place {
+            fixed: !matches!(key, Item::Row(_)),
             key,
             at: (top - from) as f32,
             jump,
@@ -210,6 +214,7 @@ impl ListMotion {
         places.extend(tail.map(|(i, r)| place(Item::Tail(i), r.top)));
         places.push(Place {
             key: Item::Foot,
+            fixed: true,
             at: layout.size.1 as f32,
             jump: 0.0,
         });
@@ -218,18 +223,18 @@ impl ListMotion {
 
     /// Moves everything from its place to where it shows.
     fn shift(&self, layout: &mut Layout, f: &Frame, now: Instant, shown: &mut Shown) {
-        let (shifts, strength) = (&self.shifts, |item: &Item| self.shifts.strength(item, now));
+        let shifts = &self.shifts;
         for (h, k) in layout.headings.iter_mut().zip(&mut shown.headings) {
             let item = Item::Heading(h.section);
             h.down(shifts.of(&item, now));
-            *k = strength(&item);
+            *k = shifts.strength(&item);
         }
         for (row, (path, ..)) in layout.rows.iter_mut().zip(&f.rows) {
             row.down(shifts.of(&Item::Row(path.to_path_buf()), now));
         }
         for (i, (r, k)) in layout.tail.iter_mut().zip(&mut shown.tail).enumerate() {
             *r = r.down(shifts.of(&Item::Tail(i), now));
-            *k = strength(&Item::Tail(i));
+            *k = shifts.strength(&Item::Tail(i));
         }
         layout.stretch(shifts.of(&Item::Foot, now));
         shown.lifted = shifts
@@ -299,7 +304,7 @@ impl ListMotion {
             row.label.right,
             row.band.bottom,
         );
-        shown.cursor = Some(band.down(off));
+        shown.cursor = Some((band.down(off), i));
     }
 
     /// An arrow key: the mark goes to the next row that way, from none to
@@ -477,14 +482,14 @@ mod tests {
         assert!(draw(&mut m, &names, "", t0).1.cursor.is_none());
         m.go(Go::Down);
         let (l, shown) = draw(&mut m, &names, "", t0);
-        assert_eq!(shown.cursor.unwrap().top, l.rows[0].band.top);
+        assert_eq!(shown.cursor.unwrap().0.top, l.rows[0].band.top);
         m.go(Go::Down);
         let (l, shown) = draw(&mut m, &names, "", t0);
-        let top = shown.cursor.unwrap().top;
+        let top = shown.cursor.unwrap().0.top;
         assert!(top < l.rows[1].band.top && top >= l.rows[0].band.top);
         assert!(shown.settling);
         let (l, shown) = draw(&mut m, &names, "", t0 + ms(500));
-        assert_eq!(shown.cursor.unwrap().top, l.rows[1].band.top);
+        assert_eq!(shown.cursor.unwrap().0.top, l.rows[1].band.top);
         assert!(!shown.moving);
         for _ in 0..5 {
             m.go(Go::Down);
@@ -525,9 +530,10 @@ mod tests {
         at(&mut m, Behind, None, true, t0 + ms(10));
         let (row, moving) = at(&mut m, Behind, None, true, t0 + ms(100));
         assert!(row.wash > 0.9 && moving);
-        // Held in a flip.
+        // Held in a flip, and on from there after it.
         assert_eq!(at(&mut m, Behind, None, false, t0 + ms(300)).0, row);
-        assert!(!at(&mut m, Behind, None, true, t0 + ms(900)).1);
+        assert_eq!(at(&mut m, Behind, None, true, t0 + ms(400)), (row, true));
+        assert!(!at(&mut m, Behind, None, true, t0 + ms(950)).1);
         // A quick check shows nothing and asks for nothing.
         let t = t0 + ms(1000);
         assert!(!at(&mut m, Behind, Some(t), true, t + ms(299)).1);

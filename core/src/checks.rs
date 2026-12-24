@@ -31,12 +31,24 @@ pub struct CheckRun {
     pub ended: Option<i64>,
     /// Its page; `https` only.
     pub url: Option<String>,
+    /// The workflow it is a job of, when it is one: two may name a job alike.
+    pub workflow: String,
+}
+
+impl CheckRun {
+    /// What its past times are kept by.
+    fn kept_as(&self) -> String {
+        match self.workflow.is_empty() {
+            true => self.name.clone(),
+            false => format!("{} / {}", self.workflow, self.name),
+        }
+    }
 }
 
 /// The checks of one commit.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Runs {
-    /// The newest run of each name.
+    /// The newest run of each name, by the workflow and what set it off.
     pub runs: Vec<CheckRun>,
     /// GitHub has more than were read.
     pub more: bool,
@@ -49,7 +61,8 @@ pub const MAX_CONTEXTS: usize = 50;
 pub fn rollup_fields() -> String {
     format!(
         "statusCheckRollup{{state contexts(first:{MAX_CONTEXTS}){{totalCount nodes{{__typename \
-         ...on CheckRun{{name status conclusion startedAt completedAt detailsUrl}} \
+         ...on CheckRun{{name status conclusion startedAt completedAt detailsUrl \
+         checkSuite{{workflowRun{{event workflow{{name}}}}}}}} \
          ...on StatusContext{{context state targetUrl createdAt}}}}}}}}"
     )
 }
@@ -57,19 +70,26 @@ pub fn rollup_fields() -> String {
 /// The checks of a `statusCheckRollup` read with [`rollup_fields`].
 pub fn runs(rollup: &Value) -> Runs {
     let contexts = &rollup["contexts"];
-    let mut found: Vec<CheckRun> = Vec::new();
-    for run in nodes(contexts).filter_map(run) {
+    // Each with what set its workflow off: a push and a pull request both run it.
+    let mut found: Vec<(CheckRun, &str)> = Vec::new();
+    for n in nodes(contexts) {
+        let Some(run) = run(n) else { continue };
+        let event = &n["checkSuite"]["workflowRun"]["event"];
+        let event = event.as_str().unwrap_or("");
+        let same = |(r, e): &(CheckRun, &str)| {
+            (&r.name, &r.workflow, *e) == (&run.name, &run.workflow, event)
+        };
         // A re-run is a run of its own; one not started yet is the newest there is.
         let when = |r: &CheckRun| r.started.unwrap_or(i64::MAX);
-        match found.iter_mut().find(|r| r.name == run.name) {
-            Some(old) if when(old) <= when(&run) => *old = run,
+        match found.iter().position(same) {
+            Some(i) if when(&found[i].0) <= when(&run) => found[i].0 = run,
             Some(_) => {}
-            None => found.push(run),
+            None => found.push((run, event)),
         }
     }
     Runs {
         more: contexts["totalCount"].as_u64().unwrap_or(0) > MAX_CONTEXTS as u64,
-        runs: found,
+        runs: found.into_iter().map(|(run, _)| run).collect(),
     }
 }
 
@@ -91,6 +111,7 @@ fn run(n: &Value) -> Option<CheckRun> {
             started: time("createdAt"),
             ended: None,
             url: url("targetUrl"),
+            workflow: String::new(),
         });
     }
     let state = match (n["status"].as_str()?, n["conclusion"].as_str()) {
@@ -107,6 +128,10 @@ fn run(n: &Value) -> Option<CheckRun> {
         started: time("startedAt"),
         ended: time("completedAt"),
         url: url("detailsUrl"),
+        workflow: n["checkSuite"]["workflowRun"]["workflow"]["name"]
+            .as_str()
+            .map(crate::journal::plain)
+            .unwrap_or_default(),
     })
 }
 
@@ -133,7 +158,7 @@ impl Progress {
         // They run side by side: the last to end counts, not the sum.
         let ends: Option<Vec<i64>> = left
             .map(|r| {
-                let usual = past.usual(repo, &r.name)?;
+                let usual = past.usual(repo, &r.kept_as())?;
                 let start = r.started.filter(|_| r.state == RunState::Running);
                 Some(start.map_or(now, |s| s.min(now)) + usual)
             })
@@ -205,10 +230,11 @@ impl Past {
                 continue;
             };
             let names = self.0.entry(repo.to_string()).or_default();
-            if names.len() >= Self::NAMES && !names.contains_key(&r.name) {
+            let name = r.kept_as();
+            if names.len() >= Self::NAMES && !names.contains_key(&name) {
                 continue;
             }
-            let t = names.entry(r.name.clone()).or_default();
+            let t = names.entry(name).or_default();
             if end <= t.last || end < start {
                 continue;
             }
@@ -349,6 +375,28 @@ mod tests {
         assert_eq!(p.words(at(2)), "checks 5/7");
         let none = Progress::of(&runs(&Value::Null), &Past::default(), "r", 0);
         assert_eq!((none.done, none.total, none.share()), (0, 0, 0.0));
+    }
+
+    #[test]
+    fn jobs_of_one_name_in_two_workflows_are_two() {
+        let of = |mut n: Value, workflow: &str, event: &str| {
+            n["checkSuite"] =
+                json!({"workflowRun": {"event": event, "workflow": {"name": workflow}}});
+            n
+        };
+        let failed = check("build", "COMPLETED", Some("FAILURE"), [1, 2]);
+        let passed = check("build", "COMPLETED", Some("SUCCESS"), [3, 4]);
+        let r = runs(&rollup(vec![
+            of(failed.clone(), "ci", "push"),
+            of(passed.clone(), "docs", "push"),
+            of(passed.clone(), "ci", "pull_request"),
+        ]));
+        let p = Progress::of(&r, &Past::default(), "r", at(5));
+        assert_eq!((p.done, p.total), (3, 3));
+        assert_eq!(p.failed.unwrap().0, "build");
+        // Run again, it is the same one.
+        let again = vec![of(failed, "ci", "push"), of(passed, "ci", "push")];
+        assert_eq!(runs(&rollup(again)).runs.len(), 1);
     }
 
     #[test]

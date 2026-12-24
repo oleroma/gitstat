@@ -158,7 +158,7 @@ impl AppState {
         }
     }
 
-    /// Whether the badge's number goes by the last run's pull requests.
+    /// Whether the badge's number goes by the last run's pull requests, or by none yet.
     fn counts_old_prs(&self) -> bool {
         let by_prs = |f: &Filter| {
             use Filter::{PullRequests, PullRequestsForYou, ReviewRequests};
@@ -177,8 +177,9 @@ impl AppState {
             BadgeNumber::Unsynced
             | BadgeNumber::Dirty
             | BadgeNumber::Ahead
-            | BadgeNumber::Behind
-            | BadgeNumber::NeedsYou => false,
+            | BadgeNumber::Behind => false,
+            // It comes from the fleet, which says when it has them.
+            BadgeNumber::NeedsYou => return !self.fleet.prs_known,
         };
         self.github_old && counted
     }
@@ -1523,6 +1524,9 @@ mod tests {
         s.config.badge_number = BadgeNumber::NeedsYou;
         let mut fleet = crate::fleet::Fleet::default();
         fleet.flight.needs_you = 2;
+        s.has_result = true;
+        assert_eq!(s.badge(), Badge::Checking, "GitHub wasn't read yet");
+        fleet.prs_known = true;
         s.fleet = std::sync::Arc::new(fleet);
         assert_eq!(s.badge_count(), 2);
         assert_eq!(s.badge_note().as_deref(), Some("2 things need you"));

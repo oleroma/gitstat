@@ -60,7 +60,8 @@ the taskbar. Unsynced repos come first, worst first; the synced ones are
 folded into one "✓ N synced" row that expands on click. A repo that needs
 something has an edge in its status colour, and the header sums them up: a
 thin bar and counts of synced (✓), local-work (●) and needs-a-look (!)
-repos. Double-click a repo's name to open its row into its chronology, and
+repos. A row being checked has a thin line at its right edge. Double-click a
+repo's name to open its row into its chronology, and
 again to close it; right-click it for its menu. ↻ fetches every repo now, ⧉
 turns the panel into the status window and ⚙ opens the settings. The panel
 closes when you click elsewhere, press Esc or click the tray icon again.
@@ -68,14 +69,19 @@ closes when you click elsewhere, press Esc or click the tray icon again.
 Under the health bar runs **the last 24 hours**: a bar for each quarter of an
 hour, agents' commits in blue and yours in grey, a thin line where you last
 looked, and how many commits came in over the last hour. Rest the mouse on a
-bar for its repos, or click it to glide every tree to that time.
+bar for its repos, or click it to glide every tree to that time. Beside the
+panel's summary stands how much [in flight](#in-flight) needs you and how
+much is being worked on; a click glides to that list.
 
 After 15 minutes away, a line under the header says what came in **since you
 looked**: commits, branches, merges and failures. Click it for a row per repo;
-a click on one glides its tree to the oldest commit you haven't seen. Esc or
-another click folds it. Right-click the line, or the strip of the last 24
+a click on one glides its tree to the oldest commit you haven't seen, opening
+a folded section for as long as you look. Esc or another click folds the line.
+Right after gitstat starts, the line glides in once the first fetches are
+done, if there is news. In the trees, commits you haven't seen have a **halo**
+around their dot until you rest the mouse on them. Right-click the line, or the strip of the last 24
 hours, to copy that work as Markdown: a heading per repo and a line per piece
-of work. Both are in the window too.
+of work. The menu says so when the work kept starts later than that. Both are in the window too.
 
 **Double-click** the tray icon to open the **status window**, a normal window
 with every repo and a **Refresh now** button. Opening it from the panel
@@ -87,6 +93,9 @@ at each frame). Closing or minimising it turns it back into the panel.
 name or branch holds what you typed are listed, with every section open.
 Backspace takes a letter off, Enter opens the first repo listed, and Esc
 clears the filter (a second Esc closes).
+
+In the panel, **↑** and **↓** mark a row, **→** opens it into its chronology
+and **←** closes that, and Enter opens the marked repo.
 
 **Right-click** a repo, in the panel or the window, for its menu: **Open
 folder**, **Open terminal here** (Windows Terminal, or PowerShell without
@@ -373,7 +382,8 @@ pull requests that have gone quiet with their checks passed (green,
 "ready"). Then what is being worked on, and what is quiet. After eight rows
 the rest folds under a line such as "2 more · 9 older"; older is what had no
 commit for three days, or what you set aside. A click on the heading folds
-the list.
+the list. As things change, rows glide to their new places, but not while the
+mouse is over the list: they keep their order until it leaves.
 
 Each row shows its repo, its title (or branch), how it stands and for how
 long. While checks run, its dot is a **ring** that fills as they finish, with
@@ -778,7 +788,8 @@ folder-icon tests. They also run on Linux, where only `--once` is available.
 - `src/view/panel_scene.rs` and `src/view/window_scene.rs` draw the panel and
   the window from `src/scene/`, which says where each part goes;
   `src/view/flight.rs` is the in flight list, `src/view/day.rs` the last 24
-  hours, `src/view/digest.rs` the line of what came in, and
+  hours, `src/view/digest.rs` the line of what came in,
+  `src/view/gliding.rs` moves the rows in flight, and
   `src/view/glance.rs` keeps what one look at gitstat shows.
 - `src/fleet.rs` is the thread that works those out: it keeps a journal of
   every commit seen (`src/journal.rs`), builds the in flight list

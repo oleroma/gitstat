@@ -49,7 +49,9 @@ const MAX_ASKED: usize = 30;
 const MAX_TRUNKS: usize = 10;
 
 use gitstat_core::checks::{AFTER_PUSH_SECS, Audience, Runs, ask_every, rollup_fields, runs};
-use gitstat_core::github::{COMMIT_FIELDS, PR_FRAGMENT, commits_of, date_order, nodes, pr, quote};
+use gitstat_core::github::{
+    COMMIT_FIELDS, PR_FRAGMENT, commits_of, date_order, nodes, pr, pr_state, quote,
+};
 pub use gitstat_core::github::{Checks, Mergeable, Pr, PrState, Review, unix_time};
 
 /// A repo of the signed-in account (or one of its organisations) on GitHub.
@@ -144,6 +146,8 @@ enum Cmd {
         every: Duration,
     },
     Audience(Audience),
+    /// The pull requests the last run left.
+    Before(HashMap<PathBuf, Vec<Pr>>),
     /// A branch of this repo with an open pull request moved.
     Pushed(PathBuf),
     Refresh,
@@ -189,6 +193,11 @@ impl Poller {
         let _ = self.tx.send(Cmd::Audience(who));
     }
 
+    /// What the last run knew of the pull requests, for what GitHub can't say just now.
+    pub fn before(&self, prs: HashMap<PathBuf, Vec<Pr>>) {
+        let _ = self.tx.send(Cmd::Before(prs));
+    }
+
     pub fn pushed(&self, repo: PathBuf) {
         let _ = self.tx.send(Cmd::Pushed(repo));
     }
@@ -231,12 +240,33 @@ struct Polling {
     /// What the last poll knew, for the light query to ask about.
     prs: HashMap<PathBuf, Vec<Pr>>,
     trunks: HashMap<PathBuf, Trunk>,
+    /// The last run's pull requests, until a poll reads their repo.
+    before: HashMap<PathBuf, Vec<Pr>>,
     audience: Audience,
     /// Repos pushed to, and when to ask how their checks do.
     pushes: HashMap<PathBuf, Instant>,
     /// The failed heads whose jobs were read: once is enough.
     detailed: HashSet<String>,
+    /// The heads whose checks run.
+    running: HashMap<String, Running>,
     light: Light,
+}
+
+/// A head whose checks run.
+#[derive(Clone, Copy)]
+struct Running {
+    since: Instant,
+    /// When the light query last asked about it.
+    asked: Option<Instant>,
+}
+
+impl Running {
+    /// When to ask about it again at the soonest: some checks never end, as
+    /// one that is required but that nobody reports.
+    fn next(&self) -> Option<Instant> {
+        let asked = self.asked?;
+        (asked.duration_since(self.since) >= LONG_RUN).then(|| asked + LONG_RUN_EVERY)
+    }
 }
 
 /// How the light query has been going.
@@ -264,6 +294,8 @@ struct Asked {
     trunks: Vec<(PathBuf, String)>,
     /// The failed heads among them.
     failed: Vec<String>,
+    /// Every head it asks about.
+    heads: Vec<String>,
 }
 
 impl Polling {
@@ -278,9 +310,11 @@ impl Polling {
             next: None,
             prs: HashMap::new(),
             trunks: HashMap::new(),
+            before: HashMap::new(),
             audience: Audience::default(),
             pushes: HashMap::new(),
             detailed: HashSet::new(),
+            running: HashMap::new(),
             light: Light::default(),
         }
     }
@@ -297,8 +331,11 @@ impl Polling {
                 Ok(Cmd::Repos(repos, complete)) => self.set_repos(repos, complete, now),
                 Ok(Cmd::Settings { wants, every }) => self.set_wants(wants, every, now),
                 Ok(Cmd::Audience(who)) => self.audience = who,
+                Ok(Cmd::Before(prs)) => self.before = prs,
                 Ok(Cmd::Pushed(repo)) => {
-                    self.pushes.insert(repo, now + self.reader.after_push);
+                    // From the first push: steady ones mustn't put it off.
+                    let at = now + self.reader.after_push;
+                    self.pushes.entry(repo).or_insert(at);
                 }
                 Ok(Cmd::Refresh) => {
                     self.slugs.clear();
@@ -392,12 +429,12 @@ impl Polling {
                 let (jobs, targets, next, stop) = (&jobs, &targets, &next, &stop);
                 scope.spawn(move || {
                     while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
-                        // Signed out or offline: the rest would fail alike.
                         if stop.load(Ordering::Relaxed) {
                             return;
                         }
                         let part = job.read(gh, targets);
-                        stop.fetch_or(part.is_err(), Ordering::Relaxed);
+                        let all_fail = part.as_ref().is_err_and(|e| fails_all(e));
+                        stop.fetch_or(all_fail, Ordering::Relaxed);
                         let _ = tx.send(part);
                     }
                 });
@@ -405,7 +442,8 @@ impl Polling {
             drop(tx);
             for part in rx {
                 match part {
-                    Ok(report) => {
+                    Ok(mut report) => {
+                        self.keep_mergeable(&mut report.prs);
                         sink(report.clone());
                         parts.push(report);
                     }
@@ -423,6 +461,44 @@ impl Polling {
     fn keep(&mut self, report: &Report) {
         report.merge(&report.prs, &mut self.prs);
         report.merge(&report.trunks, &mut self.trunks);
+        self.before.retain(|p, _| !report.asked.contains(p));
+        let now = Instant::now();
+        let open = self.prs.values().flatten().filter(|p| p.is_open());
+        let pending = open
+            .filter(|p| p.checks == Checks::Pending)
+            .map(|p| head_key(&p.id, &p.head_oid));
+        let trunks = self.trunks.iter();
+        let trunks = trunks.filter(|(_, t)| t.checks == Checks::Pending);
+        let trunks = trunks.filter_map(|(path, t)| Some(head_key(self.slug(path)?, &t.oid)));
+        let new = Running {
+            since: now,
+            asked: None,
+        };
+        let running = |key: String| {
+            let known = self.running.get(&key).copied();
+            (key, known.unwrap_or(new))
+        };
+        self.running = pending.chain(trunks).map(running).collect();
+    }
+
+    fn slug(&self, repo: &Path) -> Option<&str> {
+        self.slugs.get(repo)?.1.as_deref()
+    }
+
+    /// Puts the last answer where GitHub is working out anew whether a pull
+    /// request merges, as it does for all of them with every push to main: a
+    /// conflict doesn't go away by that.
+    fn keep_mergeable(&self, prs: &mut HashMap<PathBuf, Vec<Pr>>) {
+        for (path, prs) in prs {
+            let known = self.prs.get(path).or_else(|| self.before.get(path));
+            for p in prs.iter_mut().filter(|p| p.mergeable == Mergeable::Unknown) {
+                let mut known = known.into_iter().flatten();
+                let same = |k: &&Pr| (k.number, &k.head_oid) == (p.number, &p.head_oid);
+                if let Some(k) = known.find(same) {
+                    p.mergeable = k.mergeable;
+                }
+            }
+        }
     }
 
     /// Each repo's slug, read a few at a time where its config changed.
@@ -476,13 +552,19 @@ impl Polling {
     }
 
     /// What the light query would ask about now: checks that run, ones that
-    /// failed and whose jobs aren't known, and what was just pushed to.
+    /// failed and whose jobs aren't known, and what was just pushed to. When
+    /// there are more than one query takes, those asked longest ago.
     fn to_ask(&self, now: Instant) -> Asked {
-        let mut asked = Asked::default();
+        /// Who is asked about, the head's name, and whether it failed.
+        type Wanted<T> = (T, String, bool);
+        let mut prs: Vec<Wanted<(PathBuf, u64, String)>> = Vec::new();
+        let mut trunks: Vec<Wanted<(PathBuf, String)>> = Vec::new();
         let pushed = |p: &Path| self.pushes.get(p).is_some_and(|at| *at <= now);
-        let new_failure = |checks: Checks, id: &str, head: &str| {
-            let key = failure(id, head);
-            (checks == Checks::Failing && !self.detailed.contains(&key)).then_some(key)
+        let failed =
+            |checks: Checks, key: &str| checks == Checks::Failing && !self.detailed.contains(key);
+        let runs = |checks: Checks, key: &str| {
+            let next = self.running.get(key).and_then(Running::next);
+            checks == Checks::Pending && next.is_none_or(|at| at <= now)
         };
         let mut paths: Vec<&PathBuf> = self.prs.keys().chain(self.trunks.keys()).collect();
         paths.sort();
@@ -490,22 +572,37 @@ impl Polling {
         for path in paths {
             let open = self.prs.get(path).into_iter().flatten();
             for p in open.filter(|p| p.is_open() && !p.id.is_empty()) {
-                let failed = new_failure(p.checks, &p.id, &p.head_oid);
-                let wanted = p.checks == Checks::Pending || failed.is_some() || pushed(path);
-                if wanted && asked.prs.len() < MAX_ASKED {
-                    asked.prs.push((path.clone(), p.number, p.id.clone()));
-                    asked.failed.extend(failed);
+                let key = head_key(&p.id, &p.head_oid);
+                let failed = failed(p.checks, &key);
+                if failed || runs(p.checks, &key) || pushed(path) {
+                    prs.push(((path.clone(), p.number, p.id.clone()), key, failed));
                 }
             }
-            let slug = self.slugs.get(path).and_then(|(_, s)| s.clone());
-            if let (Some(t), Some(slug)) = (self.trunks.get(path), slug) {
-                let failed = new_failure(t.checks, &slug, &t.oid);
-                let wanted = t.checks == Checks::Pending || failed.is_some();
-                if wanted && asked.trunks.len() < MAX_TRUNKS {
-                    asked.trunks.push((path.clone(), slug));
-                    asked.failed.extend(failed);
+            if let (Some(t), Some(slug)) = (self.trunks.get(path), self.slug(path)) {
+                let key = head_key(slug, &t.oid);
+                let failed = failed(t.checks, &key);
+                if failed || runs(t.checks, &key) {
+                    trunks.push(((path.clone(), slug.to_string()), key, failed));
                 }
             }
+        }
+        let last = |key: &String| self.running.get(key).and_then(|r| r.asked);
+        prs.sort_by_key(|(_, key, _)| last(key));
+        trunks.sort_by_key(|(_, key, _)| last(key));
+        prs.truncate(MAX_ASKED);
+        trunks.truncate(MAX_TRUNKS);
+        let mut asked = Asked::default();
+        let mut note = |key: String, failed: bool| {
+            asked.failed.extend(failed.then(|| key.clone()));
+            asked.heads.push(key);
+        };
+        for (pr, key, failed) in prs {
+            asked.prs.push(pr);
+            note(key, failed);
+        }
+        for (trunk, key, failed) in trunks {
+            asked.trunks.push(trunk);
+            note(key, failed);
         }
         asked
     }
@@ -530,11 +627,17 @@ impl Polling {
             light.asked.map_or(now, |at| (at + every).max(now))
         };
         let running = ask_every(pending, audience, points, light.failures).map(after);
+        // Those that run for long, when their turn comes.
+        let long = self.running.values().filter_map(Running::next).min();
+        let long = long.filter(|_| {
+            !pending && ask_every(true, self.audience, points, light.failures).is_some()
+        });
         let pushed = self.pushes.values().min().copied();
         let pushed = pushed.filter(|_| ask_every(true, ALWAYS, points, 0).is_some());
         // Never on top of the last one.
         let gap = |at: Instant| light.asked.map_or(at, |last| at.max(last + LIGHT_GAP));
-        running.into_iter().chain(pushed).min().map(gap)
+        let next = running.into_iter().chain(long).chain(pushed);
+        next.min().map(gap)
     }
 
     fn ask_light(&mut self, now: Instant, sink: &impl Fn(Report)) {
@@ -544,20 +647,26 @@ impl Polling {
         if asked.prs.is_empty() && asked.trunks.is_empty() {
             return;
         }
-        // Whatever the answer: a failure GitHub can't tell about isn't asked again.
-        self.detailed.extend(asked.failed.iter().cloned());
+        for head in &asked.heads {
+            if let Some(running) = self.running.get_mut(head) {
+                running.asked = Some(now);
+            }
+        }
         let Ok(json) = (self.reader.gh)(&light_query(&asked)) else {
             self.light.failures += 1;
             return;
         };
         self.light.failures = 0;
+        // Whatever it says: a failure GitHub can't tell about isn't asked again.
+        self.detailed.extend(asked.failed.iter().cloned());
         let limit = &json["data"]["rateLimit"];
         self.light.points = limit["remaining"].as_u64();
         self.light.reset = limit["resetAt"].as_str().and_then(unix_time).map(|at| {
             let left = at.saturating_sub(crate::state::unix_now()).clamp(0, 3_600);
             now + Duration::from_secs(left as u64)
         });
-        let report = self.light_report(&json, &asked);
+        let mut report = self.light_report(&json, &asked);
+        self.keep_mergeable(&mut report.prs);
         for l in &report.live {
             let id = match l.number {
                 Some(n) => asked
@@ -567,7 +676,7 @@ impl Polling {
                     .map(|a| &a.2),
                 None => asked.trunks.iter().find(|a| a.0 == l.repo).map(|a| &a.1),
             };
-            self.detailed.extend(id.map(|id| failure(id, &l.head)));
+            self.detailed.extend(id.map(|id| head_key(id, &l.head)));
         }
         self.keep(&report);
         sink(report);
@@ -592,6 +701,10 @@ impl Polling {
                 p.head_oid.clone_from(&head);
                 p.checks = checks;
                 p.mergeable = gitstat_core::github::mergeable(&n["mergeable"]);
+                p.state = pr_state(n).unwrap_or(p.state);
+                let text = |v: &Value| v.as_str().unwrap_or("").to_string();
+                p.merged_at = text(&n["mergedAt"]);
+                p.merge_oid = text(&n["mergeCommit"]["oid"]);
             }
             report.live.push(Live {
                 repo: repo.clone(),
@@ -630,8 +743,25 @@ const ALWAYS: Audience = Audience {
 /// The least time between two light queries.
 const LIGHT_GAP: Duration = Duration::from_secs(5);
 
-/// A failed head's name among those already asked about.
-fn failure(id: &str, head: &str) -> String {
+/// Checks that ran for this long may never end...
+const LONG_RUN: Duration = Duration::from_secs(60 * 60);
+/// ...and are asked about this often.
+const LONG_RUN_EVERY: Duration = Duration::from_secs(10 * 60);
+
+/// Whether every other query would fail as this one did: `gh` is missing or
+/// signed out, or GitHub can't be reached. One that took too long, or that
+/// GitHub choked on, says nothing of the others.
+fn fails_all(error: &str) -> bool {
+    [NO_GH, SIGNED_OUT, "error connecting to", "dial tcp"]
+        .iter()
+        .any(|e| error.contains(e))
+}
+
+const NO_GH: &str = "GitHub CLI (gh) not found; install it and run gh auth login";
+const SIGNED_OUT: &str = "gh isn't signed in; run gh auth login";
+
+/// A head's name among those asked about, by its pull request or repo.
+fn head_key(id: &str, head: &str) -> String {
     format!("{id}@{head}")
 }
 
@@ -644,7 +774,7 @@ fn light_query(asked: &Asked) -> String {
     let mut q = String::from("query{rateLimit{remaining resetAt}");
     if !ids.is_empty() {
         q.push_str(&format!(
-            "nodes(ids:[{}]){{...on PullRequest{{mergeable \
+            "nodes(ids:[{}]){{...on PullRequest{{state isDraft mergedAt mergeCommit{{oid}} mergeable \
              commits(last:1){{nodes{{commit{{oid {rollup}}}}}}}}}}}",
             ids.join(",")
         ));
@@ -902,7 +1032,7 @@ fn gh_graphql(query: &str) -> Result<Value, String> {
         .env("NO_COLOR", "1");
     let out = git::run_quiet(command, GH_TIMEOUT).map_err(|e| {
         if e.contains("not found on PATH") {
-            "GitHub CLI (gh) not found; install it and run gh auth login".to_string()
+            NO_GH.to_string()
         } else {
             format!("gh: {e}")
         }
@@ -925,7 +1055,7 @@ fn gh_error(stderr: &str, stdout: &str) -> String {
         stderr
     };
     if text.contains("gh auth login") || text.contains("not logged") {
-        return "gh isn't signed in; run gh auth login".to_string();
+        return SIGNED_OUT.to_string();
     }
     let line = text.lines().map(str::trim).find(|l| !l.is_empty());
     format!("gh: {}", line.unwrap_or("failed"))
@@ -1226,6 +1356,8 @@ mod tests {
         queries: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
         points: u64,
         offline: bool,
+        /// Queries that hold this fail.
+        chokes_on: Option<&'static str>,
     }
 
     impl Fake {
@@ -1235,10 +1367,15 @@ mod tests {
                 queries: Default::default(),
                 points: 4_000,
                 offline: false,
+                chokes_on: None,
             }
         }
 
         fn start(&self) -> (Poller, mpsc::Receiver<Report>) {
+            self.start_after_push(Duration::ZERO)
+        }
+
+        fn start_after_push(&self, after_push: Duration) -> (Poller, mpsc::Receiver<Report>) {
             let (tx, rx) = mpsc::channel();
             let fake = self.clone();
             let reader = Reader {
@@ -1249,7 +1386,7 @@ mod tests {
                     name => Ok(Some(format!("o/{name}"))),
                 }),
                 settle: Duration::from_millis(400),
-                after_push: Duration::ZERO,
+                after_push,
             };
             (Poller::with(reader, move |r| tx.send(r).unwrap()), rx)
         }
@@ -1257,7 +1394,10 @@ mod tests {
         fn answer(&self, q: &str) -> Result<Value, String> {
             self.queries.lock().unwrap().push(q.to_string());
             if self.offline {
-                return Err("offline".into());
+                return Err("gh: error connecting to api.github.com".into());
+            }
+            if self.chokes_on.is_some_and(|c| q.contains(c)) {
+                return Err("gh: HTTP 502".into());
             }
             let checks = *self.checks.lock().unwrap();
             let conclusion = (checks != "PENDING").then_some(checks);
@@ -1364,7 +1504,7 @@ mod tests {
         poller.settings(ALL, Duration::from_secs(3600));
         let parts = poll_of(&rx);
         assert_eq!(parts.len(), 1);
-        assert_eq!(parts[0].problem.as_deref(), Some("offline"));
+        assert!(parts[0].problem.as_ref().unwrap().contains("connecting"));
         assert!(parts[0].asked.is_empty());
     }
 
@@ -1435,12 +1575,196 @@ mod tests {
         assert_eq!(polling.light.failures, 1);
     }
 
+    /// A poller that has read `prs` of the repo `a`, for a test to ask on its own.
+    fn polling(
+        prs: Vec<Pr>,
+        gh: impl Fn(&str) -> Result<Value, String> + Send + Sync + 'static,
+    ) -> Polling {
+        let mut p = Polling::new(Reader {
+            gh: Box::new(gh),
+            slug: Box::new(|_: &Path| Ok(None)),
+            settle: SETTLE,
+            after_push: SETTLE,
+        });
+        p.wants.prs = true;
+        p.audience.view = true;
+        let read = Report {
+            asked: paths(&["a"]),
+            prs: HashMap::from([("a".into(), prs)]),
+            ..Default::default()
+        };
+        p.keep(&read);
+        p
+    }
+
+    fn pending(number: u64) -> Pr {
+        Pr {
+            number,
+            id: format!("id{number}"),
+            head_oid: "h1".into(),
+            checks: Checks::Pending,
+            ..tests_pr()
+        }
+    }
+
+    #[test]
+    fn a_conflict_stays_while_github_works_it_out_again() {
+        let known = |mergeable| Pr {
+            mergeable,
+            ..pending(1)
+        };
+        let p = polling(vec![known(Mergeable::Conflicts)], |_| Err(String::new()));
+        let read = |pr: Pr| {
+            let mut prs = HashMap::from([("a".into(), vec![pr])]);
+            p.keep_mergeable(&mut prs);
+            prs[Path::new("a")][0].mergeable
+        };
+        assert_eq!(read(known(Mergeable::Unknown)), Mergeable::Conflicts);
+        assert_eq!(read(known(Mergeable::Yes)), Mergeable::Yes);
+        let pushed = Pr {
+            head_oid: "h2".into(),
+            ..known(Mergeable::Unknown)
+        };
+        assert_eq!(read(pushed), Mergeable::Unknown, "of another head");
+        // The first poll of a run goes by what the last run knew.
+        let mut p = polling(Vec::new(), |_| Err(String::new()));
+        p.prs.clear();
+        p.before = HashMap::from([("a".into(), vec![known(Mergeable::Conflicts)])]);
+        let mut prs = HashMap::from([("a".into(), vec![known(Mergeable::Unknown)])]);
+        p.keep_mergeable(&mut prs);
+        assert_eq!(prs[Path::new("a")][0].mergeable, Mergeable::Conflicts);
+    }
+
+    #[test]
+    fn only_what_fails_all_ends_a_poll() {
+        let mut fake = Fake::new("SUCCESS");
+        let polled = |fake: &Fake| {
+            fake.queries.lock().unwrap().clear();
+            let (poller, rx) = fake.start();
+            let names: Vec<String> = (0..BATCH * 8).map(|i| format!("r{i}")).collect();
+            let names: Vec<&str> = names.iter().map(String::as_str).collect();
+            poller.set_repos(paths(&names), true);
+            poller.settings(ALL, Duration::from_secs(3600));
+            let parts = poll_of(&rx);
+            let problem = parts.last().unwrap().problem.clone();
+            (
+                parts.len(),
+                problem.is_some(),
+                fake.queries.lock().unwrap().len(),
+            )
+        };
+        assert_eq!(polled(&fake), (10, false, 9));
+        // GitHub chokes on the first batch alone.
+        fake.chokes_on = Some("name:\"r0\"");
+        assert_eq!(polled(&fake), (9, true, 9));
+        fake.offline = true;
+        let (parts, problem, asked) = polled(&fake);
+        assert_eq!((parts, problem), (1, true));
+        assert!(asked < 9, "{asked}");
+    }
+
+    #[test]
+    fn a_failed_jobs_name_is_asked_for_until_there_is_an_answer() {
+        let failing = Pr {
+            checks: Checks::Failing,
+            ..pending(1)
+        };
+        let mut p = polling(vec![failing], |_| Err("blip".into()));
+        let now = Instant::now();
+        p.ask_light(now, &|_| panic!("no answer"));
+        assert_eq!(p.to_ask(now).prs.len(), 1);
+        assert_eq!(p.light_at(now), Some(now + Duration::from_secs(40)));
+        p.reader.gh = Box::new(|_: &str| Ok(json!({"data": {"nodes": [null]}})));
+        p.ask_light(now, &|_| ());
+        assert!(p.to_ask(now).prs.is_empty(), "GitHub can't tell");
+    }
+
+    #[test]
+    fn checks_that_never_end_are_asked_about_seldom() {
+        let mut p = polling(vec![pending(1)], |_| Err(String::new()));
+        let start = Instant::now();
+        let later = start + LONG_RUN + Duration::from_secs(1);
+        p.ask_light(later, &|_| ());
+        p.light.failures = 0;
+        assert!(p.to_ask(later + Duration::from_secs(20)).prs.is_empty());
+        assert_eq!(p.light_at(later), Some(later + LONG_RUN_EVERY));
+        assert_eq!(p.to_ask(later + LONG_RUN_EVERY).prs.len(), 1);
+        p.audience.view = false;
+        assert_eq!(p.light_at(later), None, "nobody looks");
+        // A new head begins anew.
+        p.audience.view = true;
+        let read = Report {
+            asked: paths(&["a"]),
+            prs: HashMap::from([(
+                "a".into(),
+                vec![Pr {
+                    head_oid: "h2".into(),
+                    ..pending(1)
+                }],
+            )]),
+            ..Default::default()
+        };
+        p.keep(&read);
+        assert_eq!(p.to_ask(later).prs.len(), 1);
+    }
+
+    #[test]
+    fn more_running_checks_than_a_query_holds_take_turns() {
+        let many = MAX_ASKED as u64 + 5;
+        let mut p = polling((1..=many).map(pending).collect(), |_| Err(String::new()));
+        let mut now = Instant::now();
+        let mut asked = HashSet::new();
+        for _ in 0..2 {
+            asked.extend(p.to_ask(now).prs.into_iter().map(|a| a.1));
+            p.ask_light(now, &|_| ());
+            now += Duration::from_secs(20);
+        }
+        assert_eq!(asked.len() as u64, many);
+    }
+
+    #[test]
+    fn steady_pushes_dont_put_off_the_checks() {
+        let fake = Fake::new("SUCCESS");
+        let (poller, rx) = fake.start_after_push(Duration::from_millis(600));
+        poller.set_repos(paths(&["a"]), true);
+        poller.settings(ALL, Duration::from_secs(3600));
+        poll_of(&rx);
+        let pushing = Instant::now();
+        while pushing.elapsed() < WAIT {
+            poller.pushed("a".into());
+            if rx.recv_timeout(Duration::from_millis(50)).is_ok() {
+                return;
+            }
+        }
+        panic!("never asked");
+    }
+
+    #[test]
+    fn a_light_query_tells_of_a_merge() {
+        let mut open = pending(1);
+        open.checks = Checks::Passing;
+        let mut p = polling(vec![open], |_| {
+            Ok(
+                json!({"data": {"nodes": [{"state": "MERGED", "isDraft": false,
+                "mergedAt": "2026-11-01T10:00:00Z", "mergeCommit": {"oid": "m1"},
+                "commits": {"nodes": [{"commit": {"oid": "h1"}}]}}]}}),
+            )
+        });
+        let now = Instant::now();
+        p.pushes.insert("a".into(), now);
+        let told = std::cell::RefCell::new(None);
+        p.ask_light(now, &|r| *told.borrow_mut() = Some(r));
+        let report = told.into_inner().unwrap();
+        let pr = &report.prs[Path::new("a")][0];
+        assert_eq!((pr.state, pr.merge_oid.as_str()), (PrState::Merged, "m1"));
+    }
+
     #[test]
     fn the_light_query_is_read_only_and_quotes_what_it_is_given() {
         let q = light_query(&Asked {
             prs: vec![("a".into(), 1, "PR_\"x".into())],
             trunks: vec![("a".into(), "o/r".into())],
-            failed: Vec::new(),
+            ..Default::default()
         });
         assert!(q.starts_with("query{") && !q.to_lowercase().contains("mutation"));
         assert!(q.contains(r#"nodes(ids:["PR_\"x"])"#));

@@ -8,6 +8,7 @@ use crate::repo_refs::{self, RefRead};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub mod saved;
 
@@ -38,6 +39,10 @@ pub struct RepoGraph {
     setup: repo_info::Setup,
     /// The commit times of the refs' and worktrees' commits.
     dates: HashMap<String, i64>,
+    /// A page after these commits didn't fit on: git orders them otherwise,
+    /// or history moved. Then the next load reads them all again, though no
+    /// ref moved. Shared with this tree's copies.
+    moved: Arc<AtomicBool>,
     /// The stash's log that `stashes` was read from.
     stash_log: Option<Vec<u8>>,
     /// The lines checked out in the repo's other worktrees, for the band
@@ -122,9 +127,9 @@ impl RepoGraph {
             None => RefRead::whole(repo)?,
         };
         let (stashes, stash_log) = stashes(repo, prev);
-        let setup = repo_info::setup(repo, &read, prev.map(|p| &p.setup));
+        let mut setup = repo_info::setup(repo, &read, prev.map(|p| &p.setup));
         // Most checks move no ref: skip the other git calls and the layout.
-        if let Some(prev) = prev.filter(|p| p.read == read && p.setup == setup) {
+        if let Some(prev) = prev.filter(|p| !p.moved() && p.read == read && p.setup == setup) {
             if prev.stashes == stashes {
                 return Ok(None);
             }
@@ -147,7 +152,7 @@ impl RepoGraph {
             setup: &p.setup,
             added: added.map(|n| &commits[..n]),
         });
-        let info = repo_info::read(repo, &read, &setup, &commits, before.as_ref());
+        let info = repo_info::read(repo, &read, &mut setup, &commits, before.as_ref());
         let ctx = Context {
             default_branch: info.default_branch.clone(),
             default_tip: info.default_tip.clone(),
@@ -175,6 +180,7 @@ impl RepoGraph {
             read,
             setup,
             dates,
+            moved: Default::default(),
             stash_log,
         }))
     }
@@ -280,8 +286,13 @@ impl RepoGraph {
             read: Default::default(),
             setup: Default::default(),
             dates: Default::default(),
+            moved: Default::default(),
             stash_log: None,
         }
+    }
+
+    fn moved(&self) -> bool {
+        self.moved.load(Ordering::Relaxed)
     }
 
     /// Reads the page after what is loaded.
@@ -291,7 +302,10 @@ impl RepoGraph {
         };
         match history::next_page(repo, &self.tips, self.commits.len(), &last.id, page) {
             Ok(p) => Ok(More::Page(p.commits, p.end)),
-            Err(PageError::Moved) => Ok(More::Reload),
+            Err(PageError::Moved) => {
+                self.moved.store(true, Ordering::Relaxed);
+                Ok(More::Reload)
+            }
             Err(PageError::Git(e)) => Err(e),
         }
     }
@@ -377,6 +391,8 @@ fn history(
             dates: tips.dates_of(dates),
         }
     };
+    let deep = prev.map_or(0, |p| p.commits.len());
+    let prev = prev.filter(|p| !p.moved());
     if let Some(prev) = prev {
         let old = Tips {
             refs: &prev.read,
@@ -396,9 +412,9 @@ fn history(
     }
     // Rewritten: read as deep as was loaded, so a strip scrolled past the
     // first page still finds the commit it showed.
-    let (all, dates) = match prev.map_or(0, |p| p.commits.len()) {
-        deep if deep > page && !first.end => history::first_page_dated(repo, worktrees, deep)?,
-        _ => (first, dates),
+    let (all, dates) = match deep > page && !first.end {
+        true => history::first_page_dated(repo, worktrees, deep)?,
+        false => (first, dates),
     };
     Ok(History {
         commits: all.commits,
@@ -907,6 +923,31 @@ mod tests {
         assert!(!g2.end);
         let row = g2.carry_scroll(&g, 4.0);
         assert_eq!(g2.commits[row as usize].id, g.commits[4].id);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two commits of the same second in the order git doesn't give them, the
+    /// second kept as the last row: the next page doesn't fit on. Loaded again
+    /// it must, though no ref moved.
+    #[test]
+    fn a_page_that_doesnt_fit_on_is_read_again_from_the_top() {
+        let dir = temp_repo("graph-order");
+        commit(&dir, "root", &mut 0);
+        run(&dir, &["branch", "side"]);
+        commit(&dir, "one", &mut 1);
+        run(&dir, &["checkout", "-q", "side"]);
+        commit(&dir, "two", &mut 1);
+        let whole = RepoGraph::load(&dir, None, 50).unwrap().unwrap();
+        let mut kept = RepoGraph::load(&dir, None, 1).unwrap().unwrap();
+        kept.commits = vec![whole.commits[1].clone()];
+        assert!(matches!(kept.more(&dir, 50), Ok(More::Reload)));
+        let mut again = RepoGraph::load(&dir, Some(&kept), 1).unwrap().unwrap();
+        let Ok(More::Page(commits, end)) = again.more(&dir, 50) else {
+            panic!("still doesn't fit on");
+        };
+        again.append(commits, end);
+        assert_eq!(again.commits, whole.commits);
+        assert!(again.end);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

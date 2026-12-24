@@ -2,12 +2,12 @@
 //! bar: a part the flip carries, and over it where the mouse finds a bar.
 
 use super::panel_scene::width;
-use super::{Palette, Ui, glance, tip};
+use super::{Palette, Ui, glance, tip_by};
 use crate::fleet::Fleet;
 use crate::layout::Rect;
 use crate::motion;
 use crate::repo_menu::{self, Pick};
-use crate::scene::day::{self, Place};
+use crate::scene::day::{self, DAY_SECS, Place, work_since};
 use crate::scene::panel::TINY;
 use crate::scene::parts::{Key, Part, What};
 use crate::scene::text::Look;
@@ -19,30 +19,39 @@ use gpui::{
     AnyElement, App, Hsla, IntoElement, MouseButton, ParentElement, Styled, Window, div,
     prelude::*, px,
 };
+use std::rc::Rc;
 use std::sync::Arc;
 
 /// Repos a bar's tooltip names.
 const NAMED: usize = 6;
 
+#[derive(Clone)]
 pub(super) struct DayPart {
     fleet: Arc<Fleet>,
     words: String,
     p: Palette,
+    /// How far its room is open, and how strongly it shows in it, 0 to 1.
+    room: f32,
+    shown: f32,
 }
 
 /// The strip as `state` has it, when it shows.
-pub(super) fn part(state: &AppState, p: &Palette) -> Option<DayPart> {
-    glance::day_shows(state).then(|| DayPart {
+pub(super) fn part(state: &AppState, p: &Palette, window: &Window) -> Option<DayPart> {
+    let (room, shown) = glance::day_shows(window)?;
+    Some(DayPart {
         words: format!("{}/h", state.fleet.day.last_hour),
         fleet: state.fleet.clone(),
         p: *p,
+        room,
+        shown,
     })
 }
 
 impl DayPart {
-    /// The width of the words beside it, device px.
-    pub(super) fn width(&self, window: &Window) -> i32 {
-        width(&self.words, TINY, window)
+    /// The width of the words beside it, device px, and how far its room is
+    /// open.
+    pub(super) fn room(&self, window: &Window) -> (i32, f32) {
+        (width(&self.words, TINY, window), self.room)
     }
 
     /// The shown bar you last looked during.
@@ -69,29 +78,36 @@ impl DayPart {
             },
         );
         let look = Look::new(TINY, p.muted);
-        [
-            strip,
-            Part::words(Key::DayWords, sh(at.words), self.words.clone(), look),
-        ]
+        let words = Part::words(Key::DayWords, sh(at.words), self.words.clone(), look);
+        [strip, words].map(|part| Part {
+            alpha: self.shown,
+            ..part
+        })
     }
 
     /// Over the strip, as big as it: each bar with commits lights, says
     /// what it holds and takes the trees to its time; a right click copies
     /// the day.
     pub(super) fn slot(&self, at: &Place, s: f32) -> AnyElement {
-        let bars = day::shown(&self.fleet.day.bars, at.halved);
-        let look = self.look(at.halved);
+        let halved = at.halved;
+        let bars = day::counts(&self.fleet.day.bars, halved);
+        let look = self.look(halved);
         let n = bars.len();
+        let long = if halved { 2 } else { 1 };
+        let day = Rc::new(self.clone());
         let hits = bars
             .iter()
             .enumerate()
-            .filter(|(i, bar)| bar.total() > 0 || look == Some(*i))
-            .map(|(i, bar)| {
+            .filter(|(i, (agents, others))| agents + others > 0 || look == Some(*i))
+            .map(|(i, _)| {
                 let (left, right) = day::across(at.strip, i, n, s);
-                let long = if at.halved { 2 } else { 1 };
                 let starts = self.fleet.day.starts(i * long);
                 let ends = starts + long as i64 * BAR_SECS;
-                let lines = self.lines(bar, (starts, ends), look == Some(i));
+                let day = day.clone();
+                let lines = move |_: &App| {
+                    let bar = &day::shown(&day.fleet.day.bars, halved)[i];
+                    day.lines(bar, (starts, ends), look == Some(i))
+                };
                 div()
                     .id(("day-bar", i))
                     .absolute()
@@ -101,7 +117,7 @@ impl DayPart {
                     .w(px((right - left + day::gap(s)) as f32 / s))
                     .cursor_pointer()
                     .child(motion::lit(self.p.wash(0.0), true))
-                    .tooltip(tip(lines, &self.p))
+                    .tooltip(tip_by(lines, &self.p))
                     .on_click(move |_, _, cx| glide(ends - 1, cx))
             })
             .collect::<Vec<_>>();
@@ -157,11 +173,36 @@ fn glide(time: i64, cx: &mut App) {
 }
 
 /// The menu that copies what was done as Markdown: since `looked`, the last
-/// look, when that is what was clicked, and the last 24 hours.
+/// look, when that is what was clicked, and the last 24 hours. It offers
+/// what there is work of, and says from when that is known.
 pub(super) fn copy_menu(looked: Option<i64>, window: &Window, cx: &App) {
-    let copy = |since, words: String| Some((TrayAction::Pick(Pick::CopyWork(since)), words));
-    let looked = looked.map(|t| copy(t, format!("Copy the work since {}", clock(t))));
-    let day = copy(unix_now() - 86_400, "Copy the last 24 hours".into());
-    let items = looked.into_iter().chain([day]).collect();
-    repo_menu::popup(items, crate::win::hwnd(window), cx);
+    let Some(ui) = cx.try_global::<Ui>() else {
+        return;
+    };
+    let fleet = &ui.state.read(cx).fleet;
+    let now = unix_now();
+    let ends: Vec<i64> = fleet.runs.iter().map(|r| r.run.end).collect();
+    let since_looked = looked.and_then(|looked| {
+        let since = work_since(&ends, looked, now)?;
+        let words = match since > looked {
+            true => format!("Copy the work since {}, no older is kept", clock(since)),
+            false => format!("Copy the work since {}", clock(since)),
+        };
+        Some((since, words))
+    });
+    let day = work_since(&ends, now - DAY_SECS, now).map(|since| {
+        let words = match since > now - DAY_SECS {
+            true => format!("Copy the last 24 hours, from {}", clock(since)),
+            false => "Copy the last 24 hours".to_string(),
+        };
+        (since, words)
+    });
+    let items: repo_menu::Items = since_looked
+        .into_iter()
+        .chain(day)
+        .map(|(since, words)| Some((TrayAction::Pick(Pick::CopyWork(since)), words)))
+        .collect();
+    if !items.is_empty() {
+        repo_menu::popup(items, crate::win::hwnd(window), cx);
+    }
 }

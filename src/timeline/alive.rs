@@ -2,13 +2,14 @@
 //! ones not seen yet, and the glide to one commit.
 
 use super::*;
-use crate::motion::{Size, landed};
+use crate::motion::{Fades, Size, Sought, landed, seek};
 
 /// How long a halo takes to come, or to go once its dot was rested on.
 const HALO: Duration = Duration::from_millis(140);
 /// How strong a halo is over the tree, and how far it reaches past its dot.
 const HALO_ALPHA: f32 = 0.28;
 const HALO_REACH: f32 = 2.5;
+const HALO_STEPS: f32 = 16.0;
 /// A landing's ring runs out from its dot this far.
 const RING_REACH: f32 = 6.0;
 const RING_ALPHA: f32 = 0.8;
@@ -23,26 +24,24 @@ pub(super) struct Unseen {
     /// The ones the mouse rested on, seen since.
     rested: HashSet<String>,
     /// Halos on their way in or out.
-    moving: HashMap<String, Spring>,
+    fades: Arc<Fades<String>>,
     /// What `ids` was read from: the fleet's state, and since when.
     of: Option<(Arc<crate::fleet::Fleet>, i64)>,
     looked_from: i64,
 }
 
-/// The halos of one tree, as strong as they are now.
+/// The halos of the trees, as strong as they are at a time.
 #[derive(Clone, Default)]
 pub(super) struct Halos {
     ids: Arc<HashSet<String>>,
-    moving: Vec<(String, f32)>,
+    fades: Arc<Fades<String>>,
+    at: Option<Instant>,
 }
 
 impl Halos {
     fn of(&self, id: &str) -> f32 {
-        match self.moving.iter().find(|(m, _)| m == id) {
-            Some((_, k)) => *k,
-            None if self.ids.contains(id) => 1.0,
-            None => 0.0,
-        }
+        let fading = self.at.and_then(|at| self.fades.of(id, at));
+        fading.unwrap_or(if self.ids.contains(id) { 1.0 } else { 0.0 })
     }
 }
 
@@ -57,31 +56,27 @@ impl Unseen {
         }
         let news = &fleet.digest(self.looked_from).unseen;
         self.rested.retain(|id| news.contains(id));
-        let ids: HashSet<String> = news.difference(&self.rested).cloned().collect();
         self.of = Some((fleet.clone(), self.looked_from));
-        if ids == *self.ids {
+        let as_many = self.ids.len() == news.len() - self.rested.len();
+        if as_many && self.ids.iter().all(|id| news.contains(id)) {
             return;
         }
+        let ids: HashSet<String> = news.difference(&self.rested).cloned().collect();
         let was = std::mem::replace(&mut self.ids, Arc::new(ids));
         if !eased {
-            self.moving.clear();
+            self.fades = Default::default();
             return;
         }
-        let ids = self.ids.clone();
-        for id in was.symmetric_difference(&ids) {
-            self.ease(id, now);
-        }
+        let fades = Arc::make_mut(&mut self.fades);
+        let come = self.ids.difference(&was).cloned().collect();
+        fades.go(come, 1.0, HALO, now);
+        let gone = was.difference(&self.ids).cloned().collect();
+        fades.go(gone, 0.0, HALO, now);
     }
 
-    /// `id`'s halo goes to what `ids` says of it.
-    fn ease(&mut self, id: &str, now: Instant) {
-        let to = if self.ids.contains(id) { 1.0 } else { 0.0 };
-        self.moving
-            .entry(id.to_string())
-            .or_insert_with(|| Spring::at_rest(1.0 - to))
-            .go(to, HALO, motion::STRENGTH_EPS, now);
-        self.moving
-            .retain(|_, s| s.shown(now, motion::STRENGTH_EPS).1);
+    /// What was new as this look began, rested on since or not.
+    fn is_news(&self, id: &str) -> bool {
+        self.ids.contains(id) || self.rested.contains(id)
     }
 
     fn rest_on(&mut self, id: String, now: Instant) -> bool {
@@ -89,25 +84,27 @@ impl Unseen {
             return false;
         }
         Arc::make_mut(&mut self.ids).remove(&id);
-        self.ease(&id, now);
+        let gone = HashSet::from([id.clone()]);
+        Arc::make_mut(&mut self.fades).go(gone, 0.0, HALO, now);
         self.rested.insert(id)
     }
 
-    fn halos(&self, now: Instant) -> (Halos, bool) {
-        let shown = |s: &Spring| s.shown(now, motion::STRENGTH_EPS);
-        let moving: Vec<(String, (f32, bool))> = self
-            .moving
-            .iter()
-            .map(|(id, s)| (id.clone(), shown(s)))
-            .filter(|(_, (_, moving))| *moving)
-            .collect();
-        let going = !moving.is_empty();
-        let halos = Halos {
+    fn halos(&self, now: Instant) -> Halos {
+        Halos {
             ids: self.ids.clone(),
-            moving: moving.into_iter().map(|(id, (k, _))| (id, k)).collect(),
-        };
-        (halos, going)
+            fades: self.fades.clone(),
+            at: Some(now),
+        }
     }
+}
+
+/// The commit a tree is to glide to once it is read.
+#[derive(Clone)]
+pub(super) struct Seek {
+    repo: PathBuf,
+    id: String,
+    /// It was made then or later, Unix seconds.
+    since: i64,
 }
 
 /// How a dot is drawn besides its own shape: its halo, and the ring that
@@ -121,6 +118,8 @@ pub(super) fn glow(
     (halo, ring): (f32, Option<f32>),
 ) {
     if halo > 0.0 {
+        // So many strengths and no more: each is a picture of its own.
+        let halo = (halo * HALO_STEPS).round() / HALO_STEPS;
         let color = color.opacity(HALO_ALPHA * halo);
         let edge = (HALO_REACH, color, false);
         ink::circle(window, center, r + HALO_REACH, None, Some(edge));
@@ -160,9 +159,8 @@ impl Timelines {
     /// What a tree's dots add to their hover size: the new ones' growing,
     /// and halos.
     pub(super) fn liven(&self, path: &Path, grow: &mut Grow, now: Instant) {
-        let (halos, fading) = self.unseen.halos(now);
-        grow.halos = halos;
-        grow.going |= fading;
+        grow.halos = self.unseen.halos(now);
+        grow.going |= self.unseen.fades.moving(now);
         let Some(slot) = self.slots.get(path) else {
             return;
         };
@@ -178,7 +176,7 @@ impl Timelines {
 
     /// What is moving by itself in the trees.
     pub(super) fn alive(&self, now: Instant) -> bool {
-        self.slots.values().any(|s| s.landing.moving(now)) || self.unseen.halos(now).1
+        self.slots.values().any(|s| s.landing.moving(now)) || self.unseen.fades.moving(now)
     }
 
     /// `new` is about to take the place of `path`'s tree: what is new lands.
@@ -299,23 +297,39 @@ impl Timelines {
     /// Glides `path`'s tree to the commit `id`, in the panel and in the big
     /// window: to the middle of its strip, near the top of its column, and
     /// in time to where its ruler shows it. History not read yet is read
-    /// up to there first.
-    pub fn glide_to_commit(&mut self, path: &Path, id: &str, cx: &mut Context<Self>) {
+    /// up to there first, back to `since` (Unix seconds) at most: a commit
+    /// no longer there gives way to the oldest one not seen yet.
+    pub fn glide_to_commit(&mut self, path: &Path, id: &str, since: i64, cx: &mut Context<Self>) {
         self.seek_commit = None;
-        let Some(slot) = self.slots.get(path) else {
-            return;
-        };
-        let row = slot
-            .graph
+        let graph = self.slots.get(path).and_then(|s| s.graph.clone());
+        let (commits, end) = graph
             .as_ref()
-            .and_then(|g| g.commits.iter().position(|c| c.id == id));
-        let Some((g, row)) = slot.graph.clone().zip(row) else {
-            if slot.graph.as_ref().is_none_or(|g| !g.end) {
-                self.seek_commit = Some((path.to_path_buf(), id.to_string()));
+            .map_or((&[][..], false), |g| (&g.commits, g.end));
+        let found = seek(
+            commits,
+            end,
+            (since, |c| c.time),
+            |c| c.id == id,
+            |c| self.unseen.is_news(&c.id),
+        );
+        let (g, row) = match (graph, found) {
+            (Some(g), Sought::Row(row)) => (g, row),
+            (_, Sought::Further) => {
                 self.load_more(path, cx);
+                // A tree not read yet is, as it comes into sight. No more of
+                // one is while that failed a moment ago.
+                let slot = self.slots.get(path);
+                let comes = |s: &Slot| s.graph.is_none() || s.loading || s.loading_more;
+                self.seek_commit = slot.is_none_or(comes).then(|| Seek {
+                    repo: path.to_path_buf(),
+                    id: id.to_string(),
+                    since,
+                });
+                return;
             }
-            return;
+            (_, Sought::Row(_) | Sought::Nowhere) => return,
         };
+        let id = &g.commits[row].id;
         self.strip_to(path, row, cx);
         let time = chrono::moment(&g, row);
         if self.chrono_open(path) {
@@ -338,10 +352,13 @@ impl Timelines {
     /// `path`'s tree has more of its history: on to the commit it was asked
     /// to glide to, if it was.
     pub(super) fn go_on_seeking(&mut self, path: &Path, cx: &mut Context<Self>) {
-        if let Some((repo, id)) = self.seek_commit.clone()
-            && repo == path
-        {
-            self.glide_to_commit(&repo, &id, cx);
+        if let Some(s) = self.seek_commit.take_if(|s| s.repo == path) {
+            self.glide_to_commit(path, &s.id, s.since, cx);
         }
+    }
+
+    /// `path`'s history couldn't be read: its tree stays where it is.
+    pub(super) fn stop_seeking(&mut self, path: &Path) {
+        self.seek_commit.take_if(|s| s.repo == path);
     }
 }

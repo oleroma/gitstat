@@ -401,12 +401,18 @@ pub fn running(cx: &App) -> bool {
     })
 }
 
-/// Runs `then` now, or once the flip under way or about to start is over:
-/// for what would change the pictures it is turning, or draw a window
-/// beside it. All of it lands in one update, in the order it came. Not to
+/// Whether a flip is drawing now, or about to, or the panel it may have
+/// ended in is sliding away.
+pub fn busy(cx: &App) -> bool {
+    running(cx) || panel::is_leaving(cx)
+}
+
+/// Runs `then` now, or once the flip under way or about to start is over,
+/// and the panel's slide away after it: for what would change the pictures
+/// they move, or draw a window beside them. All of it lands in one update, in the order it came. Not to
 /// be called from inside an update of what `then` updates.
 pub fn when_still(cx: &mut App, then: impl FnOnce(&mut App) + 'static) {
-    if !running(cx) {
+    if !busy(cx) {
         apply_held_back(cx);
         then(cx);
         return;
@@ -419,7 +425,7 @@ pub fn when_still(cx: &mut App, then: impl FnOnce(&mut App) + 'static) {
     // Asked for until it is so, however the flip ends: landed, called
     // off, or stuck.
     cx.spawn(async move |cx| {
-        while cx.update(|cx| running(cx)).unwrap_or(false) {
+        while cx.update(|cx| busy(cx)).unwrap_or(false) {
             cx.background_executor().timer(STILL_POLL).await;
         }
         cx.update(apply_held_back).ok();

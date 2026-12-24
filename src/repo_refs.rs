@@ -71,6 +71,11 @@ impl RefRead {
             list = family.list(repo, head_read)?;
             (head, head_branch) = self::head(repo, &list.lines);
         }
+        // Checked out in another letter case than the ref has, which Windows
+        // allows: only git, through the file system, says where it is.
+        if head.is_none() && head_branch.is_some() {
+            head = verified_head(repo);
+        }
         let mut refs = graph_refs(&list.lines);
         refs.head = head;
         refs.head_branch = head_branch;
@@ -231,11 +236,13 @@ fn head(repo: &Path, lines: &[Line]) -> (Option<String>, Option<String>) {
             return (Some(text.to_string()), None);
         }
     }
-    let ask = |args: &[&str]| text(repo, args).filter(|t| !t.is_empty());
-    (
-        ask(&["rev-parse", "-q", "--verify", "HEAD^{commit}"]),
-        ask(&["symbolic-ref", "-q", "--short", "HEAD"]),
-    )
+    let branch = text(repo, &["symbolic-ref", "-q", "--short", "HEAD"]);
+    (verified_head(repo), branch.filter(|b| !b.is_empty()))
+}
+
+/// The commit git finds HEAD at; `None` on a branch with no commits.
+fn verified_head(repo: &Path) -> Option<String> {
+    text(repo, &["rev-parse", "-q", "--verify", "HEAD^{commit}"]).filter(|id| !id.is_empty())
 }
 
 /// What git printed, without the last line end; `None` when it failed.
@@ -248,10 +255,19 @@ fn text(repo: &Path, args: &[&str]) -> Option<String> {
 /// The repos that share one common dir: a repo and its linked worktrees.
 #[derive(Default)]
 struct Family {
-    /// The newest list. Held while git reads one, so the others wait for it
-    /// rather than each reading their own.
-    list: Mutex<Option<List>>,
+    /// Held while git reads a list, so the others wait for it rather than
+    /// each reading their own.
+    lists: Mutex<Lists>,
     facts: Mutex<Facts>,
+}
+
+#[derive(Default)]
+struct Lists {
+    last: Option<List>,
+    /// When the last read that git gave no answer to began, and why. Whoever
+    /// waited for it takes that as the answer: on a drive that hangs, asking
+    /// one after another would hold every check up for minutes.
+    failed: Option<(Instant, String)>,
 }
 
 #[derive(Clone)]
@@ -295,7 +311,7 @@ fn family(repo: &Path) -> Arc<Family> {
 #[cfg(test)]
 pub fn forget(repo: &Path) {
     let family = family(repo);
-    *family.list.lock().unwrap() = None;
+    *family.lists.lock().unwrap() = Lists::default();
     *family.facts.lock().unwrap() = Facts::default();
 }
 
@@ -305,22 +321,33 @@ fn common_dir(repo: &Path) -> Option<PathBuf> {
 
 impl Family {
     fn list(&self, repo: &Path, since: Instant) -> Result<List, String> {
-        let mut last = match self.list.lock() {
-            Ok(last) => last,
+        let mut lists = match self.lists.lock() {
+            Ok(lists) => lists,
             Err(poisoned) => poisoned.into_inner(),
         };
-        if let Some(list) = last.as_ref().filter(|l| l.started >= since) {
+        if let Some(list) = lists.last.as_ref().filter(|l| l.started >= since) {
             return Ok(list.clone());
         }
+        if let Some((_, why)) = lists.failed.as_ref().filter(|(at, _)| *at >= since) {
+            return Err(why.clone());
+        }
         let started = Instant::now();
-        let (mut lines, partial) = match list(repo, FULL) {
-            Ok(lines) => (lines, false),
-            // One missing object fails the whole read when it asks for dates.
-            Err(_) => (list(repo, PLAIN)?, true),
+        // One missing object fails the whole read when it asks for dates.
+        let read = match list(repo, FULL) {
+            Ok(Ok(lines)) => Ok(Ok((lines, false))),
+            Ok(Err(_)) => list(repo, PLAIN).map(|r| r.map(|lines| (lines, true))),
+            Err(e) => Err(e),
+        };
+        let (mut lines, partial) = match read {
+            Ok(answer) => answer?,
+            Err(e) => {
+                lists.failed = Some((started, e.clone()));
+                return Err(e);
+            }
         };
         lines.retain(|l| !is_private(&l.name));
         // Unmoved, they stay the one copy the others hold too.
-        let lines = match last.as_ref() {
+        let lines = match lists.last.as_ref() {
             Some(l) if *l.lines == lines => l.lines.clone(),
             _ => Arc::new(lines),
         };
@@ -329,7 +356,7 @@ impl Family {
             lines,
             partial,
         };
-        *last = Some(list.clone());
+        lists.last = Some(list.clone());
         Ok(list)
     }
 
@@ -435,7 +462,8 @@ impl Facts {
             return;
         }
         let into = format!("--merged={trunk}");
-        let mut args = vec!["for-each-ref", "--format=%(refname)", into.as_str()];
+        let format = "--format=%(refname)%1f%(objectname)";
+        let mut args = vec!["for-each-ref", format, into.as_str()];
         if new.len() <= MAX_NAMED {
             args.extend(new.iter().map(|l| l.name.as_str()));
         } else {
@@ -444,11 +472,7 @@ impl Facts {
         let Some(out) = text(repo, &args) else {
             return;
         };
-        let merged: HashSet<&str> = out.lines().collect();
-        for line in new {
-            self.merged
-                .insert(line.id.clone(), merged.contains(line.name.as_str()));
-        }
+        self.merged.extend(merged_ids(&out, &new));
     }
 
     /// One walk of everything no remote has, counted from each branch.
@@ -507,13 +531,14 @@ impl Facts {
             .filter(|(l, up)| !self.ahead.contains_key(&(l.id.clone(), up.clone())))
             .collect();
         for some in new.chunks(MAX_NAMED) {
-            let mut args = vec!["for-each-ref", "--format=%(refname)%1f%(upstream:track)"];
+            let format = "--format=%(refname)%1f%(objectname)%1f%(upstream:track)";
+            let mut args = vec!["for-each-ref", format];
             args.extend(some.iter().map(|(l, _)| l.name.as_str()));
             let out = text(repo, &args)?;
-            let ahead: HashMap<&str, u32> = out.lines().filter_map(parse_track).collect();
+            let ahead: HashMap<(&str, &str), u32> = out.lines().filter_map(parse_track).collect();
             for (line, upstream) in some {
-                // Gone since the list was read.
-                let Some(&n) = ahead.get(line.name.as_str()) else {
+                // Gone or moved since the list was read.
+                let Some(&n) = ahead.get(&(line.name.as_str(), line.id.as_str())) else {
                     continue;
                 };
                 self.ahead.insert((line.id.clone(), upstream.clone()), n);
@@ -532,14 +557,38 @@ fn short_name(refname: &str) -> &str {
     }
 }
 
-/// `refname` and `[ahead 2, behind 1]`, `[behind 4]`, `[gone]` or nothing.
-fn parse_track(line: &str) -> Option<(&str, u32)> {
-    let (name, track) = line.split_once('\x1f')?;
+/// Whether the commit of each of `asked` is merged, from the names and ids of
+/// the merged branches git found a moment later. One branch still on a commit
+/// answers for all that were on it: another may have moved off meanwhile. One
+/// that moved but is merged says nothing of where it was.
+#[cfg(any(windows, test))]
+fn merged_ids(out: &str, asked: &[&&Line]) -> HashMap<String, bool> {
+    let found: HashMap<&str, &str> = out.lines().filter_map(|l| l.split_once('\x1f')).collect();
+    let mut merged = HashMap::new();
+    for line in asked {
+        match found.get(line.name.as_str()) {
+            Some(id) if *id == line.id => {
+                merged.insert(line.id.clone(), true);
+            }
+            Some(_) => {}
+            None => {
+                merged.entry(line.id.clone()).or_insert(false);
+            }
+        }
+    }
+    merged
+}
+
+/// A branch's name and commit, and how far ahead it is: `[ahead 2, behind 1]`,
+/// `[behind 4]`, `[gone]` or nothing.
+fn parse_track(line: &str) -> Option<((&str, &str), u32)> {
+    let (name, rest) = line.split_once('\x1f')?;
+    let (id, track) = rest.split_once('\x1f')?;
     let ahead = track
         .trim_matches(['[', ']'])
         .split(',')
         .find_map(|part| part.trim().strip_prefix("ahead ")?.parse().ok());
-    Some((name, ahead.unwrap_or(0)))
+    Some(((name, id), ahead.unwrap_or(0)))
 }
 
 /// `rev-list --parents` lines, by commit.
@@ -574,12 +623,16 @@ const FULL: &str = "--format=%(refname)%1f%(objectname)%1f%(*objectname)%1f\
 /// What git can say without opening an object.
 const PLAIN: &str = "--format=%(refname)%1f%(objectname)%1f%1f%1f%(symref)%1f%(upstream)";
 
-fn list(repo: &Path, format: &str) -> Result<Vec<Line>, String> {
+/// What git says to a read of the refs: the lines, or why it can't. An error
+/// when it says nothing: it timed out or didn't start.
+type Answer = Result<Vec<Line>, String>;
+
+fn list(repo: &Path, format: &str) -> Result<Answer, String> {
     let out = git::git(repo, &["for-each-ref", format], LOCAL_TIMEOUT)?;
     if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+        return Ok(Err(String::from_utf8_lossy(&out.stderr).trim().to_string()));
     }
-    Ok(parse(&String::from_utf8_lossy(&out.stdout)))
+    Ok(Ok(parse(&String::from_utf8_lossy(&out.stdout))))
 }
 
 fn parse(out: &str) -> Vec<Line> {

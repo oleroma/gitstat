@@ -3,6 +3,7 @@
 //! objects, so its object folder is a temp one of gitstat's own and the repo's is only read from.
 
 use crate::git;
+use crate::repo_config::{self, Guard};
 use gitstat_core::clash::{conflicts, pairs};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -71,12 +72,24 @@ pub struct Found {
 /// Two commits by id.
 type Two = (String, String);
 
+/// What a look found, by branch name.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Looked {
+    pub found: HashMap<String, Found>,
+    /// Every question has its answer. Else another look goes on from here: there were too many
+    /// merges to try, or git gave no answer in time.
+    pub whole: bool,
+}
+
+/// git gave no answer: it timed out or didn't start.
+struct NoAnswer;
+
 /// Answers that never change, by the commits they are about; only what the last look at a repo
 /// used is kept.
 #[derive(Default)]
 struct Known {
-    /// Files a branch changed since it left the default branch, and how far behind it is.
-    changed: HashMap<Two, (Vec<String>, u32)>,
+    /// Files a branch changed since it left the default branch, by the commit where it did.
+    changed: HashMap<Two, Vec<String>>,
     /// Files in conflict between two commits; `None` when git couldn't merge them at all.
     merged: HashMap<Two, Option<Vec<String>>>,
 }
@@ -116,22 +129,41 @@ impl Clashes {
         }
     }
 
-    /// Looks at the live branches of `repo`, by branch name. Two quick calls per branch that
-    /// moved, or for all of them when the default branch did, and one per pair to merge.
-    pub fn look(&mut self, repo: &Path, ask: &Ask) -> HashMap<String, Found> {
+    /// Looks at the live branches of `repo`. Up to three quick calls per branch, and one per pair
+    /// to merge that wasn't tried before.
+    pub fn look(&mut self, repo: &Path, ask: &Ask) -> Looked {
+        // Not a plain config: git isn't run here at all.
+        let guard = repo_config::guard(repo);
+        if guard != Guard::Safe {
+            return Looked {
+                found: HashMap::new(),
+                whole: !matches!(guard, Guard::Unread(_)),
+            };
+        }
         let before = self.known.remove(repo).unwrap_or_default();
         let mut now = Known::default();
         let trunk = &ask.trunk.tip;
         let mut live: Vec<(&Live, Vec<String>)> = Vec::new();
         let mut out: HashMap<String, Found> = HashMap::new();
+        let mut whole = true;
         for l in ask.live.iter().take(MAX_BRANCHES) {
-            let two = (trunk.clone(), l.tip.clone());
-            let known = before.changed.get(&two).cloned();
-            // Unrelated to the default branch, or unreadable: left out.
-            let Some((files, behind)) = known.or_else(|| changed(repo, trunk, &l.tip)) else {
-                continue;
+            let (files, behind) = match changed(repo, trunk, &l.tip, &before.changed) {
+                Ok(Some(Changed {
+                    base,
+                    files,
+                    behind,
+                })) => {
+                    let two = (base, l.tip.clone());
+                    now.changed.insert(two, files.clone());
+                    (files, behind)
+                }
+                // Unrelated to the default branch, or unreadable: left out.
+                Ok(None) => continue,
+                Err(NoAnswer) => {
+                    whole = false;
+                    continue;
+                }
             };
-            now.changed.insert(two, (files.clone(), behind));
             let found = Found {
                 clashes: Vec::new(),
                 behind,
@@ -139,17 +171,29 @@ impl Clashes {
             out.insert(l.branch.clone(), found);
             live.push((l, files));
         }
-        let merger = Merger::new(repo, &self.dir);
+        let merger = Merger::new(repo, &self.dir).unwrap_or_else(|NoAnswer| {
+            whole = false;
+            None
+        });
         let mut tries = 0;
         let mut merge = |a: &str, b: &str| -> Option<Option<Vec<String>>> {
             let merger = merger.as_ref()?;
             let two = (a.to_string(), b.to_string());
             let answer = match before.merged.get(&two) {
                 Some(known) => known.clone(),
-                None if tries >= MAX_MERGES => return None,
+                None if tries >= MAX_MERGES => {
+                    whole = false;
+                    return None;
+                }
                 None => {
                     tries += 1;
-                    merger.merge(repo, a, b)
+                    match merger.merge(repo, a, b) {
+                        Ok(answer) => answer,
+                        Err(NoAnswer) => {
+                            whole = false;
+                            return None;
+                        }
+                    }
                 }
             };
             now.merged.insert(two, answer.clone());
@@ -198,7 +242,7 @@ impl Clashes {
             found.clashes.sort_by_key(|c| c.sure != Sure::Conflicts);
         }
         self.known.insert(repo.to_path_buf(), now);
-        out
+        Looked { found: out, whole }
     }
 
     pub fn forget(&mut self, keep: impl Fn(&Path) -> bool) {
@@ -210,24 +254,59 @@ fn is_id(id: &str) -> bool {
     id.len() >= 40 && id.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn text(repo: &Path, args: &[&str]) -> Option<String> {
+/// What git printed; `None` when it failed.
+fn text(repo: &Path, args: &[&str]) -> Result<Option<String>, NoAnswer> {
     // A partial clone would fetch the files a call misses.
     let env = [("GIT_NO_LAZY_FETCH", "1")];
-    let out = git::git_env(repo, args, &env, git::LOCAL_TIMEOUT).ok()?;
+    let out = git::git_env(repo, args, &env, git::LOCAL_TIMEOUT).map_err(|_| NoAnswer)?;
     let done = out.status.success();
-    done.then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    Ok(done.then(|| String::from_utf8_lossy(&out.stdout).into_owned()))
 }
 
-/// The files `tip` changed since it left `trunk`, and how many commits of `trunk` it lacks.
-fn changed(repo: &Path, trunk: &str, tip: &str) -> Option<(Vec<String>, u32)> {
+/// A branch beside the default one.
+struct Changed {
+    /// The commit where it left it.
+    base: String,
+    files: Vec<String>,
+    /// How many commits of the default branch it lacks.
+    behind: u32,
+}
+
+/// What `tip` changed since it left `trunk`; `known` files by the commit where it did.
+fn changed(
+    repo: &Path,
+    trunk: &str,
+    tip: &str,
+    known: &HashMap<Two, Vec<String>>,
+) -> Result<Option<Changed>, NoAnswer> {
     if !is_id(trunk) || !is_id(tip) {
-        return None;
+        return Ok(None);
     }
-    let base = text(repo, &["merge-base", trunk, tip])?;
-    let base = base.trim();
-    if !is_id(base) {
-        return None;
+    let base = text(repo, &["merge-base", trunk, tip])?.unwrap_or_default();
+    let base = base.trim().to_string();
+    if !is_id(&base) {
+        return Ok(None);
     }
+    let files = match known.get(&(base.clone(), tip.to_string())) {
+        Some(files) => Some(files.clone()),
+        None => files_between(repo, &base, tip)?,
+    };
+    let behind = match base == trunk {
+        true => Some(0),
+        false => {
+            let range = format!("{tip}..{trunk}");
+            let count = text(repo, &["rev-list", "--count", &range, "--"])?;
+            count.and_then(|c| c.trim().parse().ok())
+        }
+    };
+    Ok(files.zip(behind).map(|(files, behind)| Changed {
+        base,
+        files,
+        behind,
+    }))
+}
+
+fn files_between(repo: &Path, base: &str, tip: &str) -> Result<Option<Vec<String>>, NoAnswer> {
     let files = text(
         repo,
         &[
@@ -242,16 +321,11 @@ fn changed(repo: &Path, trunk: &str, tip: &str) -> Option<(Vec<String>, u32)> {
             "--",
         ],
     )?;
-    let behind = match base == trunk {
-        true => 0,
-        false => {
-            let range = format!("{tip}..{trunk}");
-            let count = text(repo, &["rev-list", "--count", &range, "--"])?;
-            count.trim().parse().ok()?
-        }
+    let split = |files: String| {
+        let files = files.split('\0').filter(|f| !f.is_empty());
+        files.map(str::to_string).collect()
     };
-    let files = files.split('\0').filter(|f| !f.is_empty());
-    Some((files.map(str::to_string).collect(), behind))
+    Ok(files.map(split))
 }
 
 /// Merges in memory, its objects in a temp folder.
@@ -262,11 +336,11 @@ struct Merger {
 }
 
 impl Merger {
-    /// `None` when no merge may be tried here: git is too old, the repo's config isn't plain, or
-    /// a merge driver is set, which is a program that git would run in the repo's folder.
-    fn new(repo: &Path, dir: &Path) -> Option<Merger> {
+    /// `None` when no merge may be tried here: git is too old, or a merge driver is
+    /// set, which is a program that git would run in the repo's folder.
+    fn new(repo: &Path, dir: &Path) -> Result<Option<Merger>, NoAnswer> {
         if !git::supports(MERGE_TREE) {
-            return None;
+            return Ok(None);
         }
         let drivers = [
             "config",
@@ -274,11 +348,13 @@ impl Merger {
             "--get-regexp",
             r"^merge\..*\.driver$",
         ];
-        let out = git::git_env(repo, &drivers, &[], git::LOCAL_TIMEOUT).ok()?;
+        let out = git::git_env(repo, &drivers, &[], git::LOCAL_TIMEOUT).map_err(|_| NoAnswer)?;
         // 1: none is set.
-        if out.status.code() != Some(1) {
-            return None;
-        }
+        let none_set = out.status.code() == Some(1);
+        Ok(none_set.then(|| Merger::beside(repo, dir)).flatten())
+    }
+
+    fn beside(repo: &Path, dir: &Path) -> Option<Merger> {
         let (_, common) = git::quick_git_dirs(repo)?;
         let alternate = common.join("objects").to_str()?.to_string();
         let separator = if cfg!(windows) { ';' } else { ':' };
@@ -292,12 +368,12 @@ impl Merger {
     }
 
     /// The files in conflict; `None` when git couldn't merge them.
-    fn merge(&self, repo: &Path, a: &str, b: &str) -> Option<Vec<String>> {
-        if !is_id(a) || !is_id(b) {
-            return None;
-        }
+    fn merge(&self, repo: &Path, a: &str, b: &str) -> Result<Option<Vec<String>>, NoAnswer> {
+        let Some(objects) = self.objects.0.to_str().filter(|_| is_id(a) && is_id(b)) else {
+            return Ok(None);
+        };
         let env = [
-            ("GIT_OBJECT_DIRECTORY", self.objects.0.to_str()?),
+            ("GIT_OBJECT_DIRECTORY", objects),
             ("GIT_ALTERNATE_OBJECT_DIRECTORIES", &self.alternate),
             ("GIT_NO_LAZY_FETCH", "1"),
         ];
@@ -313,12 +389,12 @@ impl Merger {
             a,
             b,
         ];
-        let out = git::git_env(repo, &args, &env, git::LOCAL_TIMEOUT).ok()?;
-        match out.status.code() {
+        let out = git::git_env(repo, &args, &env, git::LOCAL_TIMEOUT).map_err(|_| NoAnswer)?;
+        Ok(match out.status.code() {
             Some(0) => Some(Vec::new()),
             Some(1) => conflicts(&String::from_utf8_lossy(&out.stdout)),
             _ => None,
-        }
+        })
     }
 }
 
@@ -398,7 +474,9 @@ mod tests {
         // Once before, so the config is read and cached.
         let before = on_disk(&repo.join(".git"));
         let mut clashes = Clashes::new(dir.join("merge"));
-        let found = clashes.look(&repo, &ask);
+        let looked = clashes.look(&repo, &ask);
+        assert!(looked.whole);
+        let found = &looked.found;
         assert!(on_disk(&repo.join(".git")) == before, "the repo changed");
         assert!(!run(&repo, &["status", "--porcelain"]).contains("merge_file"));
         assert_eq!(std::fs::read_dir(dir.join("merge")).unwrap().count(), 0);
@@ -424,9 +502,28 @@ mod tests {
         assert_eq!(with("on-b"), [("main", Sure::Conflicts)]);
 
         // Asked again, everything is known; with a merge driver set, none is tried.
-        assert_eq!(clashes.look(&repo, &ask), found);
+        assert_eq!(clashes.look(&repo, &ask), looked);
+        let main = Live {
+            branch: "main".into(),
+            tip: run(
+                &repo,
+                &["commit-tree", "-p", "main", "-m", "on", "main^{tree}"],
+            ),
+        };
+        git::calls::take(&repo);
+        clashes.look(
+            &repo,
+            &Ask {
+                trunk: main,
+                ..ask.clone()
+            },
+        );
+        // Main moved: what the branches changed is known, and how they get on.
+        let calls = git::calls::take(&repo);
+        let count = |command: &str| calls.iter().filter(|c| c.contains(command)).count();
+        assert_eq!((count("diff "), count("merge-tree")), (0, 6), "{calls:?}");
         run(&repo, &["config", "merge.x.driver", "false"]);
-        let found = Clashes::new(dir.join("merge")).look(&repo, &ask);
+        let found = Clashes::new(dir.join("merge")).look(&repo, &ask).found;
         assert!(
             found["login"]
                 .clashes
@@ -434,6 +531,46 @@ mod tests {
                 .all(|c| c.sure == Sure::SameFiles)
         );
         assert_eq!(found["login"].clashes.len(), 3);
+        for d in [repo, dir] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    /// More pairs than one look tries, and a git that gives no answer: not taken for the end.
+    #[test]
+    fn a_look_that_isnt_whole_goes_on_the_next_time() {
+        let (repo, dir) = (temp_repo("clash-many"), temp_dir("clash-many-data"));
+        write(&repo, &[("a", LINES)]);
+        let of = |i: usize| {
+            branch(
+                &repo,
+                &format!("b{i:02}"),
+                "main",
+                &[("a", &format!("{i}"))],
+            )
+        };
+        let live: Vec<Live> = (0..MAX_BRANCHES).map(of).collect();
+        let ask = Ask {
+            trunk: Live {
+                branch: "main".into(),
+                tip: run(&repo, &["rev-parse", "main"]),
+            },
+            live,
+        };
+        let mut clashes = Clashes::new(dir.join("m"));
+        git::calls::stick(&repo, Some("merge-base"));
+        let stuck = clashes.look(&repo, &ask);
+        assert!(!stuck.whole && stuck.found.is_empty());
+        git::calls::stick(&repo, None);
+        let unsure = |l: &Looked| {
+            let all = l.found.values().flat_map(|f| &f.clashes);
+            all.filter(|c| c.sure == Sure::SameFiles).count()
+        };
+        // 66 pairs.
+        let first = clashes.look(&repo, &ask);
+        assert_eq!((first.whole, unsure(&first)), (false, 2 * 26));
+        let second = clashes.look(&repo, &ask);
+        assert_eq!((second.whole, unsure(&second)), (true, 0));
         for d in [repo, dir] {
             let _ = std::fs::remove_dir_all(d);
         }
@@ -458,7 +595,8 @@ mod tests {
                 live("option", "--output=x".into()),
             ],
         };
-        assert!(Clashes::new(dir.join("m")).look(&repo, &ask).is_empty());
+        let looked = Clashes::new(dir.join("m")).look(&repo, &ask);
+        assert!(looked.found.is_empty() && looked.whole);
         for d in [repo, dir] {
             let _ = std::fs::remove_dir_all(d);
         }

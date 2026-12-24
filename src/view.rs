@@ -28,6 +28,7 @@ mod day;
 mod digest;
 mod flight;
 mod glance;
+mod gliding;
 mod panel_scene;
 pub(crate) use panel_scene::put;
 mod prs;
@@ -269,6 +270,12 @@ pub fn note_settling(mode: Mode, on: bool) {
     let mut settling = SETTLING.get();
     settling[mode as usize] = on.then(|| std::time::Instant::now() + SETTLES);
     SETTLING.set(settling);
+}
+
+/// `mode`'s view has something on its way in the frame it paints that it
+/// didn't know of as it laid itself out.
+fn settles(mode: Mode) {
+    note_settling(mode, true);
 }
 
 /// A check of `repo` started: the panel marks it, if it takes a while.
@@ -754,6 +761,7 @@ impl StatusView {
         // A new panel or window starts unfiltered.
         state.update(cx, |s, _| s.filter.clear());
         glance::opened(&state, cx);
+        gliding::opened(mode, cx);
         if mode == Mode::Window {
             cx.observe_in(&state, window, |this: &mut Self, state, window, cx| {
                 this.fit_to_repos(&state, window, cx)
@@ -887,7 +895,7 @@ pub fn panel_rows(state: &AppState) -> usize {
     // A section's heading, and its rows unless folded.
     let section = |n: usize, s: Section| match n {
         0 => 0,
-        _ if state.folded(s) => 1,
+        _ if folded(state, s) => 1,
         n => n + 1,
     };
     let categories = state.config.categories();
@@ -902,14 +910,42 @@ pub fn panel_rows(state: &AppState) -> usize {
     repos + flight::count(state) + section(state.remote_statuses.len(), Section::GithubOnly)
 }
 
-/// Folds or opens `section` everywhere, saved in config.json. Not while
-/// filtering, which shows every section open: nothing would change until
-/// the filter goes.
+/// Whether `section` is folded in the views: as config says, unless it was
+/// opened to show something in it, until they close.
+fn folded(state: &AppState, section: Section) -> bool {
+    state.folded(section) && !glance::opened_section(section)
+}
+
+/// The section `mode`'s view has the repo at `path` in, whatever the filter
+/// says; none when it doesn't show it.
+fn section_of(state: &AppState, path: &std::path::Path, mode: Mode) -> Option<Section> {
+    let at = |s: &&RepoStatus| s.path == path;
+    if state.remote_statuses.iter().any(|s| at(&s)) {
+        return Some(Section::GithubOnly);
+    }
+    let repo = state.statuses.iter().find(at)?;
+    let grouped = state.categorized(vec![repo], crate::state::unix_now());
+    let i = grouped.iter().position(|repos| !repos.is_empty())?;
+    let category = &state.config.categories()[i];
+    let shown = match mode {
+        Mode::Panel => category.panel,
+        Mode::Window => category.window,
+    };
+    shown.then_some(Section::Category(i as u8))
+}
+
+/// Folds or opens `section` everywhere, saved in config.json; one opened
+/// for this look alone folds again. Not while filtering, which shows every
+/// section open: nothing would change until the filter goes.
 fn fold(section: crate::config::Section) -> OnClick {
-    Box::new(move |_, _, cx| {
+    Box::new(move |_, window, cx| {
         if let Some(ui) = cx.try_global::<Ui>()
             && !ui.state.read(cx).filtering()
         {
+            if glance::fold_section(section) && ui.state.read(cx).config.folded(section) {
+                window.refresh();
+                return;
+            }
             let _ = ui
                 .input
                 .unbounded_send(Input::Action(crate::tray::TrayAction::Fold(section)));
@@ -962,7 +998,7 @@ pub(crate) fn table_cells(state: &AppState) -> Vec<Cell<'_>> {
             continue;
         }
         cells.push(Cell::Spine(section, repos.len(), Chips::of(&repos)));
-        if !state.folded(section) {
+        if !folded(state, section) {
             cells.extend(repos.into_iter().map(Cell::Repo));
         }
     }
@@ -1225,18 +1261,19 @@ fn titles(state: &AppState, p: &Palette) -> (SharedString, Hsla, String) {
     let unsynced = state.unsynced();
     let problem = state.problem();
     let sweeping = state.sweeping;
+    let known = crate::tray::known(state);
     let headline: SharedString = crate::tray::summary(
         &TraySnapshot {
             statuses: &state.statuses,
             checking: sweeping,
-            has_result: state.has_result,
+            has_result: known,
             problem: problem.as_deref(),
             incomplete: state.capped.is_some(),
         },
         unsynced,
     )
     .into();
-    let headline_color = match (&problem, state.has_result) {
+    let headline_color = match (&problem, known) {
         (None, false) => p.muted,
         (None, true) if unsynced == 0 => p.green,
         _ => p.red,
@@ -1270,6 +1307,7 @@ fn titles(state: &AppState, p: &Palette) -> (SharedString, Hsla, String) {
 impl Render for StatusView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         motion::begin_frame(cx);
+        glance::step(self.state.read(cx), cx);
         if self.mode == Mode::Panel {
             self.list.step(window);
             return self.render_panel(window, cx);
@@ -1487,14 +1525,22 @@ pub(crate) fn tip(
     lines: Vec<(String, Hsla)>,
     p: &Palette,
 ) -> impl Fn(&mut Window, &mut App) -> gpui::AnyView + 'static {
-    let lines: Vec<(SharedString, Hsla)> = lines.into_iter().map(|(t, c)| (t.into(), c)).collect();
+    tip_by(move |_| lines.clone(), p)
+}
+
+/// The same for lines worked out only as it comes up.
+pub(crate) fn tip_by(
+    lines: impl Fn(&App) -> Vec<(String, Hsla)> + 'static,
+    p: &Palette,
+) -> impl Fn(&mut Window, &mut App) -> gpui::AnyView + 'static {
     let (bg, border) = (p.bg, p.border);
     move |_, cx| {
+        let lines = lines(cx);
         // Nothing is pointed at while the views turn into one another.
-        if crate::flip::running(cx) {
+        if crate::flip::running(cx) || lines.is_empty() {
             return cx.new(|_| gpui::EmptyView).into();
         }
-        let lines = lines.clone();
+        let lines = lines.into_iter().map(|(t, c)| (t.into(), c)).collect();
         cx.new(|_| Tip { lines, bg, border }).into()
     }
 }

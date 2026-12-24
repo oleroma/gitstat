@@ -351,11 +351,24 @@ pub fn refreshed_between(from: i64, to: i64, vblank: i64, period: i64) -> bool {
     period > 0 && (from - vblank).div_euclid(period) != (to - vblank).div_euclid(period)
 }
 
+/// Where several things that scroll together go on from, as the wheel turns
+/// over one of them at `at` of the `max` it goes: from where they are
+/// `together`, unless that one was moved on its own since; then the rest
+/// line up with it.
+pub fn scrolled_from(together: f32, (at, max): (f32, f32), eps: f32) -> f32 {
+    match (together.min(max) - at).abs() < eps {
+        true => together,
+        false => at,
+    }
+}
+
+mod fades;
 mod landing;
 mod shifts;
 mod turn;
-pub use landing::{Landing, Size, landed};
-pub use shifts::{Place, Pulse, Shares, Shifts};
+pub use fades::Fades;
+pub use landing::{Landing, Size, Sought, landed, seek};
+pub use shifts::{Order, Place, Pulse, Shares, Shifts, held};
 pub use turn::Turn;
 
 #[cfg(windows)]
@@ -518,6 +531,15 @@ mod tests {
         assert!(w.go(20.0, 0.0, 100.0, t0 + ms(10)));
         assert!(!w.go(20.0, 0.0, 100.0, t0 + ms(20)));
         assert_eq!(w.step(100.0, t0 + ms(2000)), Some((20.0, false)));
+    }
+
+    #[test]
+    fn scrolled_together_all_go_on_from_the_one_under_the_mouse() {
+        // Together, one may be at its end short of where the others are.
+        assert_eq!(scrolled_from(500.0, (500.0, 900.0), PLACE_EPS), 500.0);
+        assert_eq!(scrolled_from(500.0, (300.0, 300.0), PLACE_EPS), 500.0);
+        // Glided to a time of the day, all together at home before.
+        assert_eq!(scrolled_from(0.0, (420.0, 900.0), PLACE_EPS), 420.0);
     }
 
     #[test]

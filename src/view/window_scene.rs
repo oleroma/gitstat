@@ -14,9 +14,9 @@
 
 use super::panel_scene::{BUTTON_RADIUS, centred, count_words, hit, measure, put, width};
 use super::{
-    Cell, Mode, Palette, StatusView, cell_of, day, digest, filter_key, flight, glance, refresh,
-    repo_color, repo_row, rim, rim_width, section_color, section_text, section_tint, spine,
-    table_cells, title_bar, titles, tone_counts,
+    Cell, Mode, Palette, StatusView, cell_of, day, digest, filter_key, flight, folded, glance,
+    refresh, repo_color, repo_row, rim, rim_width, section_color, section_text, section_tint,
+    spine, table_cells, title_bar, titles, tone_counts,
 };
 use crate::config::Section;
 use crate::git::RepoStatus;
@@ -153,6 +153,8 @@ pub(super) struct WindowScene {
     /// How lit each of the title bar's buttons is.
     caption: [Rc<RefCell<Glow>>; 3],
     scroll: Rolling,
+    /// The cell a click asked for, to glide to.
+    reveal: Option<usize>,
     /// In a flip: its window's inside in the window that draws the flip,
     /// device px.
     stage: Option<Rect>,
@@ -257,7 +259,7 @@ impl WindowScene {
             scale: s,
             size: (w, h),
             health,
-            day: self.day.as_ref().map(|day| day.width(window)),
+            day: self.day.as_ref().map(|day| day.room(window)),
             digest: self.digest.0,
             refresh: width(&self.refresh_words, SMALL, window),
             cells: specs,
@@ -273,8 +275,8 @@ impl WindowScene {
                 .scroll
                 .set_offset(point(px(-(layout.scroll as f32) / s), px(0.0)));
         }
-        if self.stage.is_none() {
-            self.reveal(&layout, s, window);
+        if let Some(i) = self.reveal {
+            self.show(i, &layout, s, window);
         }
         Laid {
             layout,
@@ -286,15 +288,8 @@ impl WindowScene {
         }
     }
 
-    /// Scrolls the table, gliding, to the column a click asked for.
-    fn reveal(&self, layout: &place::Layout, s: f32, window: &Window) {
-        let Some(path) = glance::take_reveal() else {
-            return;
-        };
-        let find = |cell: &CellPart| matches!(cell, CellPart::Column(Some(part)) if part.repo.path == path);
-        let Some(i) = self.cells.iter().position(find) else {
-            return;
-        };
+    /// Scrolls the table, gliding, to the cell `i`.
+    fn show(&self, i: usize, layout: &place::Layout, s: f32, window: &Window) {
         let left = layout.table.left;
         let at = (layout.cells[i].left - left, layout.cells[i].right - left);
         if let Some(to) = glance::into_sight(layout.scroll, at, layout.table.width()) {
@@ -1060,6 +1055,15 @@ fn footer(state: &AppState, p: &Palette) -> AnyElement {
         .into_any_element()
 }
 
+/// The cell of the repo that a click asked for. What is in flight lies under
+/// the table, always in sight.
+fn revealed(all: &[Cell]) -> Option<usize> {
+    match glance::take_reveal(Mode::Window)? {
+        glance::Reveal::Repo(path) => cell_of(all, &path),
+        glance::Reveal::Flight => None,
+    }
+}
+
 impl StatusView {
     /// The big window as the scene draws it: in its own window, or, for
     /// a flip, `staged` in the panel's.
@@ -1098,7 +1102,7 @@ impl StatusView {
             .filter(|_| live)
             .and_then(|(counts, _)| self.shares.at(counts, crate::motion::now()));
         if live {
-            super::note_settling(Mode::Window, shares.is_some());
+            super::note_settling(Mode::Window, shares.is_some() || glance::moving());
         }
         if shares.is_some() {
             window.request_animation_frame();
@@ -1147,9 +1151,12 @@ impl StatusView {
         let empty = no_local && state.remote_statuses.is_empty();
         let mut cells = Vec::new();
         let mut body = None;
+        let mut reveal = None;
         match &timelines {
             Some(t) if !empty => {
                 let all = table_cells(state);
+                // Told here, where the columns out of sight are known too.
+                reveal = live.then(|| revealed(&all)).flatten();
                 let categories = state.config.categories();
                 let kinds: Vec<CellSpec> = all
                     .iter()
@@ -1192,7 +1199,7 @@ impl StatusView {
                                 color,
                                 seen.then(|| {
                                     let words = section_text(section, &categories, n, chips);
-                                    spine(section, color, words, state.folded(section), &p)
+                                    spine(section, color, words, folded(state, section), &p)
                                 }),
                             )
                         }
@@ -1263,7 +1270,7 @@ impl StatusView {
             headline_color,
             subline: subline.into(),
             health,
-            day: day::part(state, &p),
+            day: day::part(state, &p, window),
             shares,
             chrono: chrono_slot,
             chrono_on,
@@ -1280,10 +1287,11 @@ impl StatusView {
             ruler,
             digest: digest::part(state, live, &p, window, cx),
             body,
-            prs: flight::block(state, Mode::Window, &p, cx),
+            prs: flight::block(state, (Mode::Window, live), &p, window, cx),
             footer: Some(footer(state, &p)),
             caption: self.caption.clone(),
             scroll: table,
+            reveal,
             stage: staged.map(|staged| staged.rect),
         }
     }
@@ -1319,7 +1327,7 @@ impl StatusView {
                     return;
                 }
                 if event.keystroke.key == "escape" {
-                    if glance::unfold_digest(None) {
+                    if glance::unfold_digest(None, cx) {
                         window.refresh();
                         return;
                     }

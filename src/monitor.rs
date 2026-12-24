@@ -639,8 +639,10 @@ impl Scheduler {
     /// A check that didn't fetch is in: what the sweep holds back for it.
     fn look_ended(&mut self, repo: &Path, group: &str, now: Instant) {
         if self.local_first.remove(repo) {
-            // Its quick look done, the fetch the sweep holds it for.
-            if self.sweep.contains(repo) && !self.followers.contains(repo) {
+            // Its quick look done, the fetch the sweep holds it for, unless
+            // that is in by now from another worktree.
+            let shares = self.followers.contains(repo) || self.after_fetch.contains(repo);
+            if self.sweep.contains(repo) && !shares {
                 self.debouncer.request_next(repo, Need::Fetch, now);
             }
             self.report_local_done();
@@ -1307,7 +1309,7 @@ impl Scheduler {
 
 /// Reads the config file for a reload. A missing file (mid-save, or
 /// deleted) is not reported: re-creating it here would fight the editor.
-fn read_config(file: &Path) -> Option<Result<Config, String>> {
+pub fn read_config(file: &Path) -> Option<Result<Config, String>> {
     if !file.exists() {
         return None;
     }

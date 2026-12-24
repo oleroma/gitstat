@@ -365,7 +365,9 @@ pub fn pick(pick: Pick, cx: &mut App) {
         Pick::Copy(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
         Pick::CopyWork(since) => {
             let text = ui.state.read(cx).fleet.markdown(since);
-            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            if !text.is_empty() {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+            }
         }
         Pick::SetAside(id, aside) => {
             let _ = ui.input.unbounded_send(Input::SetAside(id, aside));
