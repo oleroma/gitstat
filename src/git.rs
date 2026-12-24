@@ -49,6 +49,9 @@ pub struct RepoStatus {
     /// A GitHub repo with no clone here, listed after the cloned ones: no
     /// local state, and `path` is `github::remote_path`.
     pub remote_only: bool,
+    /// Found, but not looked at yet: neither synced nor unsynced, and only
+    /// `name` and `path` mean anything.
+    pub waiting: bool,
     /// The newest commit on any branch, local or remote, Unix seconds.
     pub last_commit: i64,
     /// When HEAD last moved (commit, checkout, pull, rebase), from its
@@ -127,6 +130,9 @@ impl RepoStatus {
     pub fn label(&self) -> String {
         if self.remote_only {
             return "on GitHub only".to_string();
+        }
+        if self.waiting {
+            return "checking…".to_string();
         }
         self.state().label()
     }

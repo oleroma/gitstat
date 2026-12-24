@@ -36,7 +36,7 @@ use crate::git::RepoStatus;
 use crate::graph::{self, Class, PrColors, PrState, Seg};
 use crate::history::{self, Ref, Stat};
 use crate::motion::{self, Rolling, Spring};
-use crate::repo_graph::{More, RepoGraph};
+use crate::repo_graph::{Load, More, Places, RepoGraph, next_load};
 use crate::state::AppState;
 use crate::view::Palette;
 use gpui::{
@@ -126,6 +126,8 @@ fn on_float_tip(cx: &App) -> bool {
 fn on_float_tip(_: &App) -> bool {
     false
 }
+/// Histories read from GitHub at once.
+const MAX_REMOTE: usize = 4;
 /// How long a failed page of older history waits before it is asked again.
 const MORE_RETRY: Duration = Duration::from_secs(10);
 
@@ -140,6 +142,8 @@ struct Slot {
     checks: Option<u64>,
     /// A reload is queued or running.
     loading: bool,
+    /// The last reload failed, so the graph is older than `checks` says.
+    failed: bool,
     loading_more: bool,
     /// When a page of older history last failed: the next waits a while.
     more_failed: Option<Instant>,
@@ -342,13 +346,6 @@ pub struct Hover {
     pub card: bool,
 }
 
-/// What a queued load reads.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Load {
-    Reload,
-    More,
-}
-
 /// What a load read.
 enum Loaded {
     Graph(Option<Box<RepoGraph>>),
@@ -358,11 +355,13 @@ enum Loaded {
 pub struct Timelines {
     state: Entity<AppState>,
     slots: HashMap<PathBuf, Slot>,
-    /// Loads waiting for one of the `git::MAX_PARALLEL` places, so a
-    /// panel of many repos doesn't tie up every background thread, nor a
-    /// Shift+wheel paging them all at once.
+    /// Loads waiting for one of the free places, so a panel of many repos
+    /// doesn't tie up every background thread, nor a Shift+wheel paging
+    /// them all at once.
     queue: VecDeque<(PathBuf, Load)>,
-    running: usize,
+    free: Places,
+    /// Each repo's place in the panel: the queue goes by it.
+    order: HashMap<PathBuf, usize>,
     /// Only ever grows, so a load for a slot since dropped and made again
     /// can't pass for the new slot's.
     generation: u64,
@@ -602,7 +601,11 @@ impl Timelines {
             state: state.clone(),
             slots: HashMap::new(),
             queue: VecDeque::new(),
-            running: 0,
+            free: Places {
+                local: crate::git::MAX_PARALLEL,
+                remote: MAX_REMOTE,
+            },
+            order: HashMap::new(),
             generation: 0,
             hover: None,
             grown: Vec::new(),
@@ -788,9 +791,35 @@ impl Timelines {
         if !s.folded(crate::config::Section::GithubOnly) {
             wanted.extend(s.remote_statuses.iter().map(|s| s.path.clone()));
         }
+        self.order = wanted.iter().cloned().zip(0..).collect();
         for path in wanted {
             self.shown(&path, cx);
         }
+    }
+
+    /// Takes in the trees as the last run left them (snapshot.rs). A repo's
+    /// first check has its tree compared with the repo.
+    pub fn restore(&mut self, trees: Vec<(PathBuf, Arc<RepoGraph>)>) {
+        for (path, graph) in trees {
+            let slot = Slot {
+                graph: Some(graph),
+                checks: Some(0),
+                ..Default::default()
+            };
+            self.slots.insert(path, slot);
+        }
+    }
+
+    /// `path`'s tree for the snapshot: one from GitHub only while it is what
+    /// the last push left, as nothing compares it with GitHub later.
+    pub fn graph_to_save(&self, path: &Path, cx: &App) -> Option<Arc<RepoGraph>> {
+        let slot = self.slots.get(path)?;
+        let current = || {
+            let checks = self.state.read(cx).checks(path);
+            !slot.loading && !slot.failed && slot.checks == Some(checks)
+        };
+        let good = crate::github::remote_slug(path).is_none() || current();
+        slot.graph.clone().filter(|_| good)
     }
 
     /// `path`'s strip is on screen: loads it if it never was, or reloads it
@@ -798,8 +827,10 @@ impl Timelines {
     fn shown(&mut self, path: &Path, cx: &mut Context<Self>) {
         let checks = self.state.read(cx).checks(path);
         let slot = self.slots.entry(path.to_path_buf()).or_default();
+        // Its first check comes first, and leaves the refs it read.
+        let unchecked = checks == 0 && crate::github::remote_slug(path).is_none();
         // A load under way finishes first; its redraw comes back here.
-        if slot.loading || slot.checks == Some(checks) {
+        if slot.loading || unchecked || slot.checks == Some(checks) {
             return;
         }
         slot.checks = Some(checks);
@@ -824,8 +855,8 @@ impl Timelines {
 
     /// Starts queued loads while there is room.
     fn start_loads(&mut self, cx: &mut Context<Self>) {
-        while self.running < crate::git::MAX_PARALLEL {
-            let Some((path, load)) = self.queue.pop_front() else {
+        while let Some(at) = next_load(&self.queue, &self.order, self.free) {
+            let Some((path, load)) = self.queue.remove(at) else {
                 return;
             };
             let Some(slot) = self.slots.get_mut(&path) else {
@@ -834,18 +865,18 @@ impl Timelines {
             let generation = slot.generation;
             let prev = slot.graph.clone();
             let repo = path.clone();
+            let remote = crate::github::remote_slug(&repo).is_some();
             let task = match (load, prev) {
                 // A GitHub repo with no clone: its history comes from GitHub,
                 // all of it at once.
-                (Load::Reload, _) if crate::github::remote_slug(&repo).is_some() => cx
-                    .background_spawn(async move {
-                        let slug = crate::github::remote_slug(&repo).unwrap_or_default();
-                        let h = crate::github::remote_history(slug)?;
-                        let web = format!("https://github.com/{slug}");
-                        Ok(Loaded::Graph(Some(Box::new(RepoGraph::from_remote(
-                            h, web,
-                        )))))
-                    }),
+                (Load::Reload, _) if remote => cx.background_spawn(async move {
+                    let slug = crate::github::remote_slug(&repo).unwrap_or_default();
+                    let h = crate::github::remote_history(slug)?;
+                    let web = format!("https://github.com/{slug}");
+                    Ok(Loaded::Graph(Some(Box::new(RepoGraph::from_remote(
+                        h, web,
+                    )))))
+                }),
                 (Load::Reload, prev) => cx.background_spawn(async move {
                     RepoGraph::load(&repo, prev.as_deref(), history::PAGE_SIZE)
                         .map(|g| Loaded::Graph(g.map(Box::new)))
@@ -858,11 +889,11 @@ impl Timelines {
                     continue;
                 }
             };
-            self.running += 1;
+            *self.places(remote) -= 1;
             cx.spawn(async move |this, cx| {
                 let result = task.await;
                 this.update(cx, |this, cx| {
-                    this.running -= 1;
+                    *this.places(remote) += 1;
                     this.start_loads(cx);
                 })
                 .ok();
@@ -874,6 +905,13 @@ impl Timelines {
                 });
             })
             .detach();
+        }
+    }
+
+    fn places(&mut self, remote: bool) -> &mut usize {
+        match remote {
+            true => &mut self.free.remote,
+            false => &mut self.free.local,
         }
     }
 
@@ -924,6 +962,7 @@ impl Timelines {
         match result {
             Ok(Loaded::Graph(Some(g))) => {
                 slot.loading = false;
+                slot.failed = false;
                 // Rows shift under a reload; the view keeps its commit.
                 let at = slot.scroll / STEP;
                 // A first load starts at the newest commits.
@@ -955,6 +994,7 @@ impl Timelines {
             }
             Ok(Loaded::Graph(None)) => {
                 slot.loading = false;
+                slot.failed = false;
                 slot.error = None;
             }
             // The last frame's paint has let go of the graph, so this
@@ -977,6 +1017,7 @@ impl Timelines {
                 if slot.loading_more && !slot.loading {
                     slot.more_failed = Some(Instant::now());
                 }
+                slot.failed |= slot.loading;
                 slot.loading = false;
                 slot.loading_more = false;
             }

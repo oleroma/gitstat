@@ -235,7 +235,8 @@ impl Tray {
         if snap.has_result && snap.statuses.is_empty() {
             set_text(&self.no_repos, "No repos found");
         }
-        if !same_repos && snap.has_result {
+        // Before the first check, the ones known from the last run.
+        if !same_repos && (snap.has_result || !snap.statuses.is_empty()) {
             for (item, _, _) in self.repos.drain(..) {
                 let _ = self.menu.remove(&item);
             }

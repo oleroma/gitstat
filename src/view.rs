@@ -467,7 +467,7 @@ pub(crate) fn remember_place(window: &Window, cx: &mut App) {
 type DiskWork = Box<dyn FnOnce() + Send>;
 
 /// Does `work` in its turn, off the UI thread.
-fn on_disk(work: impl FnOnce() + Send + 'static) {
+pub(crate) fn on_disk(work: impl FnOnce() + Send + 'static) {
     static WORK: std::sync::OnceLock<std::sync::mpsc::Sender<DiskWork>> =
         std::sync::OnceLock::new();
     let queue = WORK.get_or_init(|| {
@@ -1084,7 +1084,7 @@ fn repo_color(s: &RepoStatus, state: &AppState, p: &Palette) -> Hsla {
 }
 
 pub(crate) fn status_color(s: &RepoStatus, p: &Palette) -> Hsla {
-    if s.remote_only {
+    if s.remote_only || s.waiting {
         p.muted
     } else if s.error.is_some() || s.is_diverged() || s.behind > 0 {
         p.red
@@ -1170,12 +1170,10 @@ fn titles(state: &AppState, p: &Palette) -> (SharedString, Hsla, String) {
         unsynced,
     )
     .into();
-    let headline_color = if problem.is_some() || unsynced > 0 {
-        p.red
-    } else if state.has_result {
-        p.green
-    } else {
-        p.muted
+    let headline_color = match (&problem, state.has_result) {
+        (None, false) => p.muted,
+        (None, true) if unsynced == 0 => p.green,
+        _ => p.red,
     };
     let roots = state.config.roots();
     let mut subline = roots
@@ -1333,7 +1331,7 @@ pub(crate) fn title_bar_rgb(dark: bool) -> u32 {
 }
 
 /// Repos synced, with local work, and needing a look.
-pub(crate) fn tone_counts(statuses: &[RepoStatus]) -> [usize; 3] {
+pub(crate) fn tone_counts<'a>(statuses: impl IntoIterator<Item = &'a RepoStatus>) -> [usize; 3] {
     let mut counts = [0usize; 3];
     for s in statuses {
         let i = match crate::icon::FolderState::of(s).tone() {

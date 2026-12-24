@@ -5,9 +5,11 @@ use crate::graph::{Context, Layout, PrColors};
 use crate::history::{self, Commit, PageError, Stash, Tips};
 use crate::repo_info::{self, Before, Info};
 use crate::repo_refs::{self, RefRead};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+pub mod saved;
 
 // Only the Windows UI reads some fields; Linux builds this for its tests.
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -61,6 +63,42 @@ pub struct Band {
     pub bottom: usize,
     /// The line runs on past the loaded rows.
     pub open: bool,
+}
+
+/// What a queued load reads.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Load {
+    Reload,
+    More,
+}
+
+/// How many more loads may start: histories from GitHub are slow, and never
+/// take the places of the ones on disk.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Places {
+    pub local: usize,
+    pub remote: usize,
+}
+
+/// Which load of `queue` starts next: a page someone scrolls to, else from
+/// the top of the panel (each repo's place in `order`) down, GitHub's last.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn next_load(
+    queue: &VecDeque<(PathBuf, Load)>,
+    order: &HashMap<PathBuf, usize>,
+    free: Places,
+) -> Option<usize> {
+    let rank = |(at, (path, load)): (usize, &(PathBuf, Load))| {
+        let remote = crate::github::remote_slug(path).is_some();
+        let room = if remote { free.remote } else { free.local };
+        let place = match load {
+            Load::More => 0,
+            Load::Reload => 1 + order.get(path).copied().unwrap_or(order.len()),
+        };
+        (room > 0).then_some(((remote, place), at))
+    };
+    let first = queue.iter().enumerate().filter_map(rank).min();
+    first.map(|(_, at)| at)
 }
 
 /// What `more` found.
@@ -452,6 +490,33 @@ fn find_head(commits: &[Commit], ctx: &Context, from: usize) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loads_go_from_the_top_of_the_panel_down() {
+        let order: HashMap<PathBuf, usize> =
+            [("a".into(), 0), ("b".into(), 1), ("c".into(), 2)].into();
+        let remote = crate::github::remote_path("o/r");
+        let mut queue = VecDeque::from([
+            (remote.clone(), Load::Reload),
+            ("new".into(), Load::Reload),
+            ("c".into(), Load::Reload),
+            ("a".into(), Load::Reload),
+            ("b".into(), Load::More),
+        ]);
+        let free = |local, remote| Places { local, remote };
+        let mut went = Vec::new();
+        while let Some(at) = next_load(&queue, &order, free(1, 1)) {
+            went.extend(queue.remove(at).map(|(path, _)| path));
+        }
+        let panel = ["b", "a", "c", "new"].map(PathBuf::from);
+        assert_eq!(went[..4], panel);
+        assert_eq!(went[4], remote);
+        // Neither kind waits for the other's places.
+        queue.extend([(remote, Load::Reload), ("a".into(), Load::Reload)]);
+        assert_eq!(next_load(&queue, &order, free(0, 1)), Some(0));
+        assert_eq!(next_load(&queue, &order, free(1, 0)), Some(1));
+        assert_eq!(next_load(&queue, &order, free(0, 0)), None);
+    }
 
     #[test]
     fn remote_graph_marks_merged_and_hanging_branches() {

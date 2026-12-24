@@ -22,6 +22,9 @@ use std::rc::Rc;
 
 /// Inputs handled per UI update; the rest wait for the next pass.
 const MAX_BATCH: usize = 512;
+/// The state is kept for the next start this long after it changed, with all
+/// that changes meanwhile.
+const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
 
 const FOLDER_ICONS_CONSENT: &str = "\
 Show each repo's status as its folder icon in Explorer?
@@ -49,6 +52,10 @@ struct Shared {
     fleet: crate::fleet::Worker,
     /// The panel or the window is open.
     looking: bool,
+    /// Where the state is kept for the next start (snapshot.rs).
+    snapshot_file: PathBuf,
+    /// It is going to be, within `SAVE_EVERY`.
+    saving: bool,
     /// The panel's order of repos, as last sent to the monitors.
     order: Vec<PathBuf>,
     /// The "couldn't save config.json" notice was shown this session.
@@ -170,6 +177,16 @@ pub fn run(config_file: PathBuf, self_test: Option<PathBuf>) {
             s
         });
 
+        // Testing itself, it leaves the running gitstat's files alone.
+        let data = self_test
+            .as_ref()
+            .map_or_else(config::data_dir, |out| out.join("data"));
+        let snapshot_file = data.join(crate::snapshot::FILE);
+        let last = {
+            let (file, config) = (snapshot_file.clone(), cfg.clone());
+            std::thread::spawn(move || crate::snapshot::read(&file, &config))
+        };
+
         let tray = match Tray::new() {
             Ok(tray) => tray,
             Err(e) => {
@@ -194,15 +211,18 @@ pub fn run(config_file: PathBuf, self_test: Option<PathBuf>) {
         });
 
         let fleet_tx = tx.clone();
-        // Testing itself, it leaves the running gitstat's files alone.
-        let data = self_test
-            .as_ref()
-            .map_or_else(config::data_dir, |out| out.join("data"));
         let fleet = crate::fleet::Worker::start(data, move |fleet, ready| {
             let _ = fleet_tx.unbounded_send(Input::Fleet(fleet, ready));
         });
 
-        let timelines = cx.new(|cx| crate::timeline::Timelines::new(&state, cx));
+        // The last run's state, before anything draws or a check reports.
+        let last = last.join().ok().flatten();
+        let trees = last.map(|last| state.update(cx, |s, _| s.restore(last)));
+        let timelines = cx.new(|cx| {
+            let mut t = crate::timeline::Timelines::new(&state, cx);
+            t.restore(trees.unwrap_or_default());
+            t
+        });
         let marks = cx.new(|cx| crate::repo_marks::RepoMarks::new(&state, cx));
         cx.set_global(Ui {
             state: state.clone(),
@@ -226,12 +246,15 @@ pub fn run(config_file: PathBuf, self_test: Option<PathBuf>) {
             github,
             fleet,
             looking: false,
+            snapshot_file,
+            saving: false,
             order: Vec::new(),
             save_notice_shown: false,
             consent_pending: false,
             update_error_shown: false,
         });
         apply_config(&Config::default(), cfg, cx);
+        sync_pr_colors(cx);
         update_outputs(false, cx);
 
         match self_test {
@@ -342,7 +365,12 @@ fn handle_batch(batch: Vec<Input>, cx: &mut App) -> bool {
                             .iter()
                             .map(|r| (r.path.clone(), r.name.clone()))
                             .collect();
-                        crate::notify::pr_changes(&s.config.notify, &names, &s.prs, &report.prs)
+                        crate::notify::pr_changes(
+                            &s.config.notify,
+                            &names,
+                            &s.polled_prs(),
+                            &report.prs,
+                        )
                     };
                     notify(&lines, cx);
                     cx.global::<Shared>().fleet.github(report.clone());
@@ -350,7 +378,7 @@ fn handle_batch(batch: Vec<Input>, cx: &mut App) -> bool {
                     // floating view.
                     let opened: Vec<String> = {
                         let s = state.read(cx);
-                        crate::state::new_pr_repos(&s.prs, &report.prs)
+                        crate::state::new_pr_repos(&s.polled_prs(), &report.prs)
                             .iter()
                             .filter_map(|p| s.statuses.iter().find(|st| &st.path == p))
                             .map(AppState::listed_name)
@@ -486,6 +514,7 @@ fn handle_batch(batch: Vec<Input>, cx: &mut App) -> bool {
             shared.order = order.clone();
             shared.send_monitors(Command::Order(order));
         }
+        save_later(cx);
     }
     // An icon.svg change alone changes nothing on screen.
     if changed || icons_stale {
@@ -538,7 +567,7 @@ fn on_update(slot: usize, update: Update, cx: &mut App) -> (bool, bool) {
         Update::Status(status, fetched) => {
             let (line, changes, events) = {
                 let s = state.read(cx);
-                let old = s.statuses.iter().find(|o| o.path == status.path);
+                let old = s.known(&status.path);
                 let events = crate::state::float_events(old, &status);
                 (
                     crate::notify::behind(&s.config.notify, old, &status),
@@ -571,14 +600,15 @@ fn on_update(slot: usize, update: Update, cx: &mut App) -> (bool, bool) {
                 notify(&[line], cx);
             }
             let (path, before) = (status.path.clone(), {
-                let s = state.read(cx);
-                let old = s.statuses.iter().find(|o| o.path == status.path);
+                let old = state.read(cx).known(&status.path);
                 old.map(|o| o.tips.clone())
             });
             let changed = state.update(cx, |s, _| {
                 s.in_flight.remove(&status.path);
                 s.checked(&status.path);
-                s.merge_status(status)
+                // The first check is news to the others even when it finds
+                // what the last run left.
+                s.merge_status(status) || before.is_none()
             });
             if changed {
                 let s = state.read(cx);
@@ -644,7 +674,7 @@ fn update_outputs(sync_icons: bool, cx: &mut App) {
         if sync_icons && s.fetched() && !s.config_held {
             let config = &s.config;
             shared.icons.sync(
-                s.statuses.clone(),
+                s.checked_statuses().cloned().collect(),
                 config.folder_icons,
                 config.folder_icon_mode,
             );
@@ -831,6 +861,7 @@ fn on_action(action: TrayAction, cx: &mut App) -> bool {
 
 fn quit(cx: &mut App) {
     crate::view::remember_open_place(cx);
+    save_state(cx);
     crate::view::flush_disk();
     let shared = cx.global::<Shared>();
     shared.send_monitors(Command::Shutdown);
@@ -998,7 +1029,7 @@ fn apply_config(old: &Config, new: Config, cx: &mut App) {
     let icons_changed = new.folder_icons != old.folder_icons
         || (new.folder_icons && new.folder_icon_mode != old.folder_icon_mode);
     let sync_icons = icons_changed && (s.fetched() || !new.folder_icons) && !s.config_held;
-    let statuses = s.statuses.clone();
+    let statuses = s.checked_statuses().cloned().collect();
     let shared = cx.global::<Shared>();
     if sync_icons {
         shared
@@ -1028,11 +1059,47 @@ fn apply_config(old: &Config, new: Config, cx: &mut App) {
         sync_pr_colors(cx);
     }
     if !new.github_prs && !new.github_repos {
-        state.update(cx, |s, _| s.github_problem = None);
+        state.update(cx, |s, _| {
+            s.github_problem = None;
+            s.github_old = false;
+        });
     }
     send_audience(cx);
     // A folder added to or removed from `more_paths`.
     sync_monitors(cx);
+}
+
+/// Keeps the state for the next start, soon.
+fn save_later(cx: &mut App) {
+    if std::mem::replace(&mut cx.global_mut::<Shared>().saving, true) {
+        return;
+    }
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(SAVE_EVERY).await;
+        cx.update(|cx| {
+            // Not on a flip's time.
+            crate::flip::when_still(cx, |cx| {
+                cx.global_mut::<Shared>().saving = false;
+                save_state(cx);
+            })
+        })
+        .ok();
+    })
+    .detach();
+}
+
+/// Keeps the state for the next start; written off the UI thread.
+fn save_state(cx: &mut App) {
+    let ui = cx.global::<Ui>();
+    let (state, timelines) = (ui.state.read(cx), ui.timelines.read(cx));
+    let Some(snapshot) = state.snapshot(|path| timelines.graph_to_save(path, cx)) else {
+        return;
+    };
+    let roots = state.config.roots();
+    let file = cx.global::<Shared>().snapshot_file.clone();
+    view::on_disk(move || {
+        crate::snapshot::write(&file, roots, snapshot);
+    });
 }
 
 /// Hands each listed repo's PRs, merged and closed ones too, to its graph

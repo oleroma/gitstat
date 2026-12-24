@@ -32,9 +32,9 @@ pub struct Line {
     /// `target`'s commit time, Unix seconds. `None` when it isn't a commit.
     pub time: Option<i64>,
     /// What a symbolic ref such as `origin/HEAD` points at.
-    symref: String,
+    pub(crate) symref: String,
     /// The branch's upstream, as a full refname.
-    upstream: String,
+    pub(crate) upstream: String,
 }
 
 /// A repo's refs and HEAD at one moment.
@@ -51,7 +51,7 @@ pub struct RefRead {
     #[cfg(any(windows, test))]
     pub branches: Vec<Branch>,
     /// An object is missing, so only names and ids could be read.
-    partial: bool,
+    pub(crate) partial: bool,
 }
 
 impl RefRead {
@@ -173,7 +173,7 @@ fn find<'a>(lines: &'a [Line], name: &str) -> Option<&'a Line> {
 }
 
 /// The branches and tags, each by the commit it leads to.
-fn graph_refs(lines: &[Line]) -> Refs {
+pub(crate) fn graph_refs(lines: &[Line]) -> Refs {
     let mut refs = Refs::default();
     for line in lines {
         if let Some(r) = as_ref(&line.name) {

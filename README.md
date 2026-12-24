@@ -486,6 +486,19 @@ and deleted branches.
 Worktrees of one repo share a fetch. When gitstat starts, what each repo's own
 files say shows first, with *checking…* beside it until the fetches are in.
 
+**At startup** the last run's state shows at once: every repo with its status,
+its tree and its pull requests, and the GitHub repos not cloned here. The icon
+and the badge say *checking…* until every repo has been looked at, each repo is
+replaced as its own check comes in, and what changed while gitstat was off
+sends no notifications. A tree whose branches haven't moved is kept rather than
+read again. The state is saved at most once a minute while things change, and
+on quit, in `%LOCALAPPDATA%\gitstat\snapshot.jsonl`. It holds the newest 300
+commits' messages of each repo and the pull requests' titles, 8 MB at most (the
+repos lowest in the panel then go without their trees), and leaves out hidden
+repos and what is turned off in the settings. Without the file, or with other
+folders in the config, the repos found are listed as *checking…* until their
+check is in.
+
 If the watch fails, the panel's footer says *Polling* and gitstat checks every
 repo once a minute until it can watch again. Untick **Watch for changes** (or
 set `"watch": false`) to check on the interval only, as before v0.3.
@@ -755,6 +768,8 @@ folder-icon tests. They also run on Linux, where only `--once` is available.
   ([notify](https://crates.io/crates/notify)), the fetch sweep, up to six
   fetches at a time, and four to eight checks that don't fetch beside them. `src/watch.rs` decides which events matter and debounces
   them.
+- `src/snapshot.rs` keeps the last state on disk for the next start, with each
+  tree as `src/repo_graph/saved.rs` takes it apart and puts it together again.
 - `src/app.rs` is the GPUI app: startup, and one loop that handles tray,
   monitor and badge input in batches. It wakes only on input.
 - `src/view.rs`, `src/panel.rs` and `src/overlay.rs` are the status window,

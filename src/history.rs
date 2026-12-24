@@ -15,6 +15,7 @@
 
 use crate::git;
 use crate::repo_refs::RefRead;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
@@ -35,7 +36,7 @@ const LOG_FORMAT: &str = "--format=%H%x1f%P%x1f%an%x1f%ae%x1f%at%x1f\
 pub use gitstat_core::commits::{Commit, Ref, Refs};
 use gitstat_core::who::{Who, first_session};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Stash {
     pub id: String,
     /// The commit the stash was made on.

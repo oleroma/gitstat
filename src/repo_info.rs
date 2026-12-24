@@ -5,6 +5,7 @@
 use crate::git;
 use crate::history::{Commit, Ref};
 use crate::repo_refs::{self, RefRead};
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -12,7 +13,7 @@ use std::path::{Path, PathBuf};
 /// but the header's ahead/behind counts stay exact.
 const MAX_MARKED: usize = 5000;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Checkout {
     Branch(String),
     /// A detached HEAD, by short hash.
@@ -21,7 +22,7 @@ pub enum Checkout {
     Unborn(String),
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Worktree {
     pub path: PathBuf,
     pub head: Option<String>,
@@ -32,7 +33,7 @@ pub struct Worktree {
     pub prunable: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Merge {
     pub id: String,
     pub time: i64,
@@ -78,8 +79,8 @@ pub fn worktree_tips(worktrees: &[Worktree], head: Option<&str>) -> Vec<String> 
 pub struct Setup {
     pub worktrees: Vec<Worktree>,
     /// The files `worktrees` was read from (see [`worktree_files`]).
-    files: Option<Vec<String>>,
-    config: Option<crate::repo_config::Stamp>,
+    pub(crate) files: Option<Vec<String>>,
+    pub(crate) config: Option<crate::repo_config::Stamp>,
 }
 
 /// Asks git about the worktrees only when one came, went, switched branch,

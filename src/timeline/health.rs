@@ -328,6 +328,8 @@ fn sync(status: &RepoStatus, g: Option<&RepoGraph>, p: &Palette, colors: &Colors
     let label = status.label();
     let tone = if status.error.is_some() {
         colors.removed
+    } else if status.waiting {
+        p.muted
     } else if status.is_synced() {
         colors.pr_open
     } else {

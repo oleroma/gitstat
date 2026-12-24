@@ -47,6 +47,8 @@ mod scene;
 #[cfg(any(windows, test))]
 mod self_update;
 #[cfg(any(windows, test))]
+mod snapshot;
+#[cfg(any(windows, test))]
 mod state;
 #[cfg(any(windows, test))]
 mod watch;

@@ -312,7 +312,7 @@ impl Render for OverlayView {
         let health = cfg
             .float
             .health
-            .then(|| (view::tone_counts(&state.statuses), state.sweeping));
+            .then(|| (view::tone_counts(state.checked_statuses()), state.sweeping));
         let mut rows = Vec::new();
         let mut tips = Vec::new();
         let mut names = Vec::new();
