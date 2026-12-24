@@ -941,7 +941,7 @@ impl Timelines {
                     self.seek_end(a, true, cx);
                 }
             }
-            Ok(Loaded::Page(More::Reload)) => self.reload(path, cx),
+            Ok(Loaded::Page(More::Reload)) => self.reload(path.clone(), cx),
             // A repo with a graph keeps it, and its status label: a page
             // of older history that failed (or a reload) is no reason to
             // call the whole history unreadable.
