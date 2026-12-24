@@ -253,7 +253,9 @@ fn checkouts(common: &Path) -> Vec<Checkout> {
     let trees = std::fs::read_dir(common.join("worktrees"));
     let trees = trees.into_iter().flatten().flatten().filter_map(|e| {
         let link = std::fs::read_to_string(e.path().join("gitdir")).ok()?;
-        let folder = Path::new(link.trim()).parent().map(Path::to_path_buf);
+        // Built anew from its parts: git writes `/`, which Explorer doesn't take.
+        let folder = Path::new(link.trim()).parent();
+        let folder = folder.map(|f| f.components().collect::<PathBuf>());
         read(&e.path(), folder.filter(|f| f.is_absolute()))
     });
     main.flatten().into_iter().chain(trees).collect()
@@ -888,8 +890,15 @@ mod tests {
         let all = checkouts(&repo.join(".git"));
         let names: Vec<&str> = all.iter().map(|c| c.branch.as_str()).collect();
         assert_eq!(names, ["main", "claude/x"]);
-        assert_eq!(all[0].folder.as_deref(), Some(repo.as_path()));
-        assert_eq!(all[1].folder.as_deref(), Some(tree.as_path()));
+        // Git may write the long name of a folder Windows gave by a short one.
+        let real = |p: &Path| p.canonicalize().unwrap();
+        let folders: Vec<&Path> = all.iter().filter_map(|c| c.folder.as_deref()).collect();
+        assert_eq!(
+            folders.iter().map(|f| real(f)).collect::<Vec<_>>(),
+            [real(&repo), real(&tree)]
+        );
+        #[cfg(windows)]
+        assert!(!folders[1].to_str().unwrap().contains('/'));
         assert!(all.iter().all(|c| c.sign > 0));
         for d in [repo, tree] {
             let _ = std::fs::remove_dir_all(d);
