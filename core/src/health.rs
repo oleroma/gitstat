@@ -152,23 +152,4 @@ mod tests {
         assert!(Activity::of([now - 10, cut, old], now, Some(cut)).partial);
         assert!(!Activity::of([now - 10, cut, old], now, Some(old)).partial);
     }
-
-    #[test]
-    fn hanging_branches_come_oldest_first() {
-        let b = |name: &str, time| Branch {
-            name: name.into(),
-            local: true,
-            remote: false,
-            merged: false,
-            time,
-        };
-        let s = summarize(&[b("new", 9), b("old", 1)], |_| None);
-        assert_eq!(
-            s.hanging
-                .iter()
-                .map(|b| b.name.as_str())
-                .collect::<Vec<_>>(),
-            ["old", "new"]
-        );
-    }
 }

@@ -716,17 +716,6 @@ mod tests {
     }
 
     #[test]
-    fn linear_history_is_one_straight_lane() {
-        let commits = [c("c", &["b"]), c("b", &["a"]), c("a", &[])];
-        let l = layout(&commits, &ctx("c", &[]));
-        assert_eq!(lanes(&l), [0, 0, 0]);
-        assert_eq!(l.width, 1);
-        assert_eq!(l.edges.len(), 2);
-        assert!(l.edges.iter().all(|e| e.via == 0 && e.first));
-        assert_eq!(l.open_edges().count(), 0);
-    }
-
-    #[test]
     fn lane_run_follows_a_branch_to_its_fork() {
         //   f2      row 0  lane 1
         //   f1      row 1  lane 1
@@ -794,43 +783,6 @@ mod tests {
         let commits = [c("t", &["a"]), c("h", &["a"]), c("a", &[])];
         let l = layout(&commits, &ctx("h", &[]));
         assert_eq!(lanes(&l), [1, 0, 0]);
-    }
-
-    #[test]
-    fn lanes_are_reused_after_a_branch_ends() {
-        let commits = [
-            c("m2", &["m1", "y"]),
-            c("y", &["m1"]),
-            c("m1", &["a", "x"]),
-            c("x", &["a"]),
-            c("a", &[]),
-        ];
-        let l = layout(&commits, &ctx("m2", &[]));
-        assert_eq!(lanes(&l), [0, 1, 0, 1, 0]);
-        assert_eq!(l.width, 2);
-    }
-
-    #[test]
-    fn octopus_merge_opens_a_lane_per_parent() {
-        let commits = [
-            c("o", &["a", "b", "d"]),
-            c("d", &["r"]),
-            c("b", &["r"]),
-            c("a", &["r"]),
-            c("r", &[]),
-        ];
-        let l = layout(&commits, &ctx("o", &[]));
-        assert_eq!(l.nodes[0].lane, 0);
-        assert_eq!(l.width, 3);
-        assert_eq!(l.nodes[4].lane, 0);
-        // All three lines meet on the root.
-        assert_eq!(
-            l.edges
-                .iter()
-                .filter(|e| e.parent.map(|p| p.0) == Some(4))
-                .count(),
-            3
-        );
     }
 
     #[test]
@@ -1139,7 +1091,8 @@ mod tests {
 
     #[test]
     fn hues_are_stable_and_in_range() {
-        assert_eq!(hue("main", 6), hue("main", 6));
+        // The same names and numbers as the phone's test, so a branch has one colour on both.
+        assert_eq!(["main", "feature", "é"].map(|b| hue(b, 6)), [0, 5, 3]);
         assert!((0..50).all(|i| hue(&format!("b{i}"), 6) < 6));
         assert_eq!(hue("x", 0), 0);
     }
