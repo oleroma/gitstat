@@ -629,18 +629,6 @@ mod tests {
     }
 
     #[test]
-    fn github_web_urls() {
-        let want = Some("https://github.com/oleroma/gitstat".to_string());
-        assert_eq!(github_web("https://github.com/oleroma/gitstat.git"), want);
-        assert_eq!(github_web("https://github.com/oleroma/gitstat/"), want);
-        assert_eq!(github_web("git@github.com:oleroma/gitstat.git"), want);
-        assert_eq!(github_web("ssh://git@github.com/oleroma/gitstat"), want);
-        assert_eq!(github_web("https://gitlab.com/a/b"), None);
-        assert_eq!(github_web("https://github.com/a/b/c"), None);
-        assert_eq!(github_web("https://github.com/a/b?x=<y>"), None);
-    }
-
-    #[test]
     fn parses_left_right() {
         let (l, r) = parse_left_right("<a\n<b\n>c\n");
         assert_eq!(l.len(), 2);

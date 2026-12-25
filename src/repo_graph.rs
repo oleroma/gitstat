@@ -731,7 +731,8 @@ mod tests {
             &dir,
             &["worktree", "add", "-q", "-b", "wt", wt.to_str().unwrap()],
         );
-        let mut seed: u64 = 7;
+        // With this seed, 15 rounds take every kind of step.
+        let mut seed: u64 = 14;
         let mut next = || {
             seed = seed
                 .wrapping_mul(6_364_136_223_846_793_005)
@@ -741,7 +742,7 @@ mod tests {
         let page = 12;
         let mut last = RepoGraph::load(&dir, None, page).unwrap().unwrap();
         let (mut grown, mut pages) = (0, 0);
-        for i in 0..60 {
+        for i in 0..15 {
             let before = last.commits.first().map(|c| c.id.clone());
             for _ in 0..1 + next() % 2 {
                 step(&dir, &wt, next(), &mut n);

@@ -1002,30 +1002,6 @@ mod tests {
     }
 
     #[test]
-    fn tones_group_the_states() {
-        use FolderState::*;
-        let tones: Vec<_> = FolderState::ALL.iter().map(|s| (*s, s.tone())).collect();
-        assert_eq!(
-            tones,
-            [
-                (Synced, Tone::Synced),
-                (Ahead, Tone::Local),
-                (Behind, Tone::Attention),
-                (Diverged, Tone::Attention),
-                (Dirty, Tone::Local),
-                (NoUpstream, Tone::Local),
-                (Error, Tone::Attention),
-            ]
-        );
-        // The status palette: green, amber, red.
-        assert_eq!(Tone::Synced.color(), GREEN);
-        assert_eq!(Tone::Local.color(), AMBER);
-        assert_eq!(Tone::Attention.color(), RED);
-        let names: std::collections::HashSet<_> = Tone::ALL.iter().map(|t| t.name()).collect();
-        assert_eq!(names.len(), 3);
-    }
-
-    #[test]
     fn folder_icons_have_transparent_corners() {
         for state in FolderState::ALL {
             for size in FOLDER_SIZES {

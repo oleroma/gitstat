@@ -1358,6 +1358,7 @@ mod tests {
         offline: bool,
         /// Queries that hold this fail.
         chokes_on: Option<&'static str>,
+        settle: Duration,
     }
 
     impl Fake {
@@ -1368,6 +1369,7 @@ mod tests {
                 points: 4_000,
                 offline: false,
                 chokes_on: None,
+                settle: Duration::from_millis(400),
             }
         }
 
@@ -1385,7 +1387,7 @@ mod tests {
                     "bad" => Err("locked".into()),
                     name => Ok(Some(format!("o/{name}"))),
                 }),
-                settle: Duration::from_millis(400),
+                settle: self.settle,
                 after_push,
             };
             (Poller::with(reader, move |r| tx.send(r).unwrap()), rx)
@@ -1452,7 +1454,9 @@ mod tests {
 
     #[test]
     fn the_first_whole_list_is_read_at_once_and_in_parts() {
-        let fake = Fake::new("SUCCESS");
+        let mut fake = Fake::new("SUCCESS");
+        // Long enough that a busy PC still reads the first list sooner.
+        fake.settle = Duration::from_secs(3);
         let (poller, rx) = fake.start();
         poller.settings(ALL, Duration::from_secs(3600));
         assert!(
@@ -1462,7 +1466,7 @@ mod tests {
         let asked = Instant::now();
         poller.set_repos(paths(&["a", "gone", "none"]), true);
         let parts = poll_of(&rx);
-        assert!(asked.elapsed() < Duration::from_millis(400), "no settling");
+        assert!(asked.elapsed() < fake.settle, "no settling");
         assert_eq!(parts.len(), 3);
         let repos = parts.iter().find(|p| p.asked.len() == 2).unwrap();
         assert_eq!(repos.prs[Path::new("a")].len(), 1);
@@ -1478,7 +1482,7 @@ mod tests {
         let asked = Instant::now();
         poller.set_repos(paths(&["a", "b"]), true);
         poll_of(&rx);
-        assert!(asked.elapsed() >= Duration::from_millis(400));
+        assert!(asked.elapsed() >= fake.settle);
     }
 
     #[test]

@@ -7,7 +7,7 @@ use super::column::Glance;
 use crate::clash::Sure;
 use crate::flight::Pair;
 use crate::git::RepoStatus;
-use crate::github::{Checks, Mergeable, Pr, PrState, Review};
+use crate::github::{Checks, Mergeable, Pr, PrState, Review, unix_time};
 use crate::history;
 use crate::motion::Rolling;
 use crate::repo_graph::RepoGraph;
@@ -432,34 +432,5 @@ fn sync(status: &RepoStatus, g: Option<&RepoGraph>, p: &Palette, colors: &Colors
 /// How long ago an ISO 8601 UTC time (`2026-12-02T10:00:00Z`) was, as
 /// `history::ago` says it; "?" when it doesn't read.
 fn ago_iso(now: i64, iso: &str) -> String {
-    iso_secs(iso).map_or_else(|| "?".to_string(), |t| history::ago(now, t))
-}
-
-/// Unix seconds of an ISO 8601 UTC time, `2026-12-02T10:00:00Z`.
-fn iso_secs(iso: &str) -> Option<i64> {
-    let n = |r: std::ops::Range<usize>| iso.get(r)?.parse::<i64>().ok();
-    let (y, m, d) = (n(0..4)?, n(5..7)?, n(8..10)?);
-    let (hh, mm, ss) = (n(11..13)?, n(14..16)?, n(17..19)?);
-    // Days from 1970-01-01 to the date (Howard Hinnant's days_from_civil).
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let mp = (m + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe - 719_468;
-    Some(days * 86_400 + hh * 3_600 + mm * 60 + ss)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn iso_times_read() {
-        assert_eq!(iso_secs("1970-01-01T00:00:00Z"), Some(0));
-        assert_eq!(iso_secs("2026-12-02T10:00:00Z"), Some(1_796_205_600));
-        assert_eq!(iso_secs("2024-02-29T12:30:15Z"), Some(1_709_209_815));
-        assert_eq!(iso_secs("nonsense"), None);
-    }
+    unix_time(iso).map_or_else(|| "?".to_string(), |t| history::ago(now, t))
 }
