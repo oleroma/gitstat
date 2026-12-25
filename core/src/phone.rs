@@ -50,7 +50,7 @@ pub fn layout_json(input: &str) -> Result<String, String> {
                 email: String::new(),
                 time: 0,
                 subject: String::new(),
-                message: String::new(),
+                ..Default::default()
             })
         })
         .collect::<Result<Vec<_>, &str>>()?;

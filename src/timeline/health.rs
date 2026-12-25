@@ -4,9 +4,12 @@
 
 use super::Colors;
 use super::column::Glance;
+use crate::clash::Sure;
+use crate::flight::Pair;
 use crate::git::RepoStatus;
 use crate::github::{Checks, Mergeable, Pr, PrState, Review};
 use crate::history;
+use crate::motion::Rolling;
 use crate::repo_graph::RepoGraph;
 use crate::view::Palette;
 use gpui::{AnyElement, Hsla, IntoElement, ParentElement, Styled, div, prelude::*, px};
@@ -17,6 +20,8 @@ use gitstat_core::health::DAYS;
 const CHART: f32 = 44.0;
 /// Merged pull requests listed under the open ones.
 const MERGED: usize = 5;
+/// Files named of a clash.
+const CLASH_FILES: usize = 6;
 
 /// The health view of `status`'s repo, as tall as its body, scrolling
 /// down on its own.
@@ -24,9 +29,10 @@ pub(super) fn view(
     index: usize,
     status: &RepoStatus,
     g: Option<&RepoGraph>,
-    prs: &[Pr],
+    (prs, clashes): (&[Pr], &[Pair]),
     p: &Palette,
     colors: &Colors,
+    scroll: Rolling,
 ) -> gpui::Stateful<gpui::Div> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -35,7 +41,18 @@ pub(super) fn view(
         .id(("column-health", index))
         .absolute()
         .inset_0()
-        .overflow_y_scroll()
+        // Scrolled by `scroll`, not by GPUI: it glides.
+        .overflow_y_hidden()
+        .track_scroll(&scroll.scroll)
+        .on_scroll_wheel(move |e, window, cx| {
+            // Sideways it turns the table, as over the commits.
+            let d = e.delta.pixel_delta(window.line_height());
+            if e.modifiers.shift || d.x.abs() > d.y.abs() {
+                return;
+            }
+            cx.stop_propagation();
+            scroll.turned_list(e, window);
+        })
         .bg(p.surface)
         .text_xs()
         .text_color(p.text)
@@ -45,6 +62,14 @@ pub(super) fn view(
         .flex_col()
         .gap(px(14.));
     out = out.child(pull_requests(index, prs, p, colors, now));
+    if !clashes.is_empty() {
+        let pairs = div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .children(clashes.iter().map(|pair| clash(pair, p)));
+        out = out.child(section("Branches that clash", pairs.into_any_element(), p));
+    }
     if let Some(g) = g {
         out = out.child(section(
             "Branches",
@@ -69,6 +94,37 @@ fn section(title: &'static str, body: AnyElement, p: &Palette) -> AnyElement {
                 .child(title.to_uppercase()),
         )
         .child(body)
+        .into_any_element()
+}
+
+/// Two branches that touch the same files, and which: amber when merging
+/// them conflicts.
+fn clash(pair: &Pair, p: &Palette) -> AnyElement {
+    let clash = pair.clash;
+    let color = match clash.sure {
+        Sure::Conflicts => p.amber,
+        Sure::Clean | Sure::SameFiles => p.text,
+    };
+    let named = clash.files.iter().take(CLASH_FILES);
+    let mut files: Vec<&str> = named.map(String::as_str).collect();
+    let more = format!("and {} more", clash.files.len() - files.len());
+    if clash.files.len() > files.len() {
+        files.push(&more);
+    }
+    div()
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .truncate()
+                .text_color(color)
+                .child(format!("{} ⇄ {}", pair.branch, clash.with)),
+        )
+        .children(
+            files
+                .into_iter()
+                .map(|f| div().truncate().text_color(p.muted).child(f.to_string())),
+        )
         .into_any_element()
 }
 
@@ -160,7 +216,8 @@ fn pr_card(index: usize, i: usize, pr: &Pr, p: &Palette, colors: &Colors, now: i
         })
         .bg(p.bg)
         .cursor_pointer()
-        .hover(|d| d.bg(p.hover))
+        // Inside its border.
+        .child(crate::motion::lit(p.wash(5.0), true))
         .on_click(move |_, _, cx| cx.open_url(&url))
         .child(
             div()
@@ -276,6 +333,8 @@ fn sync(status: &RepoStatus, g: Option<&RepoGraph>, p: &Palette, colors: &Colors
     let label = status.label();
     let tone = if status.error.is_some() {
         colors.removed
+    } else if status.waiting {
+        p.muted
     } else if status.is_synced() {
         colors.pr_open
     } else {

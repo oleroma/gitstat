@@ -433,6 +433,9 @@ fn save_over_keeps_an_unreloaded_hand_edit() {
     let mut change = base.clone();
     change.watch = !change.watch;
     assert!(change.save_over(&file, &base).is_err());
+    // The app takes the edit in first, and its own change goes on top.
+    assert_eq!(Config::edited(&file, &base), Some(edit.clone()));
+    assert_eq!(Config::edited(&file, &edit), None);
     assert_eq!(Config::load_or_create(&file).unwrap(), edit);
     // Once the edit is the base, saves go through, and are remembered.
     let mut change = edit.clone();

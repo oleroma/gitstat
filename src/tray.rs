@@ -95,6 +95,8 @@ pub enum TrayAction {
     OpenSettings,
     /// A pick from a repo's right-click menu.
     RepoMenu(crate::repo_menu::RepoAction, crate::repo_menu::Target),
+    /// A pick from another right-click menu: a row's in flight, or the day's.
+    Pick(crate::repo_menu::Pick),
     Quit,
 }
 
@@ -233,7 +235,8 @@ impl Tray {
         if snap.has_result && snap.statuses.is_empty() {
             set_text(&self.no_repos, "No repos found");
         }
-        if !same_repos && snap.has_result {
+        // Before the first check, the ones known from the last run.
+        if !same_repos && (snap.has_result || !snap.statuses.is_empty()) {
             for (item, _, _) in self.repos.drain(..) {
                 let _ = self.menu.remove(&item);
             }
@@ -402,6 +405,12 @@ impl Tray {
     pub fn hide(&self) {
         let _ = self.icon.set_visible(false);
     }
+}
+
+/// Whether how the repos stand is known: not "all current" by the last run
+/// or by what is on disk alone, until each was fetched once.
+pub fn known(state: &crate::state::AppState) -> bool {
+    state.has_result && (!state.provisional || state.unsynced() > 0)
 }
 
 pub fn summary(snap: &TraySnapshot, unsynced: usize) -> String {

@@ -1,6 +1,10 @@
 //! The settings window's building blocks: groups, rows, switches, sliders and buttons.
 
 use super::*;
+use crate::motion::{Glow, HOVER_IN, Spring, Washes};
+use gpui::{ElementId, HitboxBehavior};
+use std::cell::RefCell;
+use std::rc::Rc;
 
 pub(super) fn config_banner(e: &str, p: &Palette) -> AnyElement {
     div()
@@ -133,15 +137,14 @@ pub(super) fn toggle_row(
     action: TrayAction,
     p: &Palette,
 ) -> AnyElement {
-    let hover = p.hover.opacity(0.5);
     row_base()
         .id(id)
+        .child(motion::lit(p.wash(0.0).faint(0.5), enabled))
         .child(row_text(title, desc, p))
         .child(switch(on, p))
         .when(!enabled, |r| r.opacity(0.45))
         .when(enabled, |r| {
             r.cursor_pointer()
-                .hover(|s| s.bg(hover))
                 .on_click(move |_, _, cx| send(action.clone(), cx))
         })
         .into_any_element()
@@ -149,6 +152,10 @@ pub(super) fn toggle_row(
 
 /// The slider the mouse has hold of, by its id; 0 for none.
 pub(super) static SLIDING: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Nearer its place than this on a slider's run, the knob is there: under
+/// a px of it.
+const SHARE_EPS: f32 = 0.002;
 
 /// A slider from `min` to `max` in whole `step`s. A press on it, and a
 /// drag from there, send what `action` makes of the value under the mouse.
@@ -171,8 +178,29 @@ pub(super) fn slider(
     let span = (max - min).max(f32::EPSILON);
     let share = ((value - min) / span).clamp(0.0, 1.0);
     gpui::canvas(
-        |_, _, _| (),
-        move |bounds, _, window, _| {
+        |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+        move |bounds, hitbox, window, _| {
+            // The knob glides to the step the mouse is at, and grows a
+            // little under it.
+            let over = enabled && window.is_window_hovered() && hitbox.is_hovered(window);
+            let state = ElementId::from(("slider", id as usize));
+            let now = motion::now();
+            let (share, moving, glow) = window.with_global_id(state, |state, window| {
+                window.with_element_state(state, |was: Option<(Spring, _)>, _| {
+                    let (mut place, glow): (Spring, Rc<RefCell<Glow>>) =
+                        was.unwrap_or_else(|| (Spring::at_rest(share), Rc::default()));
+                    place.go(share, HOVER_IN, SHARE_EPS, now);
+                    let (at, moving) = place.shown(now, SHARE_EPS);
+                    ((at, moving, glow.clone()), (place, glow))
+                })
+            });
+            let (hover, _, growing) = glow.borrow_mut().drawn(over, Washes::Live, now);
+            if moving || growing {
+                window.request_animation_frame();
+            }
+            if enabled {
+                motion::react(&hitbox, over, &glow, window);
+            }
             let (h, d) = (px(4.), px(12.));
             let top = bounds.origin.y + (bounds.size.height - h) / 2.;
             let run = bounds.size.width - d;
@@ -181,19 +209,15 @@ pub(super) fn slider(
             };
             window.paint_quad(line(bounds.origin.x, bounds.size.width, track));
             window.paint_quad(line(bounds.origin.x, run * share + d / 2., filled));
-            window.paint_quad(
-                gpui::fill(
-                    Bounds::new(
-                        point(
-                            bounds.origin.x + run * share,
-                            bounds.origin.y + (bounds.size.height - d) / 2.,
-                        ),
-                        size(d, d),
-                    ),
-                    knob,
-                )
-                .corner_radii(d / 2.),
-            );
+            let at = Bounds::new(
+                point(
+                    bounds.origin.x + run * share,
+                    bounds.origin.y + (bounds.size.height - d) / 2.,
+                ),
+                size(d, d),
+            )
+            .dilate(px(hover));
+            window.paint_quad(gpui::fill(at, knob).corner_radii(at.size.width / 2.));
             if !enabled {
                 return;
             }
@@ -237,24 +261,32 @@ pub(super) fn slider(
     .into_any_element()
 }
 
-pub(super) fn switch(on: bool, p: &Palette) -> Div {
-    div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .w(px(40.))
-        .h(px(20.))
-        .px(px(3.))
-        .rounded_full()
-        .border_1()
-        .when(on, |d| d.justify_end().bg(p.button).border_color(p.button))
-        .when(!on, |d| d.justify_start().border_color(p.muted))
-        .child(
-            div()
-                .size(px(12.))
-                .rounded_full()
-                .bg(if on { p.button_text } else { p.muted }),
-        )
+/// A switch, whose knob glides across as it turns on or off.
+pub(super) fn switch(on: bool, p: &Palette) -> impl IntoElement + use<> {
+    /// How far the knob goes.
+    const RUN: f32 = 20.0;
+    let (button, knob, muted) = (p.button, p.button_text, p.muted);
+    motion::follow("switch", on, move |on| {
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .w(px(40.))
+            .h(px(20.))
+            .px(px(3.))
+            .rounded_full()
+            .border_1()
+            .border_color(lerp_color(muted, button, on))
+            .when(on > 0.0, |d| d.bg(button.opacity(on)))
+            .child(
+                div()
+                    .ml(px(RUN * on))
+                    .size(px(12.))
+                    .rounded_full()
+                    .bg(lerp_color(muted, knob, on)),
+            )
+            .into_any_element()
+    })
 }
 
 pub(super) fn radio_row(
@@ -265,15 +297,16 @@ pub(super) fn radio_row(
     action: TrayAction,
     p: &Palette,
 ) -> AnyElement {
-    let hover = p.hover.opacity(0.5);
+    let (button, muted) = (p.button, p.muted);
     div()
         .id(id)
+        .child(motion::lit(p.wash(0.0).faint(0.5), !on))
         .flex()
         .items_center()
         .gap_3()
         .px_4()
         .py(px(10.))
-        .child(
+        .child(motion::follow("dot", on, move |on| {
             div()
                 .flex()
                 .flex_none()
@@ -282,15 +315,15 @@ pub(super) fn radio_row(
                 .size(px(18.))
                 .rounded_full()
                 .border_2()
-                .border_color(if on { p.button } else { p.muted })
-                .when(on, |d| {
-                    d.child(div().size(px(8.)).rounded_full().bg(p.button))
-                }),
-        )
+                .border_color(lerp_color(muted, button, on))
+                .when(on > 0.0, |d| {
+                    d.child(div().size(px(8. * on)).rounded_full().bg(button))
+                })
+                .into_any_element()
+        }))
         .child(row_text(title, desc, p))
         .when(!on, |r| {
             r.cursor_pointer()
-                .hover(|s| s.bg(hover))
                 .on_click(move |_, _, cx| send(action.clone(), cx))
         })
         .into_any_element()
@@ -303,8 +336,10 @@ pub(super) fn segmented(
     enabled: bool,
     p: &Palette,
 ) -> AnyElement {
-    let (hover, text) = (p.hover, p.text);
+    let (text, muted, on_text, button) = (p.text, p.muted, p.button_text, p.button);
+    let mark = Mark::default();
     div()
+        .relative()
         .flex()
         .flex_none()
         .p(px(2.))
@@ -314,6 +349,9 @@ pub(super) fn segmented(
         .border_color(p.border)
         .bg(p.bg)
         .when(!enabled, |d| d.opacity(0.45))
+        .child(mark.clone().glide(id, move |at, window| {
+            window.paint_quad(gpui::fill(at, button).corner_radii(px(4.)));
+        }))
         .children(
             options
                 .into_iter()
@@ -325,11 +363,12 @@ pub(super) fn segmented(
                         .py_1()
                         .rounded(px(4.))
                         .text_xs()
-                        .when(on, |b| b.bg(p.button).text_color(p.button_text))
-                        .when(!on, |b| b.text_color(p.muted))
+                        .child(motion::lit(p.wash(4.0), enabled && !on))
+                        .when(on, |b| b.child(mark.here()).text_color(on_text))
+                        .when(!on, |b| b.text_color(muted))
                         .when(enabled && !on, |b| {
                             b.cursor_pointer()
-                                .hover(|s| s.bg(hover).text_color(text))
+                                .hover(|s| s.text_color(text))
                                 .on_click(move |_, _, cx| send(action.clone(), cx))
                         })
                         .child(label)
@@ -363,7 +402,6 @@ pub(super) fn step_button(
     action: Option<TrayAction>,
     p: &Palette,
 ) -> AnyElement {
-    let hover = p.hover;
     div()
         .id(id)
         .flex()
@@ -374,11 +412,12 @@ pub(super) fn step_button(
         .border_1()
         .border_color(p.border)
         .bg(p.bg)
+        // Inside its border.
+        .child(motion::lit(p.wash(5.0), action.is_some()))
         .child(glyph)
         .map(|b| match action {
             Some(action) => b
                 .cursor_pointer()
-                .hover(|s| s.bg(hover))
                 .on_click(move |_, _, cx| send(action.clone(), cx)),
             None => b.opacity(0.35),
         })
@@ -390,7 +429,6 @@ pub(super) fn text_button(
     label: &'static str,
     p: &Palette,
 ) -> gpui::Stateful<Div> {
-    let hover = p.hover;
     div()
         .id(id)
         .flex_none()
@@ -402,7 +440,8 @@ pub(super) fn text_button(
         .bg(p.bg)
         .text_xs()
         .cursor_pointer()
-        .hover(|s| s.bg(hover))
+        // Inside its border.
+        .child(motion::lit(p.wash(5.0), true))
         .child(label)
 }
 

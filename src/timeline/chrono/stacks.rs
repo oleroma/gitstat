@@ -22,7 +22,7 @@ impl Timelines {
 
     /// Lays the table out in time, or back in rows: the top bar's button.
     pub fn toggle_table(&mut self, cx: &mut Context<Self>) {
-        let now = Instant::now();
+        let now = crate::motion::now();
         let from = self.table_chrono.linear(now);
         let open = !self.table_chrono.open;
         self.table_chrono = Chrono {
@@ -90,7 +90,7 @@ impl Timelines {
         if !self.table_chrono.open {
             return false;
         }
-        let now = Instant::now();
+        let now = crate::motion::now();
         self.maxed = None;
         self.table_parked = true;
         self.table_chrono = Chrono {
@@ -117,7 +117,7 @@ impl Timelines {
         if !std::mem::take(&mut self.table_parked) {
             return;
         }
-        let now = Instant::now();
+        let now = crate::motion::now();
         // The first time, its ruler is still to be set.
         if self.table_ruler.anchor == 0.0 {
             self.fit_table();
@@ -241,7 +241,7 @@ impl Timelines {
     ) {
         let focus = self.top_of(path, level, start);
         if let Some((_, id, _)) = &focus {
-            self.chrono_focus = Some((id.clone(), Instant::now()));
+            self.chrono_focus = Some((id.clone(), crate::motion::now()));
         }
         self.toggle_stack_at(a, level, start, focus, cx);
     }
@@ -253,7 +253,7 @@ impl Timelines {
         if self.layout(a).is_none() {
             return false;
         }
-        let (s, _) = self.scale_on(a, Instant::now());
+        let (s, _) = self.scale_on(a, crate::motion::now());
         let Some(slots) = s.slots else {
             return false;
         };
@@ -342,7 +342,7 @@ impl Timelines {
         start: f64,
         cx: &mut Context<Self>,
     ) {
-        let (s, _) = self.scale_on(a, Instant::now());
+        let (s, _) = self.scale_on(a, crate::motion::now());
         let Some(slots) = s.slots else {
             return;
         };
@@ -383,7 +383,7 @@ impl Timelines {
         width: f32,
         cx: &mut Context<Self>,
     ) {
-        let now = Instant::now();
+        let now = crate::motion::now();
         let Some(g) = self.slots.get(path).and_then(|s| s.graph.clone()) else {
             return;
         };
@@ -497,7 +497,7 @@ impl Timelines {
         if inner(level).is_none() {
             return;
         }
-        let now = Instant::now();
+        let now = crate::motion::now();
         let (shown, _) = self.scale_on(a, now);
         let Some(old) = shown.slots.clone() else {
             return;
@@ -613,7 +613,7 @@ impl Timelines {
     /// The row of stacks (the panel's slot) at `back` slots from the newest
     /// end of axis `a`'s ruler, side by side.
     pub(in crate::timeline) fn stack_back(&self, a: Axis, back: f64) -> Option<SlotRow> {
-        let (s, _) = self.scale_on(a, Instant::now());
+        let (s, _) = self.scale_on(a, crate::motion::now());
         let slots = s.slots.as_ref()?;
         slots.row_at(back.round() as f32).copied()
     }
@@ -713,7 +713,7 @@ impl Timelines {
 
     /// The table's row of stacks at window y `y`, side by side.
     pub(in crate::timeline) fn stack_at(&self, y: f32) -> Option<SlotRow> {
-        let (s, _) = self.scale_on(Axis::Table, Instant::now());
+        let (s, _) = self.scale_on(Axis::Table, crate::motion::now());
         let back = (y - self.table_at - TABLE_HEAD - s.slot / 2.0) as f64 + s.pan;
         self.stack_back(Axis::Table, back / s.slot as f64)
     }
@@ -723,7 +723,7 @@ impl Timelines {
     /// The deepest open slot whose shade on the panel's ruler covers
     /// `x`, from the ruler's left: its head there closes it.
     pub(in crate::timeline) fn band_at(&self, x: f32, depth: Option<u8>) -> Option<SlotRow> {
-        let (s, _) = self.scale_on(Axis::Panel, Instant::now());
+        let (s, _) = self.scale_on(Axis::Panel, crate::motion::now());
         let slots = s.slots.as_deref()?;
         let (strip, half) = (self.chrono_width, SLOT / 2.0);
         slots
@@ -776,8 +776,8 @@ impl Timelines {
             return;
         }
         let x = self.table_x(f32::from(y)).clamp(0.0, len);
-        let (s, _) = self.scale_on(Axis::Table, Instant::now());
-        self.table_pivot = Some((s.time(len, x), Instant::now()));
+        let (s, _) = self.scale_on(Axis::Table, crate::motion::now());
+        self.table_pivot = Some((s.time(len, x), crate::motion::now()));
         self.zoom(Axis::Table, notches, x, len, cx);
     }
 
@@ -801,7 +801,7 @@ impl Timelines {
     pub fn table_home(&mut self, cx: &mut Context<Self>) {
         let (lo, hi) = self.pan_bounds(Axis::Table);
         let r = &mut self.table_ruler;
-        r.glide_from(Instant::now(), MORPH);
+        r.glide_from(crate::motion::now(), MORPH);
         r.pan = 0.0f64.clamp(lo, hi);
         self.unhover();
         cx.notify();
@@ -821,7 +821,7 @@ impl Timelines {
         }
         let lane = lane as u8;
         // A closed row's pill, as the ruler draws it: over its slot.
-        let (s, _) = self.scale_on(Axis::Panel, Instant::now());
+        let (s, _) = self.scale_on(Axis::Panel, crate::motion::now());
         let slots = s.slots.as_deref()?;
         let (strip, half) = (self.chrono_width, s.slot / 2.0);
         let near = s.rows_near(slots, strip, x - s.slot, x + s.slot);
@@ -860,7 +860,7 @@ impl Timelines {
         row: SlotRow,
         cx: &mut Context<Self>,
     ) {
-        let (s, _) = self.scale_on(a, Instant::now());
+        let (s, _) = self.scale_on(a, crate::motion::now());
         let Some(slots) = s.slots else {
             return;
         };
@@ -889,7 +889,7 @@ impl Timelines {
     /// from the ruler's left and window y `y`: on its bar, or its name at
     /// its head. A click there closes it.
     pub(in crate::timeline) fn table_band_at(&self, x: f32, y: f32) -> Option<SlotRow> {
-        let (s, _) = self.scale_on(Axis::Table, Instant::now());
+        let (s, _) = self.scale_on(Axis::Table, crate::motion::now());
         let slots = s.slots.as_deref()?;
         let (len, half) = (self.table_len, s.slot / 2.0);
         let y = y - self.table_at;

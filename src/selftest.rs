@@ -20,8 +20,17 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+static RUNNING: AtomicBool = AtomicBool::new(false);
+
+/// Whether this gitstat is testing itself: what only the test reads is
+/// worked out only then.
+pub fn running() -> bool {
+    RUNNING.load(Ordering::Relaxed)
+}
+
 /// Runs the test, then quits the app.
 pub fn start(out: PathBuf, cx: &mut App) {
+    RUNNING.store(true, Ordering::Relaxed);
     cx.spawn(async move |cx| {
         let mut report = String::new();
         // The mouse, off the views while they are compared px for px (a
@@ -177,7 +186,7 @@ async fn wait_for_repos(
         let ready = cx
             .update(|cx| {
                 cx.try_global::<Ui>()
-                    .is_some_and(|ui| ui.state.read(cx).has_result)
+                    .is_some_and(|ui| ui.state.read(cx).fetched())
             })
             .map_err(gone)?;
         if ready {

@@ -36,6 +36,11 @@ impl Rect {
         Self::new(left, top, left + w, top + h)
     }
 
+    /// The same, `d` further down.
+    pub const fn down(&self, d: i32) -> Self {
+        Self::new(self.left, self.top + d, self.right, self.bottom + d)
+    }
+
     /// Grown by `d` on every side.
     pub const fn outset(&self, d: i32) -> Self {
         Self::new(self.left - d, self.top - d, self.right + d, self.bottom + d)

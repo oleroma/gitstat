@@ -341,7 +341,7 @@ pub(super) fn tooltip_text(s: &AppState, (text, muted): (Hsla, Hsla)) -> Lines {
         &crate::tray::TraySnapshot {
             statuses: &s.statuses,
             checking: s.sweeping,
-            has_result: s.has_result,
+            has_result: crate::tray::known(s),
             problem: problem.as_deref(),
             incomplete: s.capped.is_some(),
         },

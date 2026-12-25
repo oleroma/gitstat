@@ -42,7 +42,7 @@ const PIVOT_HOLD: Duration = Duration::from_millis(900);
 /// How long the mark of the time a zoom keeps put stays on the ruler.
 pub const PIVOT: Duration = Duration::from_millis(700);
 /// How long a row takes to open into its chronology, or close.
-const MORPH: Duration = Duration::from_millis(340);
+pub(super) const MORPH: Duration = Duration::from_millis(340);
 /// A wheel step's zoom glides over this long.
 const ZOOM_GLIDE: Duration = Duration::from_millis(160);
 /// One wheel notch zooms by this much.
@@ -102,7 +102,7 @@ impl Chrono {
         Self {
             open: false,
             from: 0.0,
-            start: Instant::now(),
+            start: crate::motion::now(),
             over: MORPH,
         }
     }
@@ -339,9 +339,9 @@ pub(super) fn offset_at(time: f64) -> i64 {
     KEPT.with(|kept| {
         let mut kept = kept.borrow_mut();
         if kept.as_ref().is_none_or(|(at, _)| at.elapsed() > KEPT_FOR) {
-            *kept = Some((Instant::now(), HashMap::new()));
+            *kept = Some((crate::motion::now(), HashMap::new()));
         }
-        let (_, offsets) = kept.get_or_insert_with(|| (Instant::now(), HashMap::new()));
+        let (_, offsets) = kept.get_or_insert_with(|| (crate::motion::now(), HashMap::new()));
         *offsets
             .entry(quarter)
             .or_insert_with(|| zone_offset(quarter * QUARTER))

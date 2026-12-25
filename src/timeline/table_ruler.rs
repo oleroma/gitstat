@@ -17,7 +17,6 @@ use gpui::{
     StatefulInteractiveElement, Styled, Window, canvas, div, fill, point, px, size,
 };
 use std::sync::Arc;
-use std::time::Instant;
 
 /// Px between the ruler's fine ticks, at least.
 const TICK_GAP: f32 = 30.0;
@@ -305,7 +304,7 @@ impl Timelines {
         cx: &App,
     ) -> (f32, Option<AnyElement>) {
         let t = this.read(cx);
-        let now = Instant::now();
+        let now = crate::motion::now();
         let (e, turning) = t.table_shown(now);
         if e <= 0.0 {
             return (0.0, None);

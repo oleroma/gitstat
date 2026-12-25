@@ -6,9 +6,11 @@
 //! As in [`super::panel`], lengths are set in logical px and every edge
 //! is rounded once, from the window's corner.
 
+use super::day;
 use super::panel::{BUTTON, SMALL, TINY, line_height};
 pub use super::px;
 use crate::layout::Rect;
+use gitstat_core::day::BARS;
 
 /// The title bar's height, and each of its three buttons' width, logical
 /// px: Windows 11's own.
@@ -127,6 +129,12 @@ pub struct Spec {
     pub size: (i32, i32),
     /// The health row's three counts' widths, when it shows.
     pub health: Option<[i32; 3]>,
+    /// The width of the words beside the day's strip, when it shows, and how
+    /// far its room is open, 0 to 1.
+    pub day: Option<(i32, f32)>,
+    /// How tall what came in since you looked is under the top bar, logical
+    /// px: 0 while it doesn't show.
+    pub digest: f32,
     /// The refresh button's words' width.
     pub refresh: i32,
     pub cells: Vec<CellSpec>,
@@ -161,6 +169,7 @@ pub struct Header {
     pub subline: Rect,
     pub bar: Option<Rect>,
     pub counts: [Rect; 3],
+    pub day: Option<day::Place>,
     /// The button that lays the table out in time, the settings button,
     /// and the refresh button with its words' line box.
     pub chrono: Rect,
@@ -175,6 +184,7 @@ pub struct Layout {
     pub size: (i32, i32),
     pub caption: Caption,
     pub header: Header,
+    pub digest: Option<Rect>,
     /// The table's window on its cells.
     pub table: Rect,
     /// The time ruler at its left, while it shows.
@@ -254,7 +264,10 @@ pub fn layout(spec: &Spec) -> Layout {
             0.0
         };
     let top = CAPTION;
-    let header_h = PAD_Y + titles_h + PAD_Y + 1.0;
+    // The day's strip lies under the titles and the buttons, which stay
+    // where they are without it.
+    let day_h = spec.day.map_or(0.0, |(_, open)| day::room(open, s));
+    let header_h = PAD_Y + titles_h + day_h + PAD_Y + 1.0;
     // The refresh button: its words with room around them.
     let refresh_h = line_height(SMALL) + 8.0;
     let refresh_w = spec.refresh.max(0) + 2 * e(12.0);
@@ -325,6 +338,10 @@ pub fn layout(spec: &Spec) -> Layout {
         subline: line_box(top + PAD_Y + line_height(HEADLINE), TINY),
         bar,
         counts,
+        day: spec.day.map(|(words, _)| {
+            let at = e(top + PAD_Y + titles_h + day::OVER);
+            day::place(titles_left, w - e(PAD_X), at, words, BARS, s)
+        }),
         chrono,
         settings,
         refresh,
@@ -333,9 +350,12 @@ pub fn layout(spec: &Spec) -> Layout {
 
     // From the bottom up: the bottom bar, the pull requests, and the
     // table with what room is left.
-    let footer_h = spec.footer.max(0).min((h - header_bottom).max(0));
+    let digest_h = spec.digest.max(0.0);
+    let table_top = e(top + header_h + digest_h);
+    let digest = (digest_h > 0.0).then(|| Rect::new(0, header_bottom, w, table_top));
+    let footer_h = spec.footer.max(0).min((h - table_top).max(0));
     let footer = Rect::new(0, h - footer_h, w, h);
-    let room = (footer.top - header_bottom).max(0);
+    let room = (footer.top - table_top).max(0);
     let prs = spec.prs.map(|all| {
         let tall = all.max(0).min(e(PRS_MAX)).min(room);
         Rect::new(0, footer.top - tall, w, footer.top)
@@ -347,7 +367,7 @@ pub fn layout(spec: &Spec) -> Layout {
     } else {
         0
     };
-    let table = Rect::new(ruler_w, header_bottom, w, table_bottom.max(header_bottom));
+    let table = Rect::new(ruler_w, table_top, w, table_bottom.max(table_top));
     let ruler = (ruler_w > 0).then(|| Rect::new(0, table.top, ruler_w, table.bottom));
 
     let edges = cell_edges(&spec.cells, s);
@@ -378,6 +398,7 @@ pub fn layout(spec: &Spec) -> Layout {
         size: (w, h),
         caption,
         header,
+        digest,
         table,
         ruler,
         cells,
@@ -410,6 +431,8 @@ mod tests {
             scale,
             size: (e(1200.0), e(800.0)),
             health: Some([e(22.0), e(20.0), e(14.0)]),
+            day: None,
+            digest: 0.0,
             refresh: e(78.0),
             cells: vec![
                 CellSpec::Spine,
@@ -597,5 +620,30 @@ mod tests {
         let l = layout(&s);
         assert!(l.prs.is_none());
         assert_eq!(l.table.bottom, l.footer.top);
+    }
+
+    #[test]
+    fn the_day_and_the_digest_push_the_table_down_and_move_nothing_else() {
+        for scale in SCALES {
+            let plain = layout(&spec(scale));
+            let l = layout(&Spec {
+                day: Some((px(28.0, scale), 1.0)),
+                digest: 275.0,
+                ..spec(scale)
+            });
+            let (h, was) = (&l.header, &plain.header);
+            assert_eq!(
+                (h.refresh, h.bar, h.headline),
+                (was.refresh, was.bar, was.headline)
+            );
+            let day = h.day.unwrap();
+            assert!(inside(day.strip, h.rect) && inside(day.words, h.rect));
+            assert!(day.strip.top >= h.counts[0].bottom, "scale {scale}");
+            assert!(day.strip.bottom < h.line.top);
+            let digest = l.digest.unwrap();
+            assert_eq!(digest.top, h.rect.bottom);
+            assert_eq!(digest.bottom, l.table.top);
+            assert_eq!(l.footer, plain.footer);
+        }
     }
 }

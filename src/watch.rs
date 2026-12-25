@@ -7,14 +7,20 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-/// Trailing quiet window after a git-dir event (HEAD, index, refs).
-pub const QUIET_META: Duration = Duration::from_millis(250);
+/// Trailing quiet window after a git-dir event (HEAD, index, refs). A
+/// commit's own writes come closer together than this.
+pub const QUIET_META: Duration = Duration::from_millis(150);
 /// Trailing quiet window after a worktree event: editors and builds write in bursts.
 pub const QUIET_WORKTREE: Duration = Duration::from_secs(1);
 /// Continuous churn still gets a check this often.
 pub const MAX_WAIT: Duration = Duration::from_secs(5);
 /// Minimum time between the end of one check of a repo and the start of the next.
 pub const MIN_GAP: Duration = Duration::from_secs(2);
+/// After a git-dir event the gap is this many times the last check's length,
+/// so a stream of commits keeps git busy a quarter of the time at most, but
+/// no shorter than [`MIN_META_GAP`] and no longer than [`MIN_GAP`].
+const META_GAP_FACTOR: u32 = 3;
+pub const MIN_META_GAP: Duration = Duration::from_millis(250);
 /// A watcher overflow (rescan) checks every repo at most this often.
 pub const RESCAN_MIN_GAP: Duration = Duration::from_secs(10);
 /// While overflows keep coming (an `npm install`, a big checkout), the gap
@@ -290,6 +296,21 @@ impl Router {
         })
     }
 
+    /// Whether an event at `path` moved a ref, which every worktree of the
+    /// repo sees, and touched no worktree's own files.
+    pub fn moves_only_refs(&self, path: &Path) -> bool {
+        let p = key(path);
+        self.routes
+            .iter()
+            .filter_map(|r| under(&p, &r.common_dir))
+            .any(|rel| {
+                rel.eq_ignore_ascii_case("packed-refs")
+                    || ["refs/heads/", "refs/tags/", "refs/remotes/"]
+                        .iter()
+                        .any(|dir| starts_with_ci(rel, dir))
+            })
+    }
+
     /// Classifies a path inside some repo's git dir or common dir. Common-dir
     /// files (refs, config) belong to every repo sharing that dir; HEAD and
     /// index belong only to the repo whose git dir it is.
@@ -476,6 +497,14 @@ pub enum Need {
     Fetch,
 }
 
+/// How many more checks may start: ones that fetch wait on the network, so
+/// they have places of their own and never hold up the local ones.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Room {
+    pub local: usize,
+    pub fetch: usize,
+}
+
 #[derive(Default)]
 struct Slot {
     pending: Option<Need>,
@@ -483,9 +512,21 @@ struct Slot {
     first: Option<Instant>,
     /// End of the trailing quiet window.
     quiet_until: Option<Instant>,
+    /// The same after a git-dir event. It stands on its own, so a commit
+    /// doesn't wait for the files being written beside it.
+    meta_until: Option<Instant>,
     in_flight: Option<Need>,
+    /// When the running check started.
+    started: Option<Instant>,
+    /// How long the last local check took.
+    took: Option<Duration>,
     /// Something happened during the running check.
-    rerun: Option<Need>,
+    rerun: Option<Rerun>,
+    /// Something other than shared refs may have changed since the last
+    /// check, or since the running one started.
+    whole: bool,
+    /// The running check is a whole one.
+    running_whole: bool,
     last_end: Option<Instant>,
     /// Removed from the repo list while its check ran; dropped when it ends.
     orphan: bool,
@@ -497,17 +538,41 @@ struct Slot {
     straight: bool,
 }
 
+/// A check to run after the running one, and whether a git-dir event asked.
+#[derive(Clone, Copy)]
+struct Rerun {
+    need: Need,
+    meta: bool,
+}
+
 impl Slot {
+    fn rerun(&mut self, need: Need, meta: bool) {
+        let last = self.rerun.take();
+        self.rerun = Some(Rerun {
+            need: last.map_or(need, |r| r.need.max(need)),
+            meta: meta || last.is_some_and(|r| r.meta),
+        });
+    }
+
     fn ready_at(&self) -> Option<Instant> {
         self.pending?;
         if self.in_flight.is_some() {
             return None;
         }
-        let mut at = self.quiet_until?;
-        if let Some(end) = self.last_end.filter(|_| !self.straight) {
-            at = at.max(end + MIN_GAP);
-        }
-        Some(at)
+        let gap_end = self.last_end.filter(|_| !self.straight);
+        let work = self
+            .quiet_until
+            .map(|at| gap_end.map_or(at, |end| at.max(end + MIN_GAP)));
+        work.into_iter().chain(self.meta_ready_at()).min()
+    }
+
+    /// When a git-dir event's check may run.
+    fn meta_ready_at(&self) -> Option<Instant> {
+        let at = self.meta_until.filter(|_| self.in_flight.is_none())?;
+        let gap = self.took.map_or(MIN_GAP, |took| {
+            (took * META_GAP_FACTOR).clamp(MIN_META_GAP, MIN_GAP)
+        });
+        Some(self.last_end.map_or(at, |end| at.max(end + gap)))
     }
 }
 
@@ -542,23 +607,39 @@ impl Debouncer {
     }
 
     pub fn on_event(&mut self, repo: &Path, class: Class, now: Instant) {
-        let quiet = match class {
-            Class::GitMeta | Class::RemoteRefs => QUIET_META,
-            Class::Worktree => QUIET_WORKTREE,
+        self.event(repo, class, true, now);
+    }
+
+    /// Like [`Debouncer::on_event`], for a ref the repo shares with its
+    /// worktrees: on its own, it doesn't need the files looked at again.
+    pub fn on_ref_event(&mut self, repo: &Path, class: Class, now: Instant) {
+        self.event(repo, class, false, now);
+    }
+
+    fn event(&mut self, repo: &Path, class: Class, whole: bool, now: Instant) {
+        let meta = match class {
+            Class::GitMeta | Class::RemoteRefs => true,
+            Class::Worktree => false,
             Class::Ignore | Class::RepoSet | Class::Config | Class::RepoIcon => return,
         };
         // Remote refs count even during our own fetch: a `git push` from a
         // terminal writes them too, and a Local recheck can't loop (it
         // never writes refs).
         let slot = self.slots.entry(repo.to_path_buf()).or_default();
+        slot.whole |= whole;
         if slot.in_flight.is_some() {
-            slot.rerun = slot.rerun.max(Some(Need::Local));
+            slot.rerun(Need::Local, meta);
             return;
         }
         slot.pending = slot.pending.max(Some(Need::Local));
-        let first = *slot.first.get_or_insert(now);
-        let until = slot.quiet_until.map_or(now + quiet, |u| u.max(now + quiet));
-        slot.quiet_until = Some(until.min(first + MAX_WAIT));
+        let latest = *slot.first.get_or_insert(now) + MAX_WAIT;
+        let (until, quiet) = if meta {
+            (&mut slot.meta_until, QUIET_META)
+        } else {
+            (&mut slot.quiet_until, QUIET_WORKTREE)
+        };
+        let at = until.map_or(now + quiet, |u| u.max(now + quiet));
+        *until = Some(at.min(latest));
     }
 
     /// Sweep or manual refresh: due now, still after `MIN_GAP`. A running
@@ -568,10 +649,12 @@ impl Debouncer {
         let slot = self.slots.entry(repo.to_path_buf()).or_default();
         if let Some(running) = slot.in_flight {
             if need > running || slot.stale {
-                slot.rerun = slot.rerun.max(Some(need));
+                slot.whole = true;
+                slot.rerun(need, false);
             }
             return;
         }
+        slot.whole = true;
         slot.pending = slot.pending.max(Some(need));
         slot.first.get_or_insert(now);
         slot.quiet_until = Some(slot.quiet_until.map_or(now, |u| u.min(now)));
@@ -593,7 +676,8 @@ impl Debouncer {
     pub fn recheck(&mut self, repo: &Path, now: Instant) {
         let slot = self.slots.entry(repo.to_path_buf()).or_default();
         if slot.in_flight.is_some() {
-            slot.rerun = slot.rerun.max(Some(Need::Local));
+            slot.whole = true;
+            slot.rerun(Need::Local, false);
         } else {
             self.request(repo, Need::Local, now);
         }
@@ -629,6 +713,22 @@ impl Debouncer {
         std::mem::take(&mut self.rescanned)
     }
 
+    /// Whether `repo`'s check, just handed out by [`Debouncer::due`], must
+    /// look at its files: anything but a shared ref asked for it.
+    pub fn whole(&self, repo: &Path) -> bool {
+        self.slots.get(repo).is_none_or(|s| s.running_whole)
+    }
+
+    pub fn is_running(&self, repo: &Path) -> bool {
+        self.slots.get(repo).is_some_and(|s| s.in_flight.is_some())
+    }
+
+    /// The common dir `repo` shares with its worktrees, folded; its own path
+    /// before the routes are known.
+    pub fn group(&self, repo: &Path) -> String {
+        self.groups.get(repo).cloned().unwrap_or_else(|| key(repo))
+    }
+
     /// Sets which repos share a common dir.
     pub fn set_groups(&mut self, routes: &[RepoRoute]) {
         self.groups = routes
@@ -655,14 +755,11 @@ impl Debouncer {
                 .is_some_and(|g| fetching.contains(g.as_str()))
     }
 
-    /// Checks that are due, marked in flight. Never two fetches in one
-    /// common dir at once.
-    pub fn due(&mut self, now: Instant, free_slots: usize) -> Vec<(PathBuf, Need)> {
+    /// Checks that are due and there is room for, marked in flight. Never
+    /// two fetches in one common dir at once.
+    pub fn due(&mut self, now: Instant, mut room: Room) -> Vec<(PathBuf, Need)> {
         if self.rescan_at.is_some_and(|at| at <= now) {
             self.rescanned |= self.rescan(now);
-        }
-        if free_slots == 0 {
-            return Vec::new();
         }
         let mut fetching: HashSet<String> = self
             .fetching_groups()
@@ -683,38 +780,52 @@ impl Debouncer {
             let rank = self.order.get(path).copied().unwrap_or(usize::MAX);
             (slot.pending, rank, at, path)
         });
-        let mut picked: Vec<PathBuf> = Vec::new();
+        let mut picked: Vec<(PathBuf, Need)> = Vec::new();
         for (_, path, slot) in ready {
-            if picked.len() == free_slots {
-                break;
+            let wants_fetch = slot.pending == Some(Need::Fetch);
+            let fetch = wants_fetch
+                && room.fetch > 0
+                && self
+                    .groups
+                    .get(path)
+                    .is_none_or(|group| fetching.insert(group.clone()));
+            // A commit doesn't wait for the fetch its repo is queued for.
+            let local = !wants_fetch || slot.meta_ready_at().is_some_and(|at| at <= now);
+            if fetch {
+                room.fetch -= 1;
+                picked.push((path.clone(), Need::Fetch));
+            } else if local && room.local > 0 {
+                room.local -= 1;
+                picked.push((path.clone(), Need::Local));
             }
-            if slot.pending == Some(Need::Fetch)
-                && let Some(group) = self.groups.get(path)
-                && !fetching.insert(group.clone())
-            {
+        }
+        for (path, need) in &picked {
+            let Some(slot) = self.slots.get_mut(path) else {
                 continue;
+            };
+            slot.in_flight = Some(*need);
+            slot.started = Some(now);
+            slot.running_whole = std::mem::take(&mut slot.whole);
+            slot.meta_until = None;
+            slot.straight = false;
+            slot.first = None;
+            // A fetch still to come keeps its place.
+            if slot.pending == Some(*need) {
+                slot.pending = None;
+                slot.quiet_until = None;
             }
-            picked.push(path.clone());
         }
         picked
-            .into_iter()
-            .filter_map(|path| {
-                let slot = self.slots.get_mut(&path)?;
-                let need = slot.pending.take()?;
-                slot.in_flight = Some(need);
-                slot.straight = false;
-                slot.first = None;
-                slot.quiet_until = None;
-                Some((path, need))
-            })
-            .collect()
     }
 
     pub fn finished(&mut self, repo: &Path, now: Instant) {
         let Some(slot) = self.slots.get_mut(repo) else {
             return;
         };
-        slot.in_flight = None;
+        let ran = slot.in_flight.take();
+        if ran == Some(Need::Local) {
+            slot.took = slot.started.map(|at| now.saturating_duration_since(at));
+        }
         slot.stale = false;
         slot.last_end = Some(now);
         if slot.orphan {
@@ -722,9 +833,13 @@ impl Debouncer {
             return;
         }
         if let Some(rerun) = slot.rerun.take() {
-            slot.pending = slot.pending.max(Some(rerun));
+            slot.pending = slot.pending.max(Some(rerun.need));
             slot.first = Some(now);
-            slot.quiet_until = Some(now + QUIET_META);
+            if rerun.meta {
+                slot.meta_until = Some(now + QUIET_META);
+            } else {
+                slot.quiet_until = Some(now + QUIET_META);
+            }
         }
     }
 
@@ -769,14 +884,19 @@ impl Debouncer {
         };
     }
 
-    /// A held fetch has no deadline of its own: the end of the fetch it
-    /// waits for wakes the scheduler.
-    pub fn next_deadline(&self) -> Option<Instant> {
+    /// A held fetch, or a check there is no room for, has no deadline of its
+    /// own: the end of the check it waits for wakes the scheduler.
+    pub fn next_deadline(&self, room: Room) -> Option<Instant> {
         let fetching = self.fetching_groups();
         self.slots
             .iter()
-            .filter(|(path, slot)| !self.held(path, slot, &fetching))
-            .filter_map(|(_, slot)| slot.ready_at())
+            .filter_map(|(path, slot)| match slot.pending? {
+                Need::Fetch if room.fetch > 0 && !self.held(path, slot, &fetching) => {
+                    slot.ready_at()
+                }
+                Need::Fetch => slot.meta_ready_at().filter(|_| room.local > 0),
+                Need::Local => slot.ready_at().filter(|_| room.local > 0),
+            })
             .chain(self.rescan_at)
             .min()
     }

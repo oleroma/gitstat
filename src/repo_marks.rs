@@ -92,8 +92,15 @@ impl RepoMarks {
             let repo = path.to_path_buf();
             cx.spawn(async move |this, cx| {
                 let svg = task.await.ok().flatten();
-                this.update(cx, |this, cx| this.read_done(&repo, svg, cx))
-                    .ok();
+                // A changed icon has its pictures drawn anew: not while a
+                // flip carries them.
+                cx.update(|cx| {
+                    crate::flip::when_still(cx, move |cx| {
+                        this.update(cx, |this, cx| this.read_done(&repo, svg, cx))
+                            .ok();
+                    })
+                })
+                .ok();
             })
             .detach();
         }
@@ -138,18 +145,29 @@ impl RepoMarks {
                     return;
                 }
             };
-            this.update(cx, |this, cx| {
-                let Some(entry) = this.entries.get_mut(&repo) else {
-                    return;
-                };
-                if entry.generation != generation {
-                    return;
-                }
-                entry.drawing.remove(&key);
-                entry.images.insert(key, image);
-                cx.notify();
-            })
-            .ok();
+            let kept = this
+                .update(cx, |this, _| {
+                    let Some(entry) = this.entries.get_mut(&repo) else {
+                        return false;
+                    };
+                    if entry.generation != generation {
+                        return false;
+                    }
+                    entry.drawing.remove(&key);
+                    entry.images.insert(key, image);
+                    true
+                })
+                .unwrap_or(false);
+            if kept {
+                // A flip draws it with its next frame; the other windows
+                // are told once it is over.
+                cx.update(|cx| {
+                    crate::flip::when_still(cx, move |cx| {
+                        this.update(cx, |_, cx| cx.notify()).ok();
+                    })
+                })
+                .ok();
+            }
         })
         .detach();
     }

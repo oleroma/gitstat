@@ -1,6 +1,7 @@
 //! The painters of the parts that aren't words: filled and rounded
-//! boxes and the health bar, on the whole device px their layout gives.
+//! boxes, the health bar and the day's bars, on the whole device px their layout gives.
 
+use super::day;
 use crate::layout::Rect;
 use gpui::{Bounds, Hsla, Pixels, Window, point, px, size};
 
@@ -52,12 +53,13 @@ pub fn round(window: &mut Window, b: Bounds<Pixels>, radii: gpui::Corners<Pixels
 
 /// The health bar in `bar` (device px from the corner at `at`): a track,
 /// and over it the repos' tones, each as wide as its share of `counts`,
-/// their edges on whole device px. Dimmed while a check runs.
+/// their edges on whole device px, or where they are `shown` on their way
+/// there. Dimmed while a check runs.
 pub fn health(
     window: &mut Window,
     bar: Rect,
     at: (i32, i32),
-    counts: [usize; 3],
+    (counts, shown): ([usize; 3], Option<[f32; 2]>),
     colors: [Hsla; 3],
     track: Hsla,
     checking: bool,
@@ -78,12 +80,45 @@ pub fn health(
     if total == 0 {
         return;
     }
-    let edge = |n: usize| bar.left + (bar.width() as f32 * n as f32 / total as f32).round() as i32;
-    let mut done = 0;
-    for (n, color) in counts.into_iter().zip(colors) {
-        let part = Rect::new(edge(done), bar.top, edge(done + n), bar.bottom);
-        done += n;
+    let share = |n: usize| n as f32 / total as f32;
+    let [a, b] = shown.unwrap_or([share(counts[0]), share(counts[0] + counts[1])]);
+    let edge = |k: f32| bar.left + (bar.width() as f32 * k).round() as i32;
+    for ((from, to), color) in [(0.0, a), (a, b), (b, 1.0)].into_iter().zip(colors) {
+        let part = Rect::new(edge(from), bar.top, edge(to), bar.bottom);
         fill(window, bounds(part, at, s), dim(color));
+    }
+}
+
+/// The day's bars across `strip`, device px: agents' commits at the bottom
+/// of each bar, others' over them, a tick where there were none, and a line
+/// before the bar `look`.
+pub fn day(
+    window: &mut Window,
+    strip: Rect,
+    bars: &[(u32, u32)],
+    look: Option<usize>,
+    [agents, others, none, line]: [Hsla; 4],
+) {
+    let s = window.scale_factor();
+    let most = bars.iter().map(|b| b.0 + b.1).max().unwrap_or(0);
+    let tick = super::px(1.0, s).max(1);
+    let mut part = |left, top, right, bottom, color| {
+        let r = Rect::new(left, top, right, bottom);
+        fill(window, bounds(r, (0, 0), s), color);
+    };
+    for (i, &bar) in bars.iter().enumerate() {
+        let (left, right) = day::across(strip, i, bars.len(), s);
+        let bottom = strip.bottom;
+        match day::heights(bar, most, strip.height()) {
+            (_, 0) => part(left, bottom - tick, right, bottom, none),
+            (by_agents, whole) => {
+                part(left, bottom - whole, right, bottom - by_agents, others);
+                part(left, bottom - by_agents, right, bottom, agents);
+            }
+        }
+        if look == Some(i) && i > 0 {
+            part(left - day::gap(s), strip.top, left, bottom, line);
+        }
     }
 }
 

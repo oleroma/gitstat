@@ -176,7 +176,7 @@ impl Timelines {
         if self.ruler_of(a).level == to {
             return;
         }
-        let now = Instant::now();
+        let now = crate::motion::now();
         let (shown, _) = self.scale_on(a, now);
         let time = shown.time(right, x);
         let slots = to.map(|l| self.slots_for(a, l));
@@ -260,7 +260,7 @@ impl Timelines {
 
     /// What axis `a`'s ruler shows, before the trees on it change.
     pub(in crate::timeline) fn before(&self, a: Axis) -> Before {
-        let (shown, _) = self.scale_on(a, Instant::now());
+        let (shown, _) = self.scale_on(a, crate::motion::now());
         let right = self.length(a);
         Before {
             mid: shown.time(right, right / 2.0),
@@ -276,7 +276,7 @@ impl Timelines {
         let Some(top) = self.newest_on(a).map(|t| t as f64) else {
             return;
         };
-        let now = Instant::now();
+        let now = crate::motion::now();
         let new = self.ruler_of(a).level.map(|l| self.slots_for(a, l));
         let r = self.ruler_mut(a);
         let pan = r.pan;
@@ -331,7 +331,7 @@ impl Timelines {
         width: f32,
         cx: &mut Context<Self>,
     ) {
-        let now = Instant::now();
+        let now = crate::motion::now();
         self.chrono_width = width;
         let was = self.before(Axis::Panel);
         let was_alone = !self.chrono.values().any(|c| c.open);
@@ -388,7 +388,7 @@ impl Timelines {
     /// The rows left open, and the ones the flip closed, open as the panel
     /// opens: at once, as they were.
     pub(in crate::timeline) fn chrono_resume(&mut self) {
-        let now = Instant::now();
+        let now = crate::motion::now();
         for p in std::mem::take(&mut self.chrono_parked) {
             if let Some(c) = self.chrono.get_mut(&p) {
                 c.open = true;
@@ -407,7 +407,7 @@ impl Timelines {
     /// way in `over` at most: true when any was open. They open again
     /// when the panel next opens.
     pub(in crate::timeline) fn close_chrono(&mut self, over: Duration) -> bool {
-        let now = Instant::now();
+        let now = crate::motion::now();
         let mut any = false;
         if self.chrono.values().any(|c| c.open) {
             self.maxed = None;
@@ -455,7 +455,7 @@ impl Timelines {
         if width <= 0.0 {
             return;
         }
-        let now = Instant::now();
+        let now = crate::motion::now();
         // Wheeled on, it keeps the commit it started with, though the
         // stacks regroup under the mouse as it zooms.
         let time = match self.ruler_pivot {
@@ -482,7 +482,7 @@ impl Timelines {
         if width <= 0.0 {
             return;
         }
-        let now = Instant::now();
+        let now = crate::motion::now();
         self.ruler_pivot = Some((time, now));
         let (at, _) = self.scale(now);
         self.zoom(Axis::Panel, notches, at.x(width, time), width, cx);
@@ -498,7 +498,7 @@ impl Timelines {
         right: f32,
         cx: &mut Context<Self>,
     ) {
-        let now = Instant::now();
+        let now = crate::motion::now();
         match a {
             Axis::Panel => self.chrono_width = right,
             Axis::Table => self.table_len = right,
@@ -611,7 +611,7 @@ impl Timelines {
     /// Pans the ruler to `pan` px into the past, at once (a drag).
     pub(in crate::timeline) fn pan_to(&mut self, a: Axis, pan: f64, cx: &mut Context<Self>) {
         self.seek_oldest = None;
-        let now = Instant::now();
+        let now = crate::motion::now();
         let (lo, hi) = self.pan_bounds(a);
         let r = self.ruler_mut(a);
         let (shown, gliding) = r.shown(now);
@@ -659,7 +659,7 @@ impl Timelines {
         let Some(base) = self.ruler_of(a).level else {
             return;
         };
-        let now = Instant::now();
+        let now = crate::motion::now();
         let (shown, _) = self.scale_on(a, now);
         let Some(old) = shown.slots.clone() else {
             return;
@@ -725,7 +725,7 @@ impl Timelines {
     /// the trees' history loads to its first commit, the ruler following
     /// each page in, until a pan or a scroll takes over.
     pub(in crate::timeline) fn seek_end(&mut self, a: Axis, oldest: bool, cx: &mut Context<Self>) {
-        let now = Instant::now();
+        let now = crate::motion::now();
         let (lo, hi) = self.pan_bounds(a);
         let r = self.ruler_mut(a);
         r.glide_from(now, MORPH);
@@ -750,10 +750,28 @@ impl Timelines {
         cx.notify();
     }
 
+    /// Glides axis `a`'s ruler until `time` is at the middle of what it
+    /// shows.
+    pub(in crate::timeline) fn pan_to_time(&mut self, a: Axis, time: f64, cx: &mut Context<Self>) {
+        self.seek_oldest = None;
+        let now = crate::motion::now();
+        let (lo, hi) = self.pan_bounds(a);
+        let right = self.length(a);
+        let r = self.ruler_of(a);
+        let mut at = r.at(r.spp, 0.0);
+        at.slots = r.level.map(|l| self.slots_for(a, l));
+        let pan = f64::from(right / 2.0 - at.x(right, time));
+        let r = self.ruler_mut(a);
+        r.glide_from(now, MORPH);
+        r.pivot = None;
+        r.pan = pan.clamp(lo, hi);
+        self.chrono_more(a, cx);
+    }
+
     /// Pans the ruler by `dx` px into the past, gliding (the wheel).
     pub(in crate::timeline) fn pan_by(&mut self, a: Axis, dx: f32, cx: &mut Context<Self>) {
         self.seek_oldest = None;
-        let now = Instant::now();
+        let now = crate::motion::now();
         let (lo, hi) = self.pan_bounds(a);
         let r = self.ruler_mut(a);
         r.glide_from(now, ZOOM_GLIDE);
@@ -766,7 +784,7 @@ impl Timelines {
     /// Loads older history for ruled trees whose loaded commits end within
     /// reach of the strip's left end.
     pub(super) fn chrono_more(&mut self, a: Axis, cx: &mut Context<Self>) {
-        let (s, _) = self.scale_on(a, Instant::now());
+        let (s, _) = self.scale_on(a, crate::motion::now());
         let width = self.length(a);
         let more: Vec<PathBuf> = self
             .ruled(a)

@@ -1,6 +1,7 @@
 //! A repo's commits and refs as the tree needs them, read by the PC from git and by the phone
 //! from GitHub or its clones.
 
+use crate::who::Who;
 use std::collections::HashMap;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -10,6 +11,10 @@ pub struct Commit {
     pub parents: Vec<String>,
     pub author: String,
     pub email: String,
+    /// What made it, as far as its author and trailers say.
+    pub who: Who,
+    /// The agent's session page, a link checked by [`crate::who::session_link`].
+    pub session: Option<String>,
     /// Author time, Unix seconds.
     pub time: i64,
     pub subject: String,

@@ -797,3 +797,164 @@ fn missing_root_polls() {
     // An empty sweep still completes, so the UI can show "folder not found".
     h.settle();
 }
+
+/// A repo `a` in the root with an origin beside it, and worktrees `w0`,
+/// `w1`... next to it.
+fn with_worktrees(root: &Path, count: usize) {
+    let seed = root.parent().unwrap().join("seed");
+    init_repo(&seed);
+    git(root, &["clone", "-q", seed.to_str().unwrap(), "a"]);
+    for i in 0..count {
+        let wt = root.join(format!("w{i}"));
+        let args = ["worktree", "add", "-q", "--detach", wt.to_str().unwrap()];
+        git(&root.join("a"), &args);
+    }
+}
+
+/// How many fetches gitstat ran in the root's repos since last asked.
+fn fetches(h: &Harness, repos: &[&str]) -> usize {
+    repos
+        .iter()
+        .flat_map(|r| crate::git::calls::take(&h.root.join(r)))
+        .filter(|call| call.starts_with("fetch"))
+        .count()
+}
+
+#[test]
+fn worktrees_share_one_fetch() {
+    let h = Harness::new("shared-fetch", |root| with_worktrees(root, 3), |_| {});
+    let repos = ["a", "w0", "w1", "w2"];
+    let first = h.until_sweep_done();
+    for repo in repos {
+        let path = h.root.join(repo);
+        let ok =
+            |u: &&Update| matches!(u, Update::Status(s, _) if s.path == path && s.error.is_none());
+        assert!(first.iter().any(|u| ok(&u)), "{repo}: {first:?}");
+    }
+    assert_eq!(fetches(&h, &repos), 1);
+
+    // What it brings shows on all of them before the sweep is done.
+    let seed = h.dir.join("seed");
+    git(&seed, &["commit", "-q", "--allow-empty", "-m", "news"]);
+    let head = Process::new("git")
+        .arg("-C")
+        .arg(&seed)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .unwrap();
+    let head = String::from_utf8(head.stdout).unwrap();
+    h.send(Command::RefreshAll);
+    let sweep = h.until_sweep_done();
+    assert_eq!(fetches(&h, &repos), 1);
+    for repo in repos {
+        let path = h.root.join(repo);
+        let last = sweep.iter().rev().find_map(|u| match u {
+            Update::Status(s, _) if s.path == path => Some(s),
+            _ => None,
+        });
+        let tips = &last.unwrap().tips;
+        assert!(tips.iter().any(|(_, id)| id == head.trim()), "{repo}");
+    }
+
+    // One that fails shows on all of them too, and so does its end.
+    let away = h.dir.join("seed-away");
+    std::fs::rename(&seed, &away).unwrap();
+    let errors = |updates: &[Update]| {
+        let mut wrong: HashMap<PathBuf, bool> = HashMap::new();
+        for u in updates {
+            if let Update::Status(s, _) = u {
+                wrong.insert(s.path.clone(), s.fetch_errored);
+            }
+        }
+        repos.map(|r| wrong.get(&h.root.join(r)).copied())
+    };
+    h.send(Command::RefreshAll);
+    assert_eq!(errors(&h.until_sweep_done()), [Some(true); 4]);
+    std::fs::rename(&away, &seed).unwrap();
+    h.send(Command::RefreshAll);
+    assert_eq!(errors(&h.until_sweep_done()), [Some(false); 4]);
+}
+
+/// Every repo's own state is out before the sweep is, fetch or no fetch.
+#[test]
+fn local_results_come_before_the_fetches_end() {
+    let h = Harness::new(
+        "local-done",
+        |root| {
+            for name in ["a", "b"] {
+                let repo = root.join(name);
+                init_repo(&repo);
+                let nowhere = root.join("nowhere").join(name);
+                git(
+                    &repo,
+                    &["remote", "add", "origin", nowhere.to_str().unwrap()],
+                );
+            }
+        },
+        |_| {},
+    );
+    let known = h.until(|u| matches!(u, Update::LocalDone));
+    for name in ["a", "b"] {
+        let path = h.root.join(name);
+        assert!(
+            known
+                .iter()
+                .any(|u| matches!(u, Update::Status(s, false) if s.path == path)),
+            "{known:?}"
+        );
+    }
+    assert!(!known.iter().any(|u| matches!(u, Update::SweepDone)));
+    h.settle();
+}
+
+/// The worktree whose fetch the others wait for goes away: another fetches.
+#[test]
+fn a_gone_worktree_leaves_its_fetch_to_the_next() {
+    let h = Harness::new("lead", |root| with_worktrees(root, 1), |_| {});
+    let sink_config = h.config_file.clone();
+    let (tx, _rx) = mpsc::channel();
+    let mut s = Scheduler::new(sink_config, 0, None, Box::new(|_| {}), tx);
+    let now = Instant::now();
+    let (a, w0) = (h.root.join("a"), h.root.join("w0"));
+    s.walk_here(true, now);
+    for r in [&a, &w0] {
+        let status = git::check_repo(&s.name_base, r, false);
+        s.statuses.insert(r.clone(), status);
+    }
+    s.start_sweep(false, now);
+    assert!(s.followers.contains(&w0));
+    let all = Room { local: 4, fetch: 6 };
+    s.repos.retain(|r| *r != a);
+    s.sweep.remove(&a);
+    s.debouncer.retain(std::slice::from_ref(&w0));
+    s.lead_followers(now);
+    assert!(s.followers.is_empty() && s.sweep.contains(&w0));
+    assert_eq!(s.debouncer.due(now, all), vec![(w0, Need::Fetch)]);
+}
+
+/// A worktree whose first look ends after the fetch it shares doesn't fetch
+/// again.
+#[test]
+fn a_late_first_look_brings_no_second_fetch() {
+    let h = Harness::new("late-look", |root| with_worktrees(root, 1), |_| {});
+    let (tx, _rx) = mpsc::channel();
+    let mut s = Scheduler::new(h.config_file.clone(), 0, None, Box::new(|_| {}), tx);
+    let now = Instant::now();
+    let (a, w0) = (h.root.join("a"), h.root.join("w0"));
+    s.walk_here(true, now);
+    let status = git::check_repo(&s.name_base, &a, false);
+    s.statuses.insert(a.clone(), status.clone());
+    s.start_sweep(false, now);
+    assert!(s.followers.contains(&w0) && s.local_first.contains(&w0));
+    let all = Room { local: 4, fetch: 6 };
+    s.debouncer.due(now, all);
+    s.debouncer.finished(&w0, now);
+    s.debouncer.finished(&a, now);
+    let group = s.debouncer.group(&a);
+    s.fetch_ended(&a, &group, &status, now);
+    assert_eq!(s.debouncer.due(now, all), [(w0.clone(), Need::Local)]);
+    s.debouncer.finished(&w0, now);
+    s.look_ended(&w0, &group, now);
+    assert_eq!(s.debouncer.due(now, all), []);
+    assert!(!s.sweeping);
+}

@@ -4,8 +4,12 @@ use crate::config::{BadgeNumber, Category, Config, Filter};
 use crate::git::RepoStatus;
 use crate::icon::Badge;
 use crate::monitor::WatchMode;
+use crate::repo_graph::RepoGraph;
+use crate::snapshot::{self, Snapshot};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 // Only the Windows UI reads most fields; Linux builds this for its tests.
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -21,6 +25,8 @@ pub struct AppState {
     /// Each watched folder's repos and cap message, by its slot in
     /// `config.roots()`; `statuses` holds the repos of all of them.
     slots: Vec<(Vec<PathBuf>, Option<String>)>,
+    /// The folders (slots) whose repo list is in.
+    listed: HashSet<usize>,
     /// Folders whose fetch sweep is running.
     sweeping_slots: HashSet<usize>,
     /// Each folder's watch mode; `mode` shows the worst.
@@ -29,13 +35,19 @@ pub struct AppState {
     /// Running on the defaults because config.json didn't parse at start
     /// and no good copy was kept: folder icons wait for a good config.
     pub config_held: bool,
-    /// The folders (slots) whose first sweep is in: `has_result` waits for
-    /// all of them, so one fast folder can't show the rest as synced.
-    pub swept_slots: HashSet<usize>,
+    /// The folders (slots) whose repos have all been looked at once:
+    /// `has_result` waits for all of them, so one fast folder can't show the
+    /// rest as synced.
+    known_slots: HashSet<usize>,
+    /// The folders whose first sweep, with its fetches, is in.
+    swept_slots: HashSet<usize>,
+    /// What is known comes from before the first fetches: a repo unsynced
+    /// is so for sure, but one that looks synced may turn out behind.
+    pub provisional: bool,
     /// A fetch sweep is running.
     pub sweeping: bool,
-    /// Repos with a check running.
-    pub in_flight: HashSet<PathBuf>,
+    /// Repos with a check running, and since when.
+    pub in_flight: HashMap<PathBuf, std::time::Instant>,
     /// Finished checks by repo, counted even when the status came back the
     /// same: a new tag or stash changes the timeline but not the status.
     checks: HashMap<PathBuf, u64>,
@@ -46,6 +58,16 @@ pub struct AppState {
     /// Each GitHub repo's pull requests from the last poll that could read
     /// it: open ones first, then recently merged and closed.
     pub prs: HashMap<PathBuf, Vec<crate::github::Pr>>,
+    /// When GitHub last saw a push to each repo, from the same polls.
+    pub pushed: HashMap<PathBuf, String>,
+    /// The repos whose `prs` are still the last run's (snapshot.rs): what
+    /// is new against those is no news.
+    old_prs: HashSet<PathBuf>,
+    /// No poll has ended since GitHub's lists were restored.
+    pub github_old: bool,
+    /// What is in flight, new and red across all repos, worked out off the
+    /// UI thread: views read it as it is.
+    pub fleet: std::sync::Arc<crate::fleet::Fleet>,
     /// Why the last GitHub poll read nothing.
     pub github_problem: Option<String>,
     /// The GitHub account's repos with no clone here, most recently pushed
@@ -73,18 +95,25 @@ impl AppState {
             statuses: Vec::new(),
             capped: None,
             slots: Vec::new(),
+            listed: HashSet::new(),
             sweeping_slots: HashSet::new(),
             modes: Vec::new(),
             has_result: false,
             config_held: false,
+            known_slots: HashSet::new(),
             swept_slots: HashSet::new(),
+            provisional: false,
             sweeping: false,
-            in_flight: HashSet::new(),
+            in_flight: HashMap::new(),
             checks: HashMap::new(),
             last_checked: None,
             mode,
             folder_skips: Vec::new(),
             prs: HashMap::new(),
+            pushed: HashMap::new(),
+            old_prs: HashSet::new(),
+            github_old: false,
+            fleet: Default::default(),
             github_problem: None,
             remote_repos: Vec::new(),
             filter: String::new(),
@@ -112,12 +141,14 @@ impl AppState {
     }
 
     /// Red with the configured count while any repo is unsynced; green
-    /// with it, or a tick when it is 0, once all are synced.
+    /// with it, or a tick when it is 0, once all are synced and fetched.
     pub fn badge(&self) -> Badge {
         if !self.has_result {
             Badge::Checking
         } else if self.problem().is_some() {
             Badge::Problem
+        } else if self.unsynced() == 0 && (self.provisional || self.counts_old_prs()) {
+            Badge::Checking
         } else {
             match (self.unsynced(), self.badge_count()) {
                 (0, 0) => Badge::AllSynced,
@@ -125,6 +156,32 @@ impl AppState {
                 (_, n) => Badge::Unsynced(n),
             }
         }
+    }
+
+    /// Whether the badge's number goes by the last run's pull requests, or by none yet.
+    fn counts_old_prs(&self) -> bool {
+        let by_prs = |f: &Filter| {
+            use Filter::{PullRequests, PullRequestsForYou, ReviewRequests};
+            matches!(f, PullRequests | PullRequestsForYou | ReviewRequests)
+        };
+        let counted = match self.config.badge_number {
+            BadgeNumber::PullRequests
+            | BadgeNumber::PullRequestsForYou
+            | BadgeNumber::ReviewRequests => true,
+            BadgeNumber::Category(i) => {
+                let categories = self.config.categories();
+                // What an earlier category takes is not in this one.
+                let mut seen = categories.iter().take(i as usize + 1);
+                seen.any(|c| c.filters.iter().any(by_prs))
+            }
+            BadgeNumber::Unsynced
+            | BadgeNumber::Dirty
+            | BadgeNumber::Ahead
+            | BadgeNumber::Behind => false,
+            // It comes from the fleet, which says when it has them.
+            BadgeNumber::NeedsYou => return !self.fleet.prs_known,
+        };
+        self.github_old && counted
     }
 
     /// What the badge's number counts, per config's `badge_number`.
@@ -144,6 +201,7 @@ impl AppState {
             }
             BadgeNumber::PullRequestsForYou => prs(crate::github::Pr::needs_attention),
             BadgeNumber::ReviewRequests => prs(|p| p.review_requested),
+            BadgeNumber::NeedsYou => self.fleet.flight.needs_you,
             BadgeNumber::Category(i) => self
                 .categorized(self.statuses.iter().collect(), unix_now())
                 .get(i as usize)
@@ -153,6 +211,9 @@ impl AppState {
 
     /// Whether `s` passes `filter`, in a category that looks back `days`.
     pub fn passes(&self, filter: Filter, s: &RepoStatus, days: f64, now: i64) -> bool {
+        if s.waiting {
+            return false;
+        }
         let prs = || {
             let all = self.prs.get(&s.path).into_iter().flatten();
             all.filter(|p| p.is_open())
@@ -193,7 +254,8 @@ impl AppState {
     }
 
     /// `repos` sorted into the categories, in their order: each in the
-    /// first that picks it; one no category picks is in none.
+    /// first that picks it; one no category picks is in none. One not looked
+    /// at yet waits in the first the panel shows.
     pub fn categorized<'a>(
         &self,
         repos: Vec<&'a RepoStatus>,
@@ -202,7 +264,11 @@ impl AppState {
         let categories = self.config.categories();
         let mut out = vec![Vec::new(); categories.len()];
         for s in repos {
-            if let Some(i) = categories.iter().position(|c| self.picks(c, s, now)) {
+            let takes = |c: &Category| match s.waiting {
+                true => c.panel,
+                false => self.picks(c, s, now),
+            };
+            if let Some(i) = categories.iter().position(takes) {
                 out[i].push(s);
             }
         }
@@ -218,6 +284,9 @@ impl AppState {
     /// The badge's number in words, when it counts something other than
     /// unsynced repos (which the summary already says).
     pub fn badge_note(&self) -> Option<String> {
+        if !self.has_result || self.counts_old_prs() {
+            return None;
+        }
         let n = self.badge_count();
         let plural = |one: &str, many: &str| {
             if n == 1 {
@@ -239,6 +308,7 @@ impl AppState {
                 plural("pull request needs you", "pull requests need you")
             }
             BadgeNumber::ReviewRequests => plural("review asked of you", "reviews asked of you"),
+            BadgeNumber::NeedsYou => plural("thing needs you", "things need you"),
             BadgeNumber::Category(i) => {
                 let label = self
                     .config
@@ -286,8 +356,86 @@ impl AppState {
         self.checks.get(path).copied().unwrap_or(0)
     }
 
-    /// Takes in one folder's repo list. Returns (anything changed, a repo
-    /// was dropped).
+    /// `path`'s status from a check of this run: what news is told by. Not
+    /// the last run's, which says nothing of when things happened.
+    pub fn known(&self, path: &Path) -> Option<&RepoStatus> {
+        self.checked_statuses().find(|s| s.path == path)
+    }
+
+    /// The statuses a check of this run brought.
+    pub fn checked_statuses(&self) -> impl Iterator<Item = &RepoStatus> {
+        self.statuses.iter().filter(|s| self.checks(&s.path) > 0)
+    }
+
+    /// The pull requests polls of this run read: what news is told by.
+    pub fn polled_prs(&self) -> Cow<'_, HashMap<PathBuf, Vec<crate::github::Pr>>> {
+        if self.old_prs.is_empty() {
+            return Cow::Borrowed(&self.prs);
+        }
+        let polled = self.prs.iter().filter(|(p, _)| !self.old_prs.contains(*p));
+        Cow::Owned(polled.map(|(p, prs)| (p.clone(), prs.clone())).collect())
+    }
+
+    /// Shows what the last run left, until this one's checks and polls
+    /// bring their own. Returns the trees.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn restore(&mut self, last: Snapshot) -> Vec<(PathBuf, Arc<RepoGraph>)> {
+        let mut trees = Vec::new();
+        for repo in last.repos {
+            let path = repo.status.path.clone();
+            trees.extend(repo.tree.map(|t| (path.clone(), t)));
+            if let Some(prs) = repo.prs {
+                self.old_prs.insert(path.clone());
+                self.prs.insert(path, prs);
+            }
+            self.merge_status(repo.status);
+        }
+        let mut remote = Vec::new();
+        for (repo, tree) in last.remote {
+            let path = crate::github::remote_path(&repo.slug);
+            trees.extend(tree.map(|t| (path, t)));
+            remote.push(repo);
+        }
+        self.set_remote_repos(remote);
+        self.github_old = !self.prs.is_empty() || !self.remote_repos.is_empty();
+        trees
+    }
+
+    /// What to show at the next start, from the top of the panel down, with
+    /// each repo's tree from `tree`. `None` before this run knows better
+    /// than the last.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn snapshot(&self, tree: impl Fn(&Path) -> Option<Arc<RepoGraph>>) -> Option<Snapshot> {
+        if !self.has_result || self.config_held {
+            return None;
+        }
+        let kept: HashMap<&Path, &RepoStatus> = self
+            .statuses
+            .iter()
+            .filter(|s| !s.waiting && !self.config.is_ignored(&s.name))
+            .map(|s| (s.path.as_path(), s))
+            .collect();
+        let order = self.panel_order();
+        let repos = order.iter().filter_map(|p| kept.get(p.as_path()));
+        Some(Snapshot {
+            repos: repos
+                .map(|&s| snapshot::Repo {
+                    status: s.clone(),
+                    prs: self.prs.get(&s.path).cloned(),
+                    tree: tree(&s.path),
+                })
+                .collect(),
+            remote: self
+                .remote_repos
+                .iter()
+                .map(|r| (r.clone(), tree(&crate::github::remote_path(&r.slug))))
+                .collect(),
+        })
+    }
+
+    /// Takes in one folder's repo list. Until there is a result, the ones
+    /// not looked at yet are listed as waiting. Returns (anything changed,
+    /// a repo was dropped).
     pub fn set_slot_repos(
         &mut self,
         slot: usize,
@@ -297,34 +445,78 @@ impl AppState {
         if self.slots.len() <= slot {
             self.slots.resize_with(slot + 1, Default::default);
         }
+        let known: HashSet<&Path> = self.statuses.iter().map(|s| s.path.as_path()).collect();
+        let base = self
+            .config
+            .root(slot)
+            .map(|root| self.config.name_base(&root))
+            .unwrap_or_default();
+        let new: Vec<RepoStatus> = repos
+            .iter()
+            .filter(|p| !self.has_result && !known.contains(p.as_path()))
+            .map(|p| RepoStatus {
+                name: crate::git::repo_name(&base, p),
+                path: p.clone(),
+                has_upstream: true,
+                waiting: true,
+                ..Default::default()
+            })
+            .collect();
+        let found = !new.is_empty();
+        for s in new {
+            self.merge_status(s);
+        }
         self.slots[slot] = (repos, capped);
-        self.refresh_slots()
+        self.listed.insert(slot);
+        let (changed, removed) = self.refresh_slots();
+        (changed || found, removed)
+    }
+
+    /// A folder's repos have all been looked at, their fetches maybe not in
+    /// yet. With every folder's, there is something to show.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn looked_at(&mut self, slot: usize) {
+        self.known_slots.insert(slot);
+        self.settle(self.config.roots().len().max(1));
+    }
+
+    /// A folder's sweep is done. True when this was the last folder to be
+    /// swept for the first time.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn swept(&mut self, slot: usize) -> bool {
+        let before = self.fetched();
+        self.known_slots.insert(slot);
+        self.swept_slots.insert(slot);
+        self.settle(self.config.roots().len().max(1));
+        !before && self.fetched()
+    }
+
+    /// Every repo has been fetched once: the folder icons may follow.
+    pub fn fetched(&self) -> bool {
+        self.has_result && !self.provisional
+    }
+
+    fn settle(&mut self, folders: usize) {
+        let all = |slots: &HashSet<usize>| (0..folders).all(|s| slots.contains(&s));
+        // A folder added later doesn't take back what is shown.
+        if self.fetched() {
+            return;
+        }
+        self.has_result |= all(&self.known_slots);
+        self.provisional = !all(&self.swept_slots);
     }
 
     /// Forgets the folders from `count` on. Returns whether repos went.
-    /// A folder's sweep is done. True when this is the first result: every
-    /// folder has now been swept once.
-    pub fn swept(&mut self, slot: usize) -> bool {
-        self.swept_slots.insert(slot);
-        if self.has_result {
-            return false;
-        }
-        let folders = self.config.roots().len().max(1);
-        self.has_result = (0..folders).all(|s| self.swept_slots.contains(&s));
-        self.has_result
-    }
-
     pub fn keep_slots(&mut self, count: usize) -> bool {
         self.sweeping_slots.retain(|&s| s < count);
+        self.known_slots.retain(|&s| s < count);
         self.swept_slots.retain(|&s| s < count);
+        self.listed.retain(|&s| s < count);
         // A removed folder may have been the last one still checking.
-        self.has_result |= (0..count).all(|s| self.swept_slots.contains(&s));
+        self.settle(count);
         self.sweeping = !self.sweeping_slots.is_empty();
         self.modes.truncate(count);
         self.mode = worst_mode(&self.modes).unwrap_or_else(|| self.mode.clone());
-        if self.slots.len() <= count {
-            return false;
-        }
         self.slots.truncate(count);
         self.refresh_slots().1
     }
@@ -337,8 +529,24 @@ impl AppState {
             .collect()
     }
 
+    /// [`all_repos`](Self::all_repos), and until every folder has been looked through, also the
+    /// last run's, which may be in one that hasn't.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn kept_repos(&self) -> Vec<PathBuf> {
+        let listed = self.all_repos();
+        let known: HashSet<&PathBuf> = listed.iter().collect();
+        let paths = self.statuses.iter().map(|s| &s.path);
+        let last: Vec<PathBuf> = paths.filter(|p| !known.contains(p)).cloned().collect();
+        [listed, last].concat()
+    }
+
     fn refresh_slots(&mut self) -> (bool, bool) {
-        let all: HashSet<PathBuf> = self.all_repos().into_iter().collect();
+        let mut all: HashSet<PathBuf> = self.all_repos().into_iter().collect();
+        if !self.all_listed() {
+            // The last run's may be in a folder still being looked through.
+            let last = |s: &&RepoStatus| !s.waiting && self.checks(&s.path) == 0;
+            all.extend(self.statuses.iter().filter(last).map(|s| s.path.clone()));
+        }
         let before = self.statuses.len();
         self.retain_repos(|p| all.contains(p));
         let removed = self.statuses.len() != before;
@@ -370,24 +578,38 @@ impl AppState {
     /// Forgets repos no longer in the list.
     pub fn retain_repos(&mut self, keep: impl Fn(&Path) -> bool) {
         self.statuses.retain(|s| keep(&s.path));
-        self.in_flight.retain(|p| keep(p));
+        self.in_flight.retain(|p, _| keep(p));
         self.checks.retain(|p, _| keep(p));
         self.prs.retain(|p, _| keep(p));
+        self.pushed.retain(|p, _| keep(p));
+        self.old_prs.retain(|p| keep(p));
     }
 
-    /// Folds in a GitHub poll. A failed poll keeps what the last good one
-    /// read, so a network blip doesn't empty the list.
+    /// Folds in a part of a GitHub poll: it changes the repos it asked
+    /// about alone. A failed poll keeps what the last good one read, so a
+    /// network blip doesn't empty the list, but for the push times: ones
+    /// GitHub no longer gives mustn't hold back the fetches.
     #[cfg_attr(not(windows), allow(dead_code))]
     pub fn github_report(&mut self, report: crate::github::Report) {
-        if report.problem.is_none() {
-            self.prs = report.prs;
-        } else {
-            self.prs.extend(report.prs);
-        }
+        report.merge(&report.prs, &mut self.prs);
+        report.merge(&report.pushed, &mut self.pushed);
+        self.old_prs.retain(|p| !report.asked.contains(p));
+        self.github_old &= !report.last;
         if let Some(remote) = report.remote_only {
             self.set_remote_repos(remote);
         }
-        self.github_problem = report.problem;
+        if report.last {
+            if report.problem.is_some() {
+                self.pushed.clear();
+            }
+            self.github_problem = report.problem;
+        }
+    }
+
+    /// Whether every watched folder has been looked through for repos.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn all_listed(&self) -> bool {
+        self.listed.len() >= self.config.roots().len().max(1)
     }
 
     /// Takes in the uncloned repos. One pushed to since the last list
@@ -860,8 +1082,17 @@ pub enum Input {
     FloatWidth(f32),
     /// The folder-icon worker's report: skipped folders and why.
     FolderSkips(Vec<(PathBuf, String)>),
-    /// A GitHub pull request poll.
+    /// A part of a GitHub poll.
     Github(crate::github::Report),
+    /// The fleet's new state, and what became ready for you.
+    Fleet(std::sync::Arc<crate::fleet::Fleet>, Vec<String>),
+    /// The panel or the window opened with none open before (true), or the
+    /// last of them closed: "since you looked", and how often running
+    /// checks are asked about.
+    Looking(bool),
+    /// An in flight row (its id) set aside until it changes, or brought
+    /// back.
+    SetAside(String, bool),
     /// An install left a new build next to the exe (self_update.rs).
     NewBuild,
     /// A change made in the settings window.
@@ -1241,17 +1472,100 @@ mod tests {
         });
         assert_eq!(s.remote_repos, std::slice::from_ref(&repo));
         // A failed poll reads no list: the last one stays.
+        s.pushed.insert("r".into(), "2026".into());
         s.github_report(crate::github::Report {
+            last: true,
             problem: Some("offline".into()),
             ..Default::default()
         });
         assert_eq!(s.remote_repos, [repo]);
+        assert!(s.pushed.is_empty(), "the sweeps fetch every repo again");
         assert_eq!(s.github_problem.as_deref(), Some("offline"));
         s.github_report(crate::github::Report {
             remote_only: Some(Vec::new()),
             ..Default::default()
         });
-        assert!(s.remote_repos.is_empty() && s.github_problem.is_none());
+        assert!(s.remote_repos.is_empty());
+        assert!(s.github_problem.is_some(), "until a poll ends well");
+        s.github_report(crate::github::Report {
+            last: true,
+            ..Default::default()
+        });
+        assert!(s.github_problem.is_none());
+    }
+
+    #[test]
+    fn a_part_of_a_poll_changes_only_the_repos_it_asked_about() {
+        let mut s = state(Vec::new());
+        let prs = |names: &[&str]| -> HashMap<PathBuf, Vec<crate::github::Pr>> {
+            let one = |n: &&str| (PathBuf::from(n), vec![crate::github::tests_pr()]);
+            names.iter().map(one).collect()
+        };
+        s.prs = prs(&["kept", "gone", "read"]);
+        s.pushed = HashMap::from([("gone".into(), "1".into()), ("kept".into(), "2".into())]);
+        s.github_report(crate::github::Report {
+            asked: vec!["gone".into(), "read".into(), "new".into()],
+            prs: prs(&["read", "new"]),
+            ..Default::default()
+        });
+        let mut left: Vec<&Path> = s.prs.keys().map(PathBuf::as_path).collect();
+        left.sort_unstable();
+        assert_eq!(left, ["kept", "new", "read"].map(Path::new));
+        assert_eq!(s.pushed.len(), 1);
+    }
+
+    #[test]
+    fn every_folder_is_listed_once_each_has_reported() {
+        let mut s = state(Vec::new());
+        s.config.path = "/a".into();
+        s.config.more_paths = vec!["/b".into()];
+        s.set_slot_repos(1, vec!["/b/r".into()], None);
+        assert!(!s.all_listed());
+        s.set_slot_repos(0, Vec::new(), None);
+        assert!(s.all_listed());
+        s.keep_slots(1);
+        assert!(!s.all_listed());
+        s.config.more_paths.clear();
+        assert!(s.all_listed());
+    }
+
+    /// Folders report one after the other: what is known of the last run's repos in the others
+    /// must not go with the first one's list.
+    #[test]
+    fn the_last_runs_repos_are_kept_until_every_folder_is_listed() {
+        let mut s = state(vec![repo("/a/old"), repo("/b/r"), repo("/b/gone")]);
+        s.config.path = "/a".into();
+        s.config.more_paths = vec!["/b".into()];
+        let paths = |all: &[&str]| all.iter().map(PathBuf::from).collect::<Vec<_>>();
+        s.set_slot_repos(0, paths(&["/a/new"]), None);
+        let mut kept = s.kept_repos();
+        kept.sort();
+        assert_eq!(kept, paths(&["/a/new", "/a/old", "/b/gone", "/b/r"]));
+        s.set_slot_repos(1, paths(&["/b/r"]), None);
+        assert_eq!(s.kept_repos(), paths(&["/a/new", "/b/r"]));
+    }
+
+    #[test]
+    fn the_badge_can_count_what_needs_you() {
+        let mut s = state(Vec::new());
+        s.config.badge_number = BadgeNumber::NeedsYou;
+        let mut fleet = crate::fleet::Fleet::default();
+        fleet.flight.needs_you = 2;
+        s.has_result = true;
+        assert_eq!(s.badge(), Badge::Checking, "GitHub wasn't read yet");
+        s.statuses.push(RepoStatus {
+            ahead: 1,
+            ..repo("a")
+        });
+        assert_eq!(
+            s.badge(),
+            Badge::Unsynced(0),
+            "to push, whatever GitHub says"
+        );
+        fleet.prs_known = true;
+        s.fleet = std::sync::Arc::new(fleet);
+        assert_eq!(s.badge_count(), 2);
+        assert_eq!(s.badge_note().as_deref(), Some("2 things need you"));
     }
 
     #[test]
@@ -1334,6 +1648,84 @@ mod tests {
         s.retain_repos(|p| p != a);
         assert_eq!(s.checks(a), 0);
         assert!(s.statuses.is_empty());
+    }
+
+    /// The local results show as soon as they are in, but nothing is called
+    /// synced before the fetches.
+    #[test]
+    fn local_results_show_before_the_fetches() {
+        let config = Config {
+            path: std::env::temp_dir().to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let mut s = AppState::new(PathBuf::from("config.json"), config, None);
+        s.statuses = vec![repo("a")];
+        assert_eq!(s.badge(), Badge::Checking);
+        s.looked_at(0);
+        assert!(s.has_result && !s.fetched());
+        assert_eq!(s.badge(), Badge::Checking, "maybe behind");
+        s.statuses[0].dirty = true;
+        assert_eq!(s.badge(), Badge::Unsynced(1), "dirty for sure");
+        assert!(s.swept(0));
+        assert!(s.fetched());
+        s.statuses[0].dirty = false;
+        assert_eq!(s.badge(), Badge::AllSynced);
+        // Once shown, a later sweep takes nothing back.
+        s.looked_at(0);
+        assert!(!s.swept(0));
+        assert!(s.fetched());
+
+        // With two folders, both must be in.
+        let mut s = AppState::new(PathBuf::from("config.json"), s.config.clone(), None);
+        s.config.more_paths = vec!["/gitstat-no-such-folder".into()];
+        assert_eq!(s.config.roots().len(), 2);
+        s.swept(0);
+        assert!(!s.has_result);
+        s.looked_at(1);
+        assert!(s.has_result && !s.fetched());
+        // The slow one is taken off the list.
+        s.keep_slots(1);
+        assert!(s.fetched());
+    }
+
+    /// With no snapshot, what discovery finds is listed at once.
+    #[test]
+    fn found_repos_wait_for_their_check_and_count_as_nothing() {
+        let mut s = state(Vec::new());
+        s.has_result = false;
+        let root = s.config.root(0).unwrap();
+        let (a, b) = (root.join("a"), root.join("b"));
+        let found = vec![a.clone(), b.clone()];
+        assert_eq!(s.set_slot_repos(0, found.clone(), None), (true, false));
+        let row = &s.statuses[0];
+        assert_eq!(
+            (row.name.as_str(), row.label().as_str()),
+            ("a", "checking…")
+        );
+        assert_eq!(s.badge(), Badge::Checking);
+        for filter in [Filter::Unsynced, Filter::Synced, Filter::NoUpstream] {
+            assert!(!s.passes(filter, row, 1.0, 0));
+        }
+        // On screen: in the first section the panel shows, not in "synced",
+        // which starts folded.
+        assert_eq!(s.categorized(s.in_order(), 0)[0].len(), 2);
+        assert_eq!(s.panel_order(), found);
+        assert!(s.known(&a).is_none());
+
+        s.checked(&a);
+        s.merge_status(RepoStatus {
+            path: a.clone(),
+            ..repo("a")
+        });
+        assert!(s.known(&a).is_some_and(|a| !a.waiting));
+        assert_eq!(s.checked_statuses().count(), 1);
+        // Kept for the next start: only what was looked at.
+        s.swept(0);
+        let kept = s.snapshot(|_| None).unwrap();
+        assert_eq!(kept.repos.len(), 1);
+        // Later finds are listed when their check is in, as before.
+        s.set_slot_repos(0, vec![a, b, root.join("c")], None);
+        assert_eq!(s.statuses.len(), 2);
     }
 
     #[test]

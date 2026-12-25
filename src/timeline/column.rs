@@ -15,6 +15,7 @@ use super::{
 use crate::git::RepoStatus;
 use crate::graph::{self, Class, Seg};
 use crate::history::{self, Ref};
+use crate::motion::{self, Rolling};
 use crate::repo_graph::RepoGraph;
 use crate::repo_info::Checkout;
 use crate::view::Palette;
@@ -37,6 +38,7 @@ pub(in crate::timeline) use geometry::ColumnGeo;
 pub(super) use geometry::bend_start;
 use geometry::{Geometry, Times};
 mod glance;
+mod glide;
 pub(in crate::timeline) use glance::Glance;
 
 /// A column's width.
@@ -57,6 +59,9 @@ pub(super) const LANE: f32 = 12.0;
 pub(super) const LANES: usize = 8;
 pub(super) const DOT: f32 = 4.0;
 const DOT_HOVER: f32 = 5.5;
+/// How strong the band behind the row under the mouse is, of the wash a
+/// button lights with.
+const ROW_LIT: f32 = 0.6;
 pub(super) const STROKE: f32 = 1.75;
 /// How wide the band under another worktree's line is.
 pub(super) const BAND: f32 = 10.0;
@@ -76,8 +81,8 @@ pub struct Column {
     pub title: AnyElement,
     /// The repo at a glance, under them; none until its history is read.
     pub glance: Option<AnyElement>,
-    /// The tree with its rows' words.
-    pub body: AnyElement,
+    /// The tree with its rows' words, when it was asked for.
+    pub body: Option<AnyElement>,
     /// With lines between its rows (the columns scroll together, so they
     /// run across the table): where each row in view ends, logical px
     /// down from its body's top, for [`row_lines`].
@@ -106,10 +111,17 @@ impl Timelines {
             .map_or((0.0, false), |slot| slot.shown_top(now))
     }
 
+    /// How many rows further down than its place `path`'s tree shows, as
+    /// new commits land.
+    fn column_slid(&self, path: &Path, now: Instant) -> f32 {
+        self.slots.get(path).map_or(0.0, |s| s.landing.slid(now).1)
+    }
+
     /// Scrolls a column `rows` rows down (negative: up), loading more
     /// history near the end. With the columns scrolled together, every
     /// column moves to the same row, as far as it has rows.
     fn scroll_column(&mut self, path: &Path, rows: f32, by: ScrollBy, cx: &mut Context<Self>) {
+        self.seek_commit = None;
         let together = self.state.read(cx).config.scroll_together;
         let Some(own) = self.slots.get(path).and_then(|s| {
             let g = s.graph.as_ref()?;
@@ -121,11 +133,7 @@ impl Timelines {
             // Go on from where the columns were scrolled together, unless
             // this column shows something else (scrolled before the setting
             // was on, or moved by a reload): then the rest line up with it.
-            let base = if (self.table_top.min(own.1) - own.0).abs() < 1e-3 {
-                self.table_top
-            } else {
-                own.0
-            };
+            let base = crate::motion::scrolled_from(self.table_top, own, 1e-3);
             let longest = self
                 .slots
                 .values()
@@ -138,7 +146,7 @@ impl Timelines {
         if together {
             self.table_top = to;
         }
-        let now = Instant::now();
+        let now = crate::motion::now();
         let mut more = Vec::new();
         for (p, slot) in self.slots.iter_mut() {
             if !together && p != path {
@@ -150,7 +158,8 @@ impl Timelines {
                 more.push(p.clone());
             }
             match by {
-                ScrollBy::Wheel => slot.glide_top_to(top, now),
+                ScrollBy::Wheel(step) => slot.glide_top_to(top, step, now),
+                ScrollBy::LetGo(speed) => slot.coast_top_to(top, speed, now),
                 ScrollBy::Drag => {
                     slot.top = top;
                     slot.top_glide = None;
@@ -175,11 +184,15 @@ impl Timelines {
             return;
         };
         let dirty = self.dirty_of(path, cx);
-        let geo = self.geometry(path, &g, dirty, top, Instant::now());
+        let geo = self.geometry(path, &g, dirty, top, crate::motion::now());
         // Up past its own first row, for columns scrolled together: they
         // may be further down than this one goes.
         let y = geo.start(top) + dy;
         let rows = geo.pos_at(y) - top + y.min(0.0) / ROW;
+        let by = match by {
+            ScrollBy::LetGo(speed) => ScrollBy::LetGo(speed * rows / dy),
+            ScrollBy::Wheel(_) | ScrollBy::Drag => by,
+        };
         self.scroll_column(path, rows, by, cx);
     }
 
@@ -194,6 +207,7 @@ impl Timelines {
             start: e.position,
             last: e.position,
             dragging: false,
+            speed: Default::default(),
         });
     }
 
@@ -209,9 +223,16 @@ impl Timelines {
                 return None;
             }
             p.dragging = true;
+            // The columns are taken hold of where they show.
+            for slot in self.slots.values_mut() {
+                slot.hold_top(crate::motion::now());
+            }
         }
         let (dx, dy) = (f32::from(at.x - p.last.x), f32::from(at.y - p.last.y));
         p.last = at;
+        let (across, down) = &mut p.speed;
+        across.moved(dx, crate::motion::now());
+        down.moved(dy, crate::motion::now());
         let path = p.path.clone();
         self.unhover();
         if dy != 0.0 {
@@ -224,12 +245,46 @@ impl Timelines {
         Some(dx)
     }
 
-    /// The button went up: a press that didn't move was a click.
-    pub fn release(&mut self, cx: &mut Context<Self>) {
-        let Some(p) = self.press.take() else { return };
-        if p.dragging {
-            return;
+    /// The mouse went down anywhere: columns a drag let go stay where they
+    /// are.
+    pub fn stop_coasting(&mut self, cx: &mut Context<Self>) {
+        let now = crate::motion::now();
+        let mut stopped = false;
+        for slot in self.slots.values_mut().filter(|s| s.coasting()) {
+            slot.hold_top(now);
+            stopped = true;
         }
+        if stopped {
+            cx.notify();
+        }
+    }
+
+    /// The button went up: a press that didn't move was a click. The
+    /// columns a drag lets go carry on; how fast it went sideways, px a
+    /// second, is for the window to carry the table on by.
+    pub fn release(&mut self, cx: &mut Context<Self>) -> Option<f32> {
+        let p = self.press.take()?;
+        if p.dragging {
+            // A flip about to start brings everything home itself.
+            if crate::flip::running(cx) {
+                return None;
+            }
+            let now = crate::motion::now();
+            let (across, down) = (p.speed.0.speed(now), -p.speed.1.speed(now));
+            // In time it is the ruler that was dragged: it stays put.
+            if !self.table_on()
+                && let Some(dy) = crate::motion::coast_distance(down)
+            {
+                self.scroll_column_px(&p.path, dy, ScrollBy::LetGo(down), cx);
+            }
+            return Some(across);
+        }
+        self.click(&p, cx);
+        None
+    }
+
+    /// A click on a column.
+    fn click(&mut self, p: &Press, cx: &mut Context<Self>) {
         // Side by side a double click on a stack's card opens it into the
         // stacks under it, across the table; one holding a single commit
         // shows all it has already.
@@ -290,9 +345,9 @@ impl Timelines {
             return;
         }
         self.table_top = 0.0;
-        let now = Instant::now();
+        let now = crate::motion::now();
         for slot in self.slots.values_mut() {
-            slot.glide_top_to(0.0, now);
+            slot.glide_top_to(0.0, crate::motion::Step::Notch, now);
         }
         self.unhover();
         cx.notify();
@@ -340,7 +395,7 @@ impl Timelines {
                     return;
                 }
             };
-            this.update(cx, |this, cx| {
+            Self::land(this, cx, move |this, cx| {
                 for id in ids {
                     this.stats_pending.remove(&id);
                     // A commit git couldn't show counts as no change, so it
@@ -349,20 +404,39 @@ impl Timelines {
                     this.keep_stat(id, stat);
                 }
                 cx.notify();
-            })
-            .ok();
+            });
         })
         .detach();
     }
 
+    /// The rows of `path`'s column that are lit, by position from its top,
+    /// and how strongly: its own under the mouse, and, `together` with the
+    /// other columns, the ones level with those in them.
+    fn lit_rows(&self, path: &Path, together: bool, now: Instant) -> Vec<(f32, f32)> {
+        self.grown
+            .iter()
+            .filter(|d| d.row && (together || d.repo == path))
+            .filter_map(|d| {
+                let g = self.slots.get(&d.repo)?.graph.as_deref()?;
+                let geo = Geometry::new(g, d.dirty, 0.0);
+                let pos = match d.dot {
+                    Dot::Commit(row) => geo.pos(row),
+                    Dot::Wip => geo.wip_pos,
+                };
+                Some((pos, d.size.shown(now, motion::STRENGTH_EPS).0))
+            })
+            .collect()
+    }
+
     /// One repo's column, for the scene to put together: what its header
-    /// says, and its tree under it.
+    /// says, and its tree under it, drawn by `tree`; with none, no body is
+    /// built, only what is told from one.
     pub fn column(
         this: &Entity<Timelines>,
         index: usize,
         status: &RepoStatus,
         p: &Palette,
-        tree: TreeBy,
+        tree: Option<TreeBy>,
         window: &Window,
         cx: &App,
     ) -> Column {
@@ -372,7 +446,7 @@ impl Timelines {
         let slot = t.slots.get(&path);
         let graph = slot.and_then(|s| s.graph.clone());
         let error = slot.and_then(|s| s.error.clone());
-        let now = Instant::now();
+        let now = crate::motion::now();
         let (top, gliding) = t.column_top(&path, now);
         let dirty = status.dirty;
         let grow = t.grow(&path, dirty, now);
@@ -386,6 +460,7 @@ impl Timelines {
         let len = t.length(Axis::Table);
         let moving = gliding
             || t.focus_moving(now)
+            || t.maxed_moving(now)
             || grow.going()
             || t.open_moving(now)
             || health_moving
@@ -424,6 +499,10 @@ impl Timelines {
                     .with_times(times.clone())
             })
             .unwrap_or_default();
+        // The lines between the rows, and the fades, are at their places as
+        // the tree glides to its own.
+        let placed = geo.clone();
+        let geo = geo.with_slid(t.column_slid(&path, now) * ROW);
         // Rows whose card shows: the mouse brings up no card over them.
         let mut quiet: Vec<usize> = tall
             .iter()
@@ -431,12 +510,29 @@ impl Timelines {
             .map(|t| t.pos)
             .collect();
 
-        let header = t.header(this, index, status, p, &colors);
+        let header = t.header(this, index, status, p, &colors, cx);
 
         let health_view = (health > 0.0).then(|| {
             let state = t.state.read(cx);
             let prs = state.prs.get(&path).cloned().unwrap_or_default();
-            super::health::view(index, status, graph.as_deref(), &prs, p, &colors).opacity(health)
+            let scroll = t
+                .health_scrolls
+                .borrow_mut()
+                .entry(path.clone())
+                .or_insert_with(|| Rolling::new(gpui::Axis::Vertical))
+                .clone();
+            scroll.step(window);
+            let clashes = state.fleet.flight.clashing(&path);
+            super::health::view(
+                index,
+                status,
+                graph.as_deref(),
+                (&prs, &clashes),
+                p,
+                &colors,
+                scroll,
+            )
+            .opacity(health)
         });
         // The rows' text, for the rows that fit the window; the body clips
         // the rest. An open row's cell shows its card under its first line.
@@ -471,14 +567,28 @@ impl Timelines {
             colors: &colors,
             p,
         };
+        // Where each row in view ends, for the lines between them.
+        let bottoms = match &graph {
+            Some(g) if together => row_bottoms(&placed, g, &in_view, top, tall_px),
+            _ => Vec::new(),
+        };
+        let mut column = Column {
+            checkout: header.checkout.into(),
+            status: header.label.into(),
+            title: header.title,
+            glance: header.glance,
+            body: None,
+            // Rows scrolled together line up across the table, so they
+            // get lines like the columns'.
+            lines: (together && health <= 0.0).then_some(bottoms),
+            time: time_e,
+        };
+        let Some(tree) = tree else {
+            return column;
+        };
         let texts = match graph.as_deref() {
             Some(g) => t.column_texts(this, draw(g), &rows, in_view.clone(), now),
             None => Vec::new(),
-        };
-        // Where each row in view ends, for the lines between them.
-        let bottoms = match &graph {
-            Some(g) if together => row_bottoms(&geo, g, &in_view, top, tall_px),
-            _ => Vec::new(),
         };
 
         // The commit opened whole, over the column's cards beside its
@@ -500,11 +610,18 @@ impl Timelines {
         // oldest commit: for the fades at its ends.
         let span = graph.as_ref().map(|g| {
             let last = geo.pos(g.commits.len().saturating_sub(1));
-            (geo.row_top(last) + geo.height(last as usize), g.end)
+            (placed.row_top(last) + placed.height(last as usize), g.end)
         });
         // Where its first row starts: above the body's top, scrolled.
-        let first_top = geo.row_top(0.0);
+        let first_top = placed.row_top(0.0);
+        // In time each row lies on a ground of its own, over any band.
+        let lit = match time_e > 0.0 {
+            true => Vec::new(),
+            false => t.lit_rows(&path, together, now),
+        };
         let painter = ColumnPaint {
+            lit,
+            lit_color: p.hover.opacity(ROW_LIT),
             graph,
             moving,
             tree,
@@ -540,17 +657,8 @@ impl Timelines {
                 .children(health_view)
         };
 
-        Column {
-            checkout: header.checkout.into(),
-            status: header.label.into(),
-            title: header.title,
-            glance: header.glance,
-            body: body.into_any_element(),
-            // Rows scrolled together line up across the table, so they
-            // get lines like the columns'.
-            lines: (together && health <= 0.0).then_some(bottoms),
-            time: time_e,
-        }
+        column.body = Some(body.into_any_element());
+        column
     }
 
     /// The rows' text for the rows of `g` in `in_view`, newest on top, a
@@ -740,7 +848,7 @@ impl Timelines {
         let lines = self
             .commit_card(d, f.row, CardText::Short(1))
             .unwrap_or_default();
-        let glow = self.focus_glow(&g.commits[f.row].id, Instant::now());
+        let glow = self.focus_glow(&g.commits[f.row].id, crate::motion::now());
         div()
             .absolute()
             .top(px(top))
@@ -946,10 +1054,13 @@ impl Timelines {
 /// How a scroll moves a column.
 #[derive(Clone, Copy)]
 enum ScrollBy {
-    /// It glides there.
-    Wheel,
+    /// It glides there, on from the speed it has.
+    Wheel(crate::motion::Step),
     /// It is there at once, as under a dragging mouse.
     Drag,
+    /// It carries on there from the speed a drag let it go at: rows a
+    /// second, or px for a scroll in px.
+    LetGo(f32),
 }
 
 /// Px a press may move and still be a click.
@@ -965,6 +1076,8 @@ pub(super) struct Press {
     start: Point<Pixels>,
     last: Point<Pixels>,
     dragging: bool,
+    /// How fast it goes, across and down.
+    speed: (crate::motion::DragSpeed, crate::motion::DragSpeed),
 }
 
 /// Px under an open cell's card.
@@ -1090,6 +1203,7 @@ impl Timelines {
         status: &RepoStatus,
         p: &Palette,
         colors: &Colors,
+        cx: &App,
     ) -> Head {
         let path = &status.path;
         let slot = self.slots.get(path);
@@ -1105,19 +1219,21 @@ impl Timelines {
         };
         let label = match error {
             Some(_) if status.error.is_none() => "history unreadable".to_string(),
-            _ => status.label(),
+            _ => self.standing(status, cx),
         };
         let repo = path.to_path_buf();
         let mut tip_lines = vec![
             (status.name.clone(), p.text),
             (label.clone(), crate::view::status_color(status, p)),
         ];
+        tip_lines.extend(self.main_failing(status, cx).map(|words| (words, p.red)));
         tip_lines.extend(crate::view::status_details(status, p));
         let title = div()
             .id(("column-title", index))
             .size_full()
             .tooltip(crate::view::tip(tip_lines, p))
             .cursor_pointer()
+            .child(motion::lit(p.wash(0.0), true))
             .on_click(move |_, _, cx| crate::view::open_repo(&repo, cx))
             .on_mouse_down(gpui::MouseButton::Right, {
                 let status = status.clone();
@@ -1134,7 +1250,6 @@ impl Timelines {
                 .summary_row(index, open, p, colors)
                 .cursor_pointer()
                 .rounded_sm()
-                .hover(|s| s.bg(p.hover))
                 .on_click(move |_, _, cx| {
                     timelines.update(cx, |t, cx| t.toggle_header(&toggle_path, cx));
                 });
@@ -1177,7 +1292,7 @@ pub fn row_lines(ys: &[f32], height: f32, s: f32) -> Vec<i32> {
 }
 
 /// A column's highest top: its last row.
-fn last_top(g: &RepoGraph) -> f32 {
+pub(super) fn last_top(g: &RepoGraph) -> f32 {
     (g.commits.len() as f32 - 1.0).max(0.0)
 }
 

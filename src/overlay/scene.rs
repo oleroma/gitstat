@@ -1,6 +1,7 @@
 //! The badge and its view, drawn: one element that lays out and paints the sheet, rows and plate.
 
 use super::*;
+use crate::motion;
 
 /// A repo's row in the view.
 pub(super) struct RowPart {
@@ -201,7 +202,9 @@ impl Scene {
         });
         // Scrolled past its end (rows went): back to it.
         if l.scroll != self.scroll {
-            cx.default_global::<OverlaySlot>().scroll = l.scroll;
+            let slot = cx.default_global::<OverlaySlot>();
+            slot.scroll = l.scroll;
+            slot.rolling = None;
         }
         let sh = |r: Rect| Rect::new(r.left + at.0, r.top + at.1, r.right + at.0, r.bottom + at.1);
         let down = |r: Rect, d: i32| Rect::new(r.left, r.top + d, r.right, r.bottom + d);
@@ -221,6 +224,7 @@ impl Scene {
                     colors: [p.green, p.amber, p.red],
                     track: p.hover,
                     checking,
+                    shown: None,
                 },
             )));
         }
@@ -518,7 +522,7 @@ impl Element for Scene {
                 let step = if d < 0.0 { strip } else { -strip };
                 let to = (slot.scroll + step).clamp(0, max_scroll);
                 if to != slot.scroll {
-                    slot.scroll = to;
+                    slot.roll(to, motion::step_of(e).settle(), motion::now());
                     window.refresh();
                     cx.stop_propagation();
                 }

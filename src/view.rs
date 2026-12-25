@@ -5,7 +5,9 @@ use crate::config::{Category, Section};
 use crate::git::RepoStatus;
 use crate::github::{Checks, Mergeable, Pr, PrState, Review};
 use crate::monitor::WatchMode;
+use crate::motion::{self, Rolling};
 use crate::panel;
+use crate::scene::lists::ListMotion;
 use crate::scene::text::text;
 use crate::state::{AppState, Input};
 use crate::timeline::Timelines;
@@ -18,14 +20,20 @@ use gpui::{
     WindowAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions, canvas, div, point,
     prelude::*, px, rgb, size,
 };
+use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
 
+mod day;
+mod digest;
+mod flight;
+mod glance;
+mod gliding;
 mod panel_scene;
 pub(crate) use panel_scene::put;
 mod prs;
 pub(crate) use prs::pr_tone;
-use prs::{prs_block, remote_problem_row};
+use prs::remote_problem_row;
 mod stage;
 mod window_scene;
 pub(crate) use window_scene::caption_font;
@@ -79,6 +87,13 @@ pub fn window_hwnd(cx: &mut App) -> Option<isize> {
         .update(cx, |_, window, _| crate::win::hwnd(window))
         .ok()
         .flatten()
+}
+
+/// Whether `window` is the big window.
+pub fn is_window(window: gpui::AnyWindowHandle, cx: &App) -> bool {
+    cx.try_global::<WindowSlot>()
+        .and_then(|s| s.handle)
+        .is_some_and(|h| gpui::AnyWindowHandle::from(h) == window)
 }
 
 /// The big window, while it is open.
@@ -157,6 +172,7 @@ fn show_window_as(cloaked: bool, cx: &mut App) {
                 window.activate_window();
                 crate::flip::note("big window: activated");
                 if let Some(h) = win::hwnd(window) {
+                    win::keep_refresh(h);
                     let dark = matches!(
                         window.appearance(),
                         WindowAppearance::Dark | WindowAppearance::VibrantDark
@@ -198,12 +214,22 @@ fn show_window_as(cloaked: bool, cx: &mut App) {
 /// true when it wasn't there already.
 pub fn glide_to_start(panel: bool, over: std::time::Duration, cx: &mut App) -> bool {
     let also = (!panel).then(|| PRS_SCROLL.with(Clone::clone));
-    glide_scroll(panel, point(px(0.), px(0.)), also, over, cx)
+    // From where the wheel has them now, if it still has.
+    let rolling = SCROLLS
+        .with(|s| s.borrow().get(panel))
+        .into_iter()
+        .chain(also.clone())
+        // Every one stops, not only the first.
+        .filter(Rolling::stop)
+        .count()
+        > 0;
+    let also = also.map(|r| r.scroll);
+    glide_scroll(panel, point(px(0.), px(0.)), (also, rolling), over, cx)
 }
 
 thread_local! {
     /// The big window's pull requests' own scroll, up and down.
-    static PRS_SCROLL: ScrollHandle = ScrollHandle::new();
+    static PRS_SCROLL: Rolling = Rolling::new(gpui::Axis::Vertical);
     /// Each view's latest glide (the list's, the table's), by number: a
     /// new one takes over from one under way.
     static GLIDES: std::cell::Cell<[u64; 2]> = const { std::cell::Cell::new([0; 2]) };
@@ -215,10 +241,64 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-/// Whether a list or table glide is under way.
+/// Whether a list or table glide is under way, or a view settles.
 pub fn gliding() -> bool {
     let now = std::time::Instant::now();
-    GLIDING.get().iter().flatten().any(|&until| now < until)
+    settling() || GLIDING.get().iter().flatten().any(|&until| now < until)
+}
+
+/// A view that says it settles is believed for this long: it says so again
+/// with every frame it draws.
+const SETTLES: std::time::Duration = std::time::Duration::from_millis(100);
+
+thread_local! {
+    /// Until when each view's parts are on their way to their places.
+    static SETTLING: std::cell::Cell<[Option<std::time::Instant>; 2]> =
+        const { std::cell::Cell::new([None; 2]) };
+}
+
+/// Whether a view's rows, or its health bar, are still on their way to
+/// their places.
+pub fn settling() -> bool {
+    let now = std::time::Instant::now();
+    SETTLING.get().iter().flatten().any(|&until| now < until)
+}
+
+/// `mode`'s view has parts on their way in the frame it draws, or has all
+/// of them in their places.
+pub fn note_settling(mode: Mode, on: bool) {
+    let mut settling = SETTLING.get();
+    settling[mode as usize] = on.then(|| std::time::Instant::now() + SETTLES);
+    SETTLING.set(settling);
+}
+
+/// `mode`'s view has something on its way in the frame it paints that it
+/// didn't know of as it laid itself out.
+fn settles(mode: Mode) {
+    note_settling(mode, true);
+}
+
+/// A check of `repo` started: the panel marks it, if it takes a while.
+/// Until then nothing is drawn for it.
+pub fn check_started(repo: PathBuf, cx: &mut App) {
+    let timer = cx
+        .background_executor()
+        .timer(crate::scene::lists::CHECK_SHOWS);
+    cx.spawn(async move |cx| {
+        timer.await;
+        cx.update(|cx| {
+            let still = cx.try_global::<Ui>().is_some_and(|ui| {
+                let since = ui.state.read(cx).in_flight.get(&repo);
+                since.is_some_and(|s| s.elapsed() >= crate::scene::lists::CHECK_SHOWS)
+            });
+            let panel = cx.try_global::<panel::PanelSlot>().and_then(|s| s.handle());
+            if still && let Some(panel) = panel {
+                panel.update(cx, |_, window, _| window.refresh()).ok();
+            }
+        })
+        .ok();
+    })
+    .detach();
 }
 
 /// When a glide last took its last step.
@@ -270,11 +350,12 @@ fn glide_step(window: &mut Window, g: Glide) {
 
 /// Moves the panel's list or the window's table to offset `to`, eased,
 /// a step each frame, taking over from a glide of it under way: true
-/// when it wasn't there already.
+/// when it wasn't there already, or was still `rolling`. `also` goes to its
+/// top with it.
 fn glide_scroll(
     panel: bool,
     to: gpui::Point<gpui::Pixels>,
-    also: Option<ScrollHandle>,
+    (also, rolling): (Option<ScrollHandle>, bool),
     over: std::time::Duration,
     cx: &mut App,
 ) -> bool {
@@ -288,12 +369,13 @@ fn glide_scroll(
     let (Some(handle), Some(scroll)) = (handle, SCROLLS.with(|s| s.borrow().get(panel))) else {
         return false;
     };
+    let scroll = scroll.scroll;
     let from = scroll.offset();
     let also = also
         .map(|h| (h.clone(), h.offset()))
         .filter(|(_, o)| f32::from(o.y).abs() >= 0.5);
     let near = |a: gpui::Pixels, b: gpui::Pixels| f32::from(a - b).abs() < 0.5;
-    if near(from.x, to.x) && near(from.y, to.y) && also.is_none() {
+    if near(from.x, to.x) && near(from.y, to.y) && also.is_none() && !rolling {
         return false;
     }
     let slot = usize::from(!panel);
@@ -330,16 +412,16 @@ fn glide_scroll(
     true
 }
 
-/// The open panel's list and big window's table scroll handles, kept apart
+/// The open panel's list's and big window's table's scrolls, kept apart
 /// from their views so they can be read and moved from anywhere.
 #[derive(Default)]
 struct Scrolls {
-    list: Option<ScrollHandle>,
-    table: Option<ScrollHandle>,
+    list: Option<Rolling>,
+    table: Option<Rolling>,
 }
 
 impl Scrolls {
-    fn get(&self, panel: bool) -> Option<ScrollHandle> {
+    fn get(&self, panel: bool) -> Option<Rolling> {
         if panel {
             self.list.clone()
         } else {
@@ -430,8 +512,38 @@ pub(crate) fn remember_place(window: &Window, cx: &mut App) {
     };
     cx.default_global::<LastPlace>().0 = Some(Some(place));
     if let (Some(file), Ok(text)) = (place_file(cx), serde_json::to_string(&place)) {
-        std::fs::write(file, text).ok();
+        // The flip back to the panel starts next: not on its time.
+        on_disk(move || {
+            std::fs::write(file, text).ok();
+        });
     }
+}
+
+/// Work with files left for the thread that does it, in order.
+type DiskWork = Box<dyn FnOnce() + Send>;
+
+/// Does `work` in its turn, off the UI thread.
+pub(crate) fn on_disk(work: impl FnOnce() + Send + 'static) {
+    static WORK: std::sync::OnceLock<std::sync::mpsc::Sender<DiskWork>> =
+        std::sync::OnceLock::new();
+    let queue = WORK.get_or_init(|| {
+        let (queue, work) = std::sync::mpsc::channel::<DiskWork>();
+        std::thread::spawn(move || work.into_iter().for_each(|work| work()));
+        queue
+    });
+    queue.send(Box::new(work)).ok();
+}
+
+/// Waits until the files asked for so far are written, as gitstat quits:
+/// not for ever, should the disk hang.
+pub fn flush_disk() {
+    /// The longest gitstat's quitting waits for the disk.
+    const LONGEST: std::time::Duration = std::time::Duration::from_secs(3);
+    let (done, wait) = std::sync::mpsc::channel();
+    on_disk(move || {
+        done.send(()).ok();
+    });
+    wait.recv_timeout(LONGEST).ok();
 }
 
 /// Notes where the big window is, if it is open, as gitstat quits.
@@ -618,9 +730,16 @@ pub struct StatusView {
     timelines: Option<Entity<Timelines>>,
     mode: Mode,
     /// Big mode's table of columns, scrolled sideways.
-    table: ScrollHandle,
+    table: Rolling,
     /// The panel's list, scrolled up and down.
-    list: ScrollHandle,
+    list: Rolling,
+    /// What moves by itself in the panel's list, its ↻ while a sweep runs,
+    /// and the health bar on its way to other counts.
+    lists: Rc<RefCell<ListMotion>>,
+    turn: motion::Turn,
+    shares: motion::Shares,
+    /// How lit the big window's title bar buttons are.
+    caption: [Rc<RefCell<motion::Glow>>; 3],
     focus: FocusHandle,
     /// The panel has been active once, so a deactivation now means the user
     /// clicked elsewhere rather than the foreground lock refusing us.
@@ -641,6 +760,8 @@ impl StatusView {
         cx.observe(&state, |_, _, cx| cx.notify()).detach();
         // A new panel or window starts unfiltered.
         state.update(cx, |s, _| s.filter.clear());
+        glance::opened(&state, cx);
+        gliding::opened(mode, cx);
         if mode == Mode::Window {
             cx.observe_in(&state, window, |this: &mut Self, state, window, cx| {
                 this.fit_to_repos(&state, window, cx)
@@ -648,6 +769,15 @@ impl StatusView {
             .detach();
         }
         let timelines = cx.try_global::<Ui>().map(|ui| ui.timelines.clone());
+        // With neither view open before, what came since the last look is
+        // new.
+        let other = match mode {
+            Mode::Panel => window_open(cx),
+            Mode::Window => panel::is_open(cx),
+        };
+        if let Some(t) = timelines.as_ref().filter(|_| !other) {
+            t.update(cx, |t, cx| t.looked_from(glance::since(), cx));
+        }
         if let Some(t) = &timelines {
             cx.observe(t, |_, _, cx| cx.notify()).detach();
         }
@@ -691,7 +821,8 @@ impl StatusView {
         // The root tracks this handle, so Esc reaches it without a click first.
         let focus = cx.focus_handle();
         focus.focus(window);
-        let (table, list) = (ScrollHandle::new(), ScrollHandle::new());
+        let table = Rolling::new(gpui::Axis::Horizontal);
+        let list = Rolling::new(gpui::Axis::Vertical);
         SCROLLS.with(|s| {
             let mut s = s.borrow_mut();
             match mode {
@@ -705,6 +836,10 @@ impl StatusView {
             mode,
             table,
             list,
+            lists: Default::default(),
+            turn: Default::default(),
+            shares: Default::default(),
+            caption: Default::default(),
             focus,
             seen_active: false,
             fit: None,
@@ -754,13 +889,13 @@ impl StatusView {
 
 /// How many rows the panel opens with, for its first size before it is
 /// measured: the unsynced repos, the collapsed "N synced" row, or the one
-/// empty-state line; then the pull requests unless folded.
+/// empty-state line; then what is in flight unless folded.
 pub fn panel_rows(state: &AppState) -> usize {
     use crate::config::Section;
     // A section's heading, and its rows unless folded.
     let section = |n: usize, s: Section| match n {
         0 => 0,
-        _ if state.folded(s) => 1,
+        _ if folded(state, s) => 1,
         n => n + 1,
     };
     let categories = state.config.categories();
@@ -772,22 +907,45 @@ pub fn panel_rows(state: &AppState) -> usize {
         .map(|(i, repos)| section(repos.len(), Section::Category(i as u8)))
         .sum::<usize>()
         .max(1);
-    // The pull requests' heading and rows, or the one GitHub problem line.
-    let prs = match state.open_prs().len() {
-        0 => usize::from(state.github_problem.is_some()),
-        n => section(n, Section::PullRequests),
-    };
-    repos + prs + section(state.remote_statuses.len(), Section::GithubOnly)
+    repos + flight::count(state) + section(state.remote_statuses.len(), Section::GithubOnly)
 }
 
-/// Folds or opens `section` everywhere, saved in config.json. Not while
-/// filtering, which shows every section open: nothing would change until
-/// the filter goes.
+/// Whether `section` is folded in the views: as config says, unless it was
+/// opened to show something in it, until they close.
+fn folded(state: &AppState, section: Section) -> bool {
+    state.folded(section) && !glance::opened_section(section)
+}
+
+/// The section `mode`'s view has the repo at `path` in, whatever the filter
+/// says; none when it doesn't show it.
+fn section_of(state: &AppState, path: &std::path::Path, mode: Mode) -> Option<Section> {
+    let at = |s: &&RepoStatus| s.path == path;
+    if state.remote_statuses.iter().any(|s| at(&s)) {
+        return Some(Section::GithubOnly);
+    }
+    let repo = state.statuses.iter().find(at)?;
+    let grouped = state.categorized(vec![repo], crate::state::unix_now());
+    let i = grouped.iter().position(|repos| !repos.is_empty())?;
+    let category = &state.config.categories()[i];
+    let shown = match mode {
+        Mode::Panel => category.panel,
+        Mode::Window => category.window,
+    };
+    shown.then_some(Section::Category(i as u8))
+}
+
+/// Folds or opens `section` everywhere, saved in config.json; one opened
+/// for this look alone folds again. Not while filtering, which shows every
+/// section open: nothing would change until the filter goes.
 fn fold(section: crate::config::Section) -> OnClick {
-    Box::new(move |_, _, cx| {
+    Box::new(move |_, window, cx| {
         if let Some(ui) = cx.try_global::<Ui>()
             && !ui.state.read(cx).filtering()
         {
+            if glance::fold_section(section) && ui.state.read(cx).config.folded(section) {
+                window.refresh();
+                return;
+            }
             let _ = ui
                 .input
                 .unbounded_send(Input::Action(crate::tray::TrayAction::Fold(section)));
@@ -840,7 +998,7 @@ pub(crate) fn table_cells(state: &AppState) -> Vec<Cell<'_>> {
             continue;
         }
         cells.push(Cell::Spine(section, repos.len(), Chips::of(&repos)));
-        if !state.folded(section) {
+        if !folded(state, section) {
             cells.extend(repos.into_iter().map(Cell::Repo));
         }
     }
@@ -965,7 +1123,7 @@ pub(crate) fn spine(
         .size_full()
         .pt_2()
         .cursor_pointer()
-        .hover(|s| s.bg(p.hover))
+        .child(motion::lit(p.wash(0.0), true))
         .text_xs()
         .text_color(color)
         // The panel's heading turned a quarter turn anticlockwise: its
@@ -1018,8 +1176,17 @@ fn mode_text(mode: &WatchMode) -> String {
     }
 }
 
+/// The colour a repo's row says how it stands in: [`status_color`], or red
+/// while its default branch's checks fail.
+fn repo_color(s: &RepoStatus, state: &AppState, p: &Palette) -> Hsla {
+    match state.fleet.main_failing.contains_key(&s.path) {
+        true => p.red,
+        false => status_color(s, p),
+    }
+}
+
 pub(crate) fn status_color(s: &RepoStatus, p: &Palette) -> Hsla {
-    if s.remote_only {
+    if s.remote_only || s.waiting {
         p.muted
     } else if s.error.is_some() || s.is_diverged() || s.behind > 0 {
         p.red
@@ -1031,7 +1198,7 @@ pub(crate) fn status_color(s: &RepoStatus, p: &Palette) -> Hsla {
 }
 
 /// One repo; a click opens its folder (and closes the panel).
-fn repo_row(index: usize, s: &RepoStatus, p: &Palette, mode: Mode, cx: &App) -> AnyElement {
+fn repo_row(s: &RepoStatus, p: &Palette, mode: Mode, cx: &App) -> AnyElement {
     let color = status_color(s, p);
     let path = s.path.clone();
     let (py, gap) = match mode {
@@ -1039,14 +1206,14 @@ fn repo_row(index: usize, s: &RepoStatus, p: &Palette, mode: Mode, cx: &App) -> 
         Mode::Window => (px(8.), px(12.)),
     };
     div()
-        .id(("repo", index))
+        .id(ElementId::Path(path.as_path().into()))
         .flex()
         .items_center()
         .gap(gap)
         .px_4()
         .py(py)
         .cursor_pointer()
-        .hover(|style| style.bg(p.hover))
+        .child(motion::lit(p.wash(0.0), true))
         .on_click(move |_, window, cx| {
             open_repo(&path, cx);
             if mode == Mode::Panel {
@@ -1094,23 +1261,22 @@ fn titles(state: &AppState, p: &Palette) -> (SharedString, Hsla, String) {
     let unsynced = state.unsynced();
     let problem = state.problem();
     let sweeping = state.sweeping;
+    let known = crate::tray::known(state);
     let headline: SharedString = crate::tray::summary(
         &TraySnapshot {
             statuses: &state.statuses,
             checking: sweeping,
-            has_result: state.has_result,
+            has_result: known,
             problem: problem.as_deref(),
             incomplete: state.capped.is_some(),
         },
         unsynced,
     )
     .into();
-    let headline_color = if problem.is_some() || unsynced > 0 {
-        p.red
-    } else if state.has_result {
-        p.green
-    } else {
-        p.muted
+    let headline_color = match (&problem, known) {
+        (None, false) => p.muted,
+        (None, true) if unsynced == 0 => p.green,
+        _ => p.red,
     };
     let roots = state.config.roots();
     let mut subline = roots
@@ -1140,9 +1306,14 @@ fn titles(state: &AppState, p: &Palette) -> (SharedString, Hsla, String) {
 
 impl Render for StatusView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        motion::begin_frame(cx);
+        glance::step(self.state.read(cx), cx);
         if self.mode == Mode::Panel {
+            self.list.step(window);
             return self.render_panel(window, cx);
         }
+        self.table.step(window);
+        PRS_SCROLL.with(|r| r.step(window));
         self.render_window(window, cx)
     }
 }
@@ -1264,7 +1435,7 @@ pub(crate) fn title_bar_rgb(dark: bool) -> u32 {
 }
 
 /// Repos synced, with local work, and needing a look.
-pub(crate) fn tone_counts(statuses: &[RepoStatus]) -> [usize; 3] {
+pub(crate) fn tone_counts<'a>(statuses: impl IntoIterator<Item = &'a RepoStatus>) -> [usize; 3] {
     let mut counts = [0usize; 3];
     for s in statuses {
         let i = match crate::icon::FolderState::of(s).tone() {
@@ -1354,14 +1525,22 @@ pub(crate) fn tip(
     lines: Vec<(String, Hsla)>,
     p: &Palette,
 ) -> impl Fn(&mut Window, &mut App) -> gpui::AnyView + 'static {
-    let lines: Vec<(SharedString, Hsla)> = lines.into_iter().map(|(t, c)| (t.into(), c)).collect();
+    tip_by(move |_| lines.clone(), p)
+}
+
+/// The same for lines worked out only as it comes up.
+pub(crate) fn tip_by(
+    lines: impl Fn(&App) -> Vec<(String, Hsla)> + 'static,
+    p: &Palette,
+) -> impl Fn(&mut Window, &mut App) -> gpui::AnyView + 'static {
     let (bg, border) = (p.bg, p.border);
     move |_, cx| {
+        let lines = lines(cx);
         // Nothing is pointed at while the views turn into one another.
-        if crate::flip::running(cx) {
+        if crate::flip::running(cx) || lines.is_empty() {
             return cx.new(|_| gpui::EmptyView).into();
         }
-        let lines = lines.clone();
+        let lines = lines.into_iter().map(|(t, c)| (t.into(), c)).collect();
         cx.new(|_| Tip { lines, bg, border }).into()
     }
 }
@@ -1373,17 +1552,32 @@ pub struct Palette {
     pub bg: Hsla,
     pub surface: Hsla,
     pub hover: Hsla,
+    /// What is pressed, a step on from `hover`.
+    pub press: Hsla,
     pub border: Hsla,
     pub text: Hsla,
     pub muted: Hsla,
     pub green: Hsla,
     pub red: Hsla,
     pub amber: Hsla,
+    /// Agents' commits, and what was merged, as on the trees.
+    pub blue: Hsla,
+    pub purple: Hsla,
     pub button: Hsla,
     pub button_text: Hsla,
 }
 
 impl Palette {
+    /// The wash of what the mouse can press, its corners rounded by
+    /// `radius`.
+    pub(crate) fn wash(&self, radius: f32) -> motion::LitLook {
+        motion::LitLook {
+            hover: self.hover,
+            press: self.press,
+            radii: gpui::Corners::all(px(radius)),
+        }
+    }
+
     pub fn for_appearance(appearance: WindowAppearance) -> Self {
         let dark = matches!(
             appearance,
@@ -1395,12 +1589,15 @@ impl Palette {
                 bg: rgb(0x1e1f22).into(),
                 surface: rgb(0x2b2d31).into(),
                 hover: rgb(0x35373c).into(),
+                press: rgb(0x404249).into(),
                 border: rgb(0x3a3c42).into(),
                 text: rgb(0xe8e8ea).into(),
                 muted: rgb(0x9a9ca3).into(),
                 green: rgb(0x3fb950).into(),
                 red: rgb(0xf26b6b).into(),
                 amber: rgb(0xd6a33b).into(),
+                blue: rgb(0x4493f8).into(),
+                purple: rgb(0xa371f7).into(),
                 button: rgb(0x3d6fe0).into(),
                 button_text: rgb(0xffffff).into(),
             }
@@ -1410,12 +1607,15 @@ impl Palette {
                 bg: rgb(0xf6f7f9).into(),
                 surface: rgb(0xffffff).into(),
                 hover: rgb(0xeef0f4).into(),
+                press: rgb(0xe0e4ea).into(),
                 border: rgb(0xdcdfe5).into(),
                 text: rgb(0x1f2328).into(),
                 muted: rgb(0x656d76).into(),
                 green: rgb(0x1a7f37).into(),
                 red: rgb(0xcf222e).into(),
                 amber: rgb(0x9a6700).into(),
+                blue: rgb(0x0969da).into(),
+                purple: rgb(0x8250df).into(),
                 button: rgb(0x2f5fd0).into(),
                 button_text: rgb(0xffffff).into(),
             }

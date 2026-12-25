@@ -1,6 +1,8 @@
 //! Painting a column: its body, ends, rows, and the mouse and wheel on it.
 
 use super::*;
+use crate::motion::Washes;
+use crate::timeline::alive;
 
 /// A column that is wholly its health: still read again when its repo
 /// changes, for the health's branches and activity.
@@ -116,9 +118,10 @@ pub(super) fn column_wheel(
             return;
         }
         cx.stop_propagation();
+        let step = crate::motion::step_of(e);
         entity.update(cx, |t, cx| {
             if !t.table_on() {
-                t.scroll_column_px(&path, -y, ScrollBy::Wheel, cx)
+                t.scroll_column_px(&path, -y, ScrollBy::Wheel(step), cx)
             } else if e.modifiers.control && t.layout(Axis::Table).is_some() {
                 t.flip_stack(&path, e.position.y, y, cx)
             } else if e.modifiers.control {
@@ -160,6 +163,9 @@ pub(super) struct ColumnPaint {
     pub(super) guides: Arc<Vec<(f32, f32)>>,
     pub(super) time_e: f32,
     pub(super) colors: Colors,
+    /// The rows lit under the mouse, by position, and how strongly.
+    pub(super) lit: Vec<(f32, f32)>,
+    pub(super) lit_color: Hsla,
     pub(super) geo: Geometry,
     pub(super) grow: Grow,
     pub(super) copied: Option<usize>,
@@ -201,22 +207,48 @@ impl ColumnPaint {
                 }
                 window.insert_hitbox(bounds, HitboxBehavior::Normal)
             },
-            move |bounds, hitbox, window, _cx| self.paint(bounds, hitbox, window),
+            move |bounds, hitbox, window, cx| self.paint(bounds, hitbox, window, cx),
         )
         .absolute()
         .inset_0()
         .into_any_element()
     }
 
-    pub(super) fn paint(self, bounds: Bounds<Pixels>, hitbox: Hitbox, window: &mut Window) {
+    pub(super) fn paint(
+        self,
+        bounds: Bounds<Pixels>,
+        hitbox: Hitbox,
+        window: &mut Window,
+        cx: &App,
+    ) {
         let Some(g) = self.graph else { return };
         if self.moving {
             window.request_animation_frame();
         }
         if self.tree == TreeBy::Flip {
+            // The flip draws the tree: here only what glows on it.
+            window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                paint_halos(bounds, &g, &self.geo, &self.grow, &self.colors, window);
+            });
             return;
         }
+        // Gone before a flip out of the window starts.
+        if self.lit.iter().any(|(_, k)| *k > 0.0)
+            && crate::flip::washes(window, cx) == Washes::Released
+        {
+            crate::motion::note_wash();
+        }
         let dots = window.with_content_mask(Some(ContentMask { bounds }), |window| {
+            // From line to line, which lie at a px's start.
+            let s = window.scale_factor();
+            let line = |y: f32| bounds.top() + px((y * s).floor() / s);
+            for &(pos, k) in &self.lit {
+                let top = self.geo.row_top(pos);
+                let (top, bottom) = (line(top), line(top + self.geo.height(pos as usize)));
+                let band =
+                    Bounds::from_corners(point(bounds.left(), top), point(bounds.right(), bottom));
+                window.paint_quad(gpui::fill(band, self.lit_color.opacity(k)));
+            }
             table_ruler::paint_guides(bounds, &self.guides, self.time_e, &self.colors, window);
             paint_column(
                 bounds,
@@ -466,21 +498,66 @@ pub(super) fn paint_column(
             color
         };
         let head = g.ctx.refs.is_head(&g.commits[row].id);
-        let r = grow.radius(Dot::Commit(row), DOT, DOT_HOVER);
+        // A new commit's dot grows into its place.
+        let born = grow.born(row);
+        let r = grow.radius(Dot::Commit(row), DOT, DOT_HOVER) * born;
         let c = (f32::from(center.x), f32::from(center.y));
         if copied == Some(row) {
             let ring = r + 3.0;
             ink::circle(window, c, ring, None, Some((1.0, colors.head, false)));
         }
+        if born <= 0.0 {
+            continue;
+        }
         if head {
-            ink::circle(window, c, r + 3.5, Some(colors.head.opacity(0.22)), None);
+            ink::circle(
+                window,
+                c,
+                r + 3.5 * born,
+                Some(colors.head.opacity(0.22)),
+                None,
+            );
             ink::circle(window, c, r, Some(colors.head), None);
         } else if node.class == Class::Unpulled || node.merge {
             let r = if node.merge { r - 0.5 } else { r };
-            ink::circle(window, c, r, Some(colors.bg), Some((1.75, color, false)));
+            let ring = (1.75 * born, color, false);
+            ink::circle(window, c, r, Some(colors.bg), Some(ring));
         } else {
             ink::circle(window, c, r, Some(color), None);
         }
+        let shown = if head { colors.head } else { color };
+        let glow = grow.glow(row, &g.commits[row].id);
+        alive::glow(window, c, r, shown, glow);
     }
     dots
+}
+
+/// The halos alone, where [`paint_column`] puts them.
+fn paint_halos(
+    bounds: Bounds<Pixels>,
+    g: &RepoGraph,
+    geo: &Geometry,
+    grow: &Grow,
+    colors: &Colors,
+    window: &mut Window,
+) {
+    let rows = g.layout.nodes.len();
+    let s = window.scale_factor();
+    let o = (f32::from(bounds.left()), f32::from(bounds.top()));
+    let span = geo.rows_in(bounds.size.height);
+    for row in span.start.saturating_sub(1)..(span.end + 1).min(rows) {
+        let id = &g.commits[row].id;
+        let glow = grow.glow(row, id);
+        if glow.0 <= 0.0 {
+            continue;
+        }
+        let lane = g.layout.nodes[row].lane;
+        let color = match (g.ctx.refs.is_head(id), lane >= LANES) {
+            (true, _) => colors.head,
+            (false, true) => colors.node(g, row).opacity(0.5),
+            (false, false) => colors.node(g, row),
+        };
+        let c = geo.at(s, o, rows, row as f32, lane as f32);
+        alive::glow(window, c, DOT, color, glow);
+    }
 }

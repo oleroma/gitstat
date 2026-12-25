@@ -352,12 +352,24 @@ pub(crate) fn segmented<const N: usize>(
     words: [(&'static str, bool); N],
     p: &Palette,
 ) -> [(gpui::Stateful<gpui::Div>, usize); N] {
-    let (hover, on_bg, border, text, muted) = (p.hover, p.border, p.border, p.text, p.muted);
+    let (on_bg, border, text, muted) = (p.border, p.border, p.text, p.muted);
     let mut i = 0;
     words.map(|(w, on)| {
         let k = i;
         i += 1;
         let r = px(chrono::BUTTON / 2.0);
+        // Inside its border, round where the control ends.
+        let round = |end: bool| if end { r - px(1.0) } else { px(0.0) };
+        let (first, last) = (round(k == 0), round(k + 1 == N));
+        let look = crate::motion::LitLook {
+            radii: gpui::Corners {
+                top_left: first,
+                bottom_left: first,
+                top_right: last,
+                bottom_right: last,
+            },
+            ..p.wash(0.0)
+        };
         let b = div()
             .id(gpui::ElementId::Name(format!("{key}-{k}").into()))
             .h(px(chrono::BUTTON))
@@ -374,7 +386,8 @@ pub(crate) fn segmented<const N: usize>(
             .cursor_pointer()
             .text_color(if on { text } else { muted })
             .when(on, |d| d.bg(on_bg).font_weight(gpui::FontWeight::SEMIBOLD))
-            .hover(move |d| d.bg(hover).text_color(text))
+            .hover(move |d| d.text_color(text))
+            .child(crate::motion::lit(look, true))
             .child(w)
             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation());
         (b, k)
@@ -534,7 +547,7 @@ impl Timelines {
     /// under the mouse in or out.
     pub fn ruler_bar(this: &Entity<Timelines>, p: &Palette, cx: &App) -> (f32, Option<AnyElement>) {
         let t = this.read(cx);
-        let now = Instant::now();
+        let now = crate::motion::now();
         let open = t
             .chrono
             .values()

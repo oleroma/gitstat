@@ -60,10 +60,28 @@ the taskbar. Unsynced repos come first, worst first; the synced ones are
 folded into one "✓ N synced" row that expands on click. A repo that needs
 something has an edge in its status colour, and the header sums them up: a
 thin bar and counts of synced (✓), local-work (●) and needs-a-look (!)
-repos. Double-click a repo's name to open its row into its chronology, and
+repos. A row being checked has a thin line at its right edge. Double-click a
+repo's name to open its row into its chronology, and
 again to close it; right-click it for its menu. ↻ fetches every repo now, ⧉
 turns the panel into the status window and ⚙ opens the settings. The panel
 closes when you click elsewhere, press Esc or click the tray icon again.
+
+Under the health bar runs **the last 24 hours**: a bar for each quarter of an
+hour, agents' commits in blue and yours in grey, a thin line where you last
+looked, and how many commits came in over the last hour. Rest the mouse on a
+bar for its repos, or click it to glide every tree to that time. Beside the
+panel's summary stands how much [in flight](#in-flight) needs you and how
+much is being worked on; a click glides to that list.
+
+After 15 minutes away, a line under the header says what came in **since you
+looked**: commits, branches, merges and failures. Click it for a row per repo;
+a click on one glides its tree to the oldest commit you haven't seen, opening
+a folded section for as long as you look. Esc or another click folds the line.
+Right after gitstat starts, the line glides in once the first fetches are
+done, if there is news. In the trees, commits you haven't seen have a **halo**
+around their dot until you rest the mouse on them. Right-click the line, or the strip of the last 24
+hours, to copy that work as Markdown: a heading per repo and a line per piece
+of work. The menu says so when the work kept starts later than that. Both are in the window too.
 
 **Double-click** the tray icon to open the **status window**, a normal window
 with every repo and a **Refresh now** button. Opening it from the panel
@@ -76,9 +94,14 @@ name or branch holds what you typed are listed, with every section open.
 Backspace takes a letter off, Enter opens the first repo listed, and Esc
 clears the filter (a second Esc closes).
 
+In the panel, **↑** and **↓** mark a row, **→** opens it into its chronology
+and **←** closes that, and Enter opens the marked repo.
+
 **Right-click** a repo, in the panel or the window, for its menu: **Open
 folder**, **Open terminal here** (Windows Terminal, or PowerShell without
 it), **Open in VS Code** (when `code` is on the `PATH`), **Open on GitHub**,
+**Open session** (when the commit checked out links to the agent session that
+made it; a commit's card has the link too),
 **Copy branch name**, **Copy path**, **Fetch now** (also the way to retry a
 failed fetch) and **Hide this repo**, which adds it to `ignore`. A GitHub
 repo with no clone here offers only its page and hiding.
@@ -102,7 +125,8 @@ its sync state.
 Below the header runs the repo's history, newest at the top. The wheel
 over it scrolls it; anywhere else in the window, column headers included, the
 wheel scrolls the table sideways. Pressing and dragging pans the table
-sideways, up and down or diagonally. A double-click on the health bar takes
+sideways, up and down or diagonally; let go while moving, it carries on until
+the next press. A double-click on the health bar takes
 every column back to its top. With
 **Settings ▸ Status views ▸ Scroll columns together** (on by default) every column scrolls with it, row
 for row like the panel's strips, and thin lines between the rows line them
@@ -232,7 +256,8 @@ off, a left-click shows the menu. The right-click menu is always there.
 
 **Settings ▸ Icon and badge ▸ Notifications** can have Windows tell you when
 a pull request in your repos asks for your review, when one is opened, when
-an open pull request's checks fail, when a fetch finds a repo behind its
+an open pull request's checks fail, when one has gone quiet with its checks
+passed and is ready for you, when a fetch finds a repo behind its
 remote, when a fetch brings in a branch that wasn't there, or when it brings
 in new commits on any remote branch (with their count; your own pushes
 don't count). Each is off until you turn it on. They come from the tray icon, several changes
@@ -346,14 +371,43 @@ If the file can't be used, the folder shows the status icon and the panel
 counts it as skipped until the file changes. If it can't be read, or takes
 more than 10 seconds to draw, gitstat tries again on a later check.
 
-### GitHub pull requests
+### In flight
+
+At the bottom of the panel, and under the columns in the window, gitstat
+lists the work under way in every repo: each open pull request, and each
+branch without one that isn't merged and had a commit in the last two weeks.
+What needs you comes first, by the longest wait, with an edge in its colour:
+your review, failed checks, conflicts and changes asked (red or amber), and
+pull requests that have gone quiet with their checks passed (green,
+"ready"). Then what is being worked on, and what is quiet. After eight rows
+the rest folds under a line such as "2 more · 9 older"; older is what had no
+commit for three days, or what you set aside. A click on the heading folds
+the list. As things change, rows glide to their new places, but not while the
+mouse is over the list: they keep their order until it leaves.
+
+Each row shows its repo, its title (or branch), how it stands and for how
+long. While checks run, its dot is a **ring** that fills as they finish, with
+how many are done and about how long is left. The name of a failed check
+opens its page. **⇄** and a branch name says that merging the two branches
+would conflict: gitstat tries the merge in a folder of its own and changes
+nothing in the repo. Rest the mouse on a row for its number, branch, author,
+review and checks, what it clashes with and in which files, how far it is
+behind the default branch, and what is worth a look, such as removed tests or
+changed CI. The clashing branches of one repo are also listed in its health
+view.
+
+Click a row to open its pull request, or without one to show its newest
+commit in the tree. Right-click it for **Open pull request**, **Open
+session** (the agent session its commits link to), **Open folder** (where the
+branch is checked out), **Copy branch name** and **Set aside until it
+changes**.
+
+A repo whose default branch fails its checks says `main failing` in red
+beside its name, with since when and which check in the tooltip.
 
 **Settings ▸ GitHub ▸ Pull requests** (`"github_prs": true`, on by default)
-lists the open pull requests of every repo whose `origin` is on GitHub at the
-bottom of the panel: review requests for you first, then ones with failing
-checks, conflicts or requested changes, then the rest. Each row shows the
-repo's icon, the number and title, and its checks, review and merge state;
-hover for the branch and author, click to open it in the browser.
+is what reads the pull requests and checks; without it the list has branches
+only.
 
 gitstat reads them through the [GitHub CLI](https://cli.github.com/), so
 `gh` must be on the `PATH` and signed in (`gh auth login`); gitstat stores no
@@ -418,9 +472,11 @@ repos it only notices folders appearing or going within `depth` levels, so
 the rest of a watched drive costs next to nothing. The search for new repos
 runs in the background, within about 5 seconds of a folder change even while
 the disk stays busy, and is spaced out so that on a big folder it is never
-searching more than a tenth of the time. It never checks the
-same repo more than once every 2 seconds, and doesn't wake up at all while
-nothing changes. Its own `git status` runs with `GIT_OPTIONAL_LOCKS=0`, so it
+searching more than a tenth of the time. A commit or a moved branch is looked
+at about a quarter of a second later, whatever else is being written or
+fetched. It waits at least 2 seconds before it checks the same repo's files
+again, and after a commit a few times as long as the last check took, and
+doesn't wake up at all while nothing changes. Its own `git status` runs with `GIT_OPTIONAL_LOCKS=0`, so it
 never rewrites `.git/index` or collides with your `index.lock`.
 
 **Remote changes** can't be seen locally, so every `interval_minutes` gitstat
@@ -436,6 +492,22 @@ local check; a repo the poll finds newly pushed to is fetched right away,
 without waiting for the sweep. Every sixth sweep, the first one and
 **Refresh now** still fetch every repo, which also covers other remotes
 and deleted branches.
+
+Worktrees of one repo share a fetch. When gitstat starts, what each repo's own
+files say shows first, with *checking…* beside it until the fetches are in.
+
+**At startup** the last run's state shows at once: every repo with its status,
+its tree and its pull requests, and the GitHub repos not cloned here. The icon
+and the badge say *checking…* until every repo has been looked at, each repo is
+replaced as its own check comes in, and what changed while gitstat was off
+sends no notifications. A tree whose branches haven't moved is kept rather than
+read again. The state is saved at most once a minute while things change, and
+on quit, in `%LOCALAPPDATA%\gitstat\snapshot.jsonl`. It holds the newest 300
+commits' messages of each repo and the pull requests' titles, 8 MB at most (the
+repos lowest in the panel then go without their trees), and leaves out hidden
+repos and what is turned off in the settings. Without the file, or with other
+folders in the config, the repos found are listed as *checking…* until their
+check is in.
 
 If the watch fails, the panel's footer says *Polling* and gitstat checks every
 repo once a minute until it can watch again. Untick **Watch for changes** (or
@@ -519,7 +591,8 @@ from an older version keeps working:
     "checks_failed": false,
     "behind": false,
     "new_branch": false,
-    "new_commits": false
+    "new_commits": false,
+    "ready": false
   }
 }
 ```
@@ -557,16 +630,16 @@ from an older version keeps working:
 | `float.cards` | true | A commit's card when the mouse rests on its dot in the floating view. |
 | `folder_icons` | false | Status icons on the repo folders, see above. Setting it by hand skips the confirmation. |
 | `folder_icon_mode` | `status` | `status` for the status folders, `repo-svg` for each repo's own `.gitstat/icon.svg` where it has one, see [Repo icons](#repo-icons). Only matters while `folder_icons` is on. |
-| `github_prs` | true | **Settings ▸ GitHub ▸ Pull requests**: open pull requests in the panel and big mode, read through `gh`, see [GitHub pull requests](#github-pull-requests). Also lets a sweep skip fetching repos with no new push, see [How status stays current](#how-status-stays-current). |
+| `github_prs` | true | **Settings ▸ GitHub ▸ Pull requests**: open pull requests in the panel and big mode, read through `gh`, see [In flight](#in-flight). Also lets a sweep skip fetching repos with no new push, see [How status stays current](#how-status-stays-current). |
 | `github_repos` | true | **Settings ▸ GitHub ▸ Repos not cloned here**: the signed-in account's GitHub repos with no clone under `path`, read through `gh`, see [GitHub repos not cloned here](#github-repos-not-cloned-here). |
-| `badge_number` | `unsynced` | **Settings ▸ Icon and badge ▸ Number on the icon and badge**: what the number on the tray icon and the badge counts. `unsynced`, `dirty`, `ahead`, `behind`, `pull-requests`, `pull-requests-for-you` or `review-requests`. |
+| `badge_number` | `unsynced` | **Settings ▸ Icon and badge ▸ Number on the icon and badge**: what the number on the tray icon and the badge counts. `unsynced`, `dirty`, `ahead`, `behind`, `pull-requests`, `pull-requests-for-you`, `review-requests` or `needs-you` (what is [in flight](#in-flight) and needs you). |
 | `sort` | `name` | **Settings ▸ Status views ▸ Sort repos by**: the order of the repos in the panel and the big view. `name`, `status`, `last-commit`, `last-worked`, `last-pull-request`, `open-pull-requests` or `hanging-branches`. |
 | `repo_click` | `folder` | **Settings ▸ Status views ▸ Clicking a repo opens**: what a click on a repo (its name in big mode, or in the menu) opens. `folder` for its folder, `github` for its GitHub page; a repo whose `origin` isn't on GitHub opens its folder either way. |
 | `flip_animation` | true | **Settings ▸ Status views ▸ Flip animation**: opening the window from the panel turns the panel into it, and closing turns it back. |
 | `flip_ms` | 560 | **Flip speed**: how long the flip takes, in ms. Fast 350, Normal 560, Slow 900, Very slow 5000 (for looking at each frame). |
 | `panel_slide_ms` | 150 | **Panel slides in**: how long the panel takes to slide in from the taskbar, in ms; 0 shows it at once. Very slow is 1500. |
 | `ignore` | `[]` | Repos to leave out entirely, by name, with `*` for any run of characters, see [Which repos](#which-repos). **Hide this repo** in a repo's right-click menu adds to it. |
-| `notify.review_requested`, `notify.new_pr`, `notify.checks_failed`, `notify.behind`, `notify.new_branch`, `notify.new_commits` | false | **Settings ▸ Icon and badge ▸ Notifications**, see [Notifications](#notifications). |
+| `notify.review_requested`, `notify.new_pr`, `notify.checks_failed`, `notify.behind`, `notify.new_branch`, `notify.new_commits`, `notify.ready` | false | **Settings ▸ Icon and badge ▸ Notifications**, see [Notifications](#notifications). |
 
 Edits apply within about a second, without a restart. **Edit config.json** in
 the panel's footer opens the file. The menu's toggles write the file too;
@@ -657,8 +730,8 @@ be read keeps showing what was read last.
   once, with the commits GitHub has that the clone doesn't yet; the widget keeps drawing what GitHub sent.
 - **Refresh**: pulling down in the vertical view reads only the repo on
   screen; in the rows view it reads them all, as ↻ at the top does.
-- **Pull requests**: under the rows, every open pull request, as at the
-  bottom of the PC's panel: those asking your review first, then those with
+- **Pull requests**: under the rows, every open pull request (the
+  phone has no branches in flight): those asking your review first, then those with
   failing checks, conflicts or changes asked for, drafts last. One from a fork says so. Each shows its
   repo, number, title, branch and author, and what stands in its way; a tap
   opens it on GitHub.
@@ -698,16 +771,33 @@ folder-icon tests. They also run on Linux, where only `--once` is available.
 
 - `src/git.rs` finds the repos (a breadth-first walk down to `depth`) and
   runs `git fetch` and `git status --porcelain=v2 --branch` in each one, with
-  no console windows and no optional locks.
+  no console windows and no optional locks. `src/repo_refs.rs` reads a repo's
+  refs in one call for the check and its tree, and keeps what git worked out
+  from them until they move; worktrees of one repo share it.
 - `src/monitor.rs` is the scheduler thread: one recursive watch on the root
-  ([notify](https://crates.io/crates/notify)), the fetch sweep, and up to six
-  checks at a time. `src/watch.rs` decides which events matter and debounces
+  ([notify](https://crates.io/crates/notify)), the fetch sweep, up to six
+  fetches at a time, and four to eight checks that don't fetch beside them. `src/watch.rs` decides which events matter and debounces
   them.
+- `src/snapshot.rs` keeps the last state on disk for the next start, with each
+  tree as `src/repo_graph/saved.rs` takes it apart and puts it together again.
 - `src/app.rs` is the GPUI app: startup, and one loop that handles tray,
   monitor and badge input in batches. It wakes only on input.
 - `src/view.rs`, `src/panel.rs` and `src/overlay.rs` are the status window,
   the flyout panel and the corner badge; `src/layout.rs` and `src/win.rs`
   place them.
+- `src/view/panel_scene.rs` and `src/view/window_scene.rs` draw the panel and
+  the window from `src/scene/`, which says where each part goes;
+  `src/view/flight.rs` is the in flight list, `src/view/day.rs` the last 24
+  hours, `src/view/digest.rs` the line of what came in,
+  `src/view/gliding.rs` moves the rows in flight, and
+  `src/view/glance.rs` keeps what one look at gitstat shows.
+- `src/fleet.rs` is the thread that works those out: it keeps a journal of
+  every commit seen (`src/journal.rs`), builds the in flight list
+  (`src/flight.rs`) and tries merges for clashes (`src/clash.rs`). The rules
+  are in `core/`.
+- `src/motion.rs` is how everything answers the mouse: one clock for each
+  frame, the spring every wash, scroll and switch moves by, and (in
+  `src/motion/`) the parts that draw them.
 - `src/tray.rs` owns the notification-area icon and menu
   ([tray-icon](https://crates.io/crates/tray-icon)). `src/icon.rs` draws the
   tray and folder icons, anti-aliased at their exact pixel sizes (the tray's
@@ -716,7 +806,7 @@ folder-icon tests. They also run on Linux, where only `--once` is available.
   own `.gitstat/icon.svg` ([resvg](https://crates.io/crates/resvg), with no
   text, fonts or image loading), and `src/folder_icons.rs` applies and
   reverts the desktop.ini icons.
-- `src/repo_menu.rs` is a repo's right-click menu, run on a thread of its
+- `src/repo_menu.rs` has the right-click menus, run on a thread of its
   own; `src/notify.rs` works out and shows the notifications;
   `src/settings.rs` is the settings window.
 - `core/` is the crate the PC and the phone share: the tree layout

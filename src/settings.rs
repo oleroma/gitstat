@@ -7,6 +7,8 @@
 use crate::config::{
     BadgeNumber, Category, Config, Corner, Filter, FolderIconMode, RepoClick, RepoSort,
 };
+use crate::motion::{self, Mark, Rolling};
+use crate::scene::parts::lerp_color;
 use crate::state::{AppState, Input};
 use crate::tray::TrayAction;
 use crate::view::{self, Palette, Ui};
@@ -24,6 +26,9 @@ use controls::{
     config_banner, flag, folder_row, group, group_with_note, radio_row, row_base, row_text,
     segmented, setting_row, slider, step_button, stepper, switch, text_button, toggle_row,
 };
+
+/// The bar at the open page in the list of them.
+const NAV_BAR: (gpui::Pixels, gpui::Pixels) = (px(3.0), px(16.0));
 
 /// The window's opening size in logical px.
 const WINDOW_SIZE: (f32, f32) = (780.0, 600.0);
@@ -52,6 +57,7 @@ pub enum Setting {
     RecordFrames,
     NotifyReview,
     NotifyChecks,
+    NotifyReady,
     NotifyBehind,
     NotifyNewPr,
     NotifyNewBranch,
@@ -82,6 +88,7 @@ impl Setting {
             Setting::RecordFrames => cfg.record_frames,
             Setting::NotifyReview => cfg.notify.review_requested,
             Setting::NotifyChecks => cfg.notify.checks_failed,
+            Setting::NotifyReady => cfg.notify.ready,
             Setting::NotifyBehind => cfg.notify.behind,
             Setting::NotifyNewPr => cfg.notify.new_pr,
             Setting::NotifyNewBranch => cfg.notify.new_branch,
@@ -112,6 +119,7 @@ impl Setting {
             Setting::RecordFrames => &mut cfg.record_frames,
             Setting::NotifyReview => &mut cfg.notify.review_requested,
             Setting::NotifyChecks => &mut cfg.notify.checks_failed,
+            Setting::NotifyReady => &mut cfg.notify.ready,
             Setting::NotifyBehind => &mut cfg.notify.behind,
             Setting::NotifyNewPr => &mut cfg.notify.new_pr,
             Setting::NotifyNewBranch => &mut cfg.notify.new_branch,
@@ -169,7 +177,7 @@ const SORTS: [(RepoSort, &str, &str); 7] = [
     (RepoSort::HangingBranches, "Most hanging branches", ""),
 ];
 
-const BADGE_NUMBERS: [(BadgeNumber, &str, &str); 7] = [
+const BADGE_NUMBERS: [(BadgeNumber, &str, &str); 8] = [
     (
         BadgeNumber::Unsynced,
         "Unsynced repos",
@@ -185,6 +193,11 @@ const BADGE_NUMBERS: [(BadgeNumber, &str, &str); 7] = [
         "A review asked of you, failing checks, conflicts or requested changes",
     ),
     (BadgeNumber::ReviewRequests, "Reviews asked of you", ""),
+    (
+        BadgeNumber::NeedsYou,
+        "In flight, needing you",
+        "Reviews, failed checks, conflicts, and work that is ready",
+    ),
 ];
 
 const CORNERS: [(Corner, &str); 4] = [
@@ -244,6 +257,9 @@ pub fn show(cx: &mut App) {
                 ..Default::default()
             },
             |window, cx| {
+                if let Some(h) = crate::win::hwnd(window) {
+                    crate::win::keep_refresh(h);
+                }
                 window.activate_window();
                 cx.new(|cx| SettingsView::new(state, cx))
             },
@@ -293,6 +309,7 @@ pub struct SettingsView {
     /// The category whose label is being typed, and what it says so far.
     editing: Option<(usize, String)>,
     focus: FocusHandle,
+    scroll: Rolling,
     _observe: Subscription,
 }
 
@@ -305,6 +322,7 @@ impl SettingsView {
             autostart: crate::autostart::is_enabled(),
             editing: None,
             focus: cx.focus_handle(),
+            scroll: Rolling::new(gpui::Axis::Vertical),
             _observe: observe,
         }
     }
@@ -312,6 +330,8 @@ impl SettingsView {
 
 impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        motion::begin_frame(cx);
+        self.scroll.step(window);
         let p = Palette::for_appearance(window.appearance());
         let (cfg, config_error, github_problem) = {
             let s = self.state.read(cx);
@@ -322,7 +342,11 @@ impl Render for SettingsView {
             )
         };
 
+        // The open page's plate and bar, which glide to the next one.
+        let mark = Mark::default();
+        let (plate, accent, muted) = (p.hover, p.button, p.muted);
         let nav = div()
+            .relative()
             .flex()
             .flex_col()
             .flex_none()
@@ -332,6 +356,17 @@ impl Render for SettingsView {
             .pt_5()
             .pb_4()
             .gap_1()
+            .child(mark.clone().glide("page-mark", move |at, window| {
+                let bar = Bounds::new(
+                    point(
+                        at.origin.x,
+                        at.origin.y + (at.size.height - NAV_BAR.1) / 2.0,
+                    ),
+                    size(NAV_BAR.0, NAV_BAR.1),
+                );
+                window.paint_quad(gpui::fill(at, plate).corner_radii(px(6.0)));
+                window.paint_quad(gpui::fill(bar, accent).corner_radii(NAV_BAR.0 / 2.0));
+            }))
             .child(
                 div()
                     .px_3()
@@ -358,27 +393,23 @@ impl Render for SettingsView {
                     .rounded_md()
                     .text_sm()
                     .cursor_pointer()
-                    .when(on, |d| d.bg(p.hover))
-                    .when(!on, |d| d.hover(|s| s.bg(p.hover.opacity(0.6))))
-                    .child(
-                        // The selected page's accent bar.
-                        div()
-                            .w(px(3.))
-                            .h(px(16.))
-                            .rounded_full()
-                            .when(on, |d| d.bg(p.button)),
-                    )
-                    .child(
+                    .child(motion::lit(p.wash(6.0).faint(0.6), !on))
+                    .when(on, |d| d.child(mark.here()))
+                    // The bar's room.
+                    .child(div().w(NAV_BAR.0))
+                    .child(motion::follow("glyph", on, move |on| {
                         div()
                             .w(px(18.))
                             .flex()
                             .justify_center()
-                            .text_color(if on { p.button } else { p.muted })
-                            .child(glyph),
-                    )
+                            .text_color(lerp_color(muted, accent, on))
+                            .child(glyph)
+                            .into_any_element()
+                    }))
                     .child(label)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.page = page;
+                        this.scroll.stop();
                         this.editing = None;
                         cx.notify();
                     }))
@@ -394,7 +425,8 @@ impl Render for SettingsView {
                     .text_xs()
                     .text_color(p.muted)
                     .cursor_pointer()
-                    .hover(|s| s.bg(p.hover).text_color(p.text))
+                    .hover(|s| s.text_color(p.text))
+                    .child(motion::lit(p.wash(6.0), true))
                     .child("Edit config.json…")
                     .on_click(|_, _, cx| send(TrayAction::EditConfig, cx)),
             )
@@ -419,12 +451,16 @@ impl Render for SettingsView {
             Page::Github => ("GitHub", github(&cfg, github_problem.as_deref(), &p)),
             Page::Diagnostics => ("Diagnostics", diagnostics(&cfg, &p)),
         };
+        let scroll = self.scroll.clone();
         let content = div()
             .id("content")
             .flex_1()
             .h_full()
             .min_w_0()
-            .overflow_y_scroll()
+            // Scrolled by `scroll`, not by GPUI: it glides.
+            .overflow_y_hidden()
+            .track_scroll(&self.scroll.scroll)
+            .on_scroll_wheel(move |e, window, _| scroll.turned_list(e, window))
             .border_l_1()
             .border_color(p.border)
             .child(
@@ -770,6 +806,15 @@ fn notifications(cfg: &Config, p: &Palette) -> AnyElement {
                 "Checks fail",
                 "When an open pull request's checks turn red.",
                 Setting::NotifyChecks,
+                cfg.github_prs,
+                cfg,
+                p,
+            ),
+            flag(
+                "notify-ready",
+                "Work is ready for you",
+                "When a pull request has gone quiet and its checks pass.",
+                Setting::NotifyReady,
                 cfg.github_prs,
                 cfg,
                 p,

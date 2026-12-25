@@ -543,7 +543,7 @@ fn repo_icon_changes() {
     // It never schedules a check of its own.
     let mut d = Debouncer::default();
     d.on_event(Path::new("/dev/r"), Class::RepoIcon, Instant::now());
-    assert_eq!(d.next_deadline(), None);
+    assert_eq!(d.next_deadline(room(6)), None);
 }
 
 #[test]
@@ -694,13 +694,18 @@ fn ms(n: u64) -> Duration {
     Duration::from_millis(n)
 }
 
+/// Places for `n` checks of each kind.
+fn room(n: usize) -> Room {
+    Room { local: n, fetch: n }
+}
+
 fn repo() -> PathBuf {
     PathBuf::from("/dev/r")
 }
 
 /// Runs one check to completion so the next one is subject to `MIN_GAP`.
 fn check(d: &mut Debouncer, at: Instant) -> Vec<(PathBuf, Need)> {
-    let due = d.due(at, 6);
+    let due = d.due(at, room(6));
     for (repo, _) in &due {
         d.finished(repo, at);
     }
@@ -721,10 +726,10 @@ fn local_checks_first_then_the_panel_order() {
     d.request(&b, Need::Local, t);
     d.request(&c, Need::Fetch, t);
     assert_eq!(
-        d.due(t, 2),
+        d.due(t, room(1)),
         vec![(b.clone(), Need::Local), (c.clone(), Need::Fetch)]
     );
-    assert_eq!(d.due(t, 6), vec![(a, Need::Fetch)]);
+    assert_eq!(d.due(t, room(6)), vec![(a, Need::Fetch)]);
 }
 
 #[test]
@@ -733,24 +738,26 @@ fn trailing_quiet_window() {
     let mut d = Debouncer::default();
     d.on_event(&repo(), Class::Worktree, t);
     d.on_event(&repo(), Class::Worktree, t + ms(500));
-    assert_eq!(d.next_deadline(), Some(t + ms(1500)));
-    assert!(d.due(t + ms(1499), 6).is_empty());
-    assert_eq!(d.due(t + ms(1500), 6), vec![(repo(), Need::Local)]);
-    assert_eq!(d.next_deadline(), None, "in flight");
+    assert_eq!(d.next_deadline(room(6)), Some(t + ms(1500)));
+    assert!(d.due(t + ms(1499), room(6)).is_empty());
+    assert_eq!(d.due(t + ms(1500), room(6)), vec![(repo(), Need::Local)]);
+    assert_eq!(d.next_deadline(room(6)), None, "in flight");
 
     // Git-dir events settle faster.
     let mut d = Debouncer::default();
     d.on_event(&repo(), Class::GitMeta, t);
-    assert_eq!(d.next_deadline(), Some(t + QUIET_META));
-    // A worktree event in the same burst stretches the window.
-    d.on_event(&repo(), Class::Worktree, t + ms(100));
-    assert_eq!(d.next_deadline(), Some(t + ms(1100)));
+    assert_eq!(d.next_deadline(room(6)), Some(t + QUIET_META));
+    // More of them stretch the window, a worktree event beside them doesn't.
+    d.on_event(&repo(), Class::GitMeta, t + ms(100));
+    assert_eq!(d.next_deadline(room(6)), Some(t + ms(100) + QUIET_META));
+    d.on_event(&repo(), Class::Worktree, t + ms(110));
+    assert_eq!(d.next_deadline(room(6)), Some(t + ms(100) + QUIET_META));
     // Ignored classes do nothing.
     let mut d = Debouncer::default();
     for class in [Class::Ignore, Class::RepoSet, Class::Config] {
         d.on_event(&repo(), class, t);
     }
-    assert_eq!(d.next_deadline(), None);
+    assert_eq!(d.next_deadline(room(6)), None);
 }
 
 #[test]
@@ -761,7 +768,7 @@ fn max_wait_under_continuous_events() {
     for i in 0..100 {
         let now = t + ms(i * 200);
         d.on_event(&repo(), Class::Worktree, now);
-        if !d.due(now, 6).is_empty() {
+        if !d.due(now, room(6)).is_empty() {
             started = Some(now);
             break;
         }
@@ -776,10 +783,10 @@ fn min_gap_between_checks() {
     d.on_event(&repo(), Class::GitMeta, t);
     assert_eq!(check(&mut d, t + QUIET_META).len(), 1);
     let end = t + QUIET_META;
-    d.on_event(&repo(), Class::GitMeta, end + ms(10));
-    assert_eq!(d.next_deadline(), Some(end + MIN_GAP));
-    assert!(d.due(end + MIN_GAP - ms(1), 6).is_empty());
-    assert_eq!(d.due(end + MIN_GAP, 6), vec![(repo(), Need::Local)]);
+    d.request(&repo(), Need::Local, end + ms(10));
+    assert_eq!(d.next_deadline(room(6)), Some(end + MIN_GAP));
+    assert!(d.due(end + MIN_GAP - ms(1), room(6)).is_empty());
+    assert_eq!(d.due(end + MIN_GAP, room(6)), vec![(repo(), Need::Local)]);
 }
 
 #[test]
@@ -787,18 +794,18 @@ fn rerun_while_in_flight() {
     let t = Instant::now();
     let mut d = Debouncer::default();
     d.request(&repo(), Need::Local, t);
-    assert_eq!(d.due(t, 6), vec![(repo(), Need::Local)]);
+    assert_eq!(d.due(t, room(6)), vec![(repo(), Need::Local)]);
     // Never two checks of one repo at once.
     d.on_event(&repo(), Class::Worktree, t + ms(100));
     d.request(&repo(), Need::Local, t + ms(100));
-    assert!(d.due(t + ms(5000), 6).is_empty());
-    assert_eq!(d.next_deadline(), None);
+    assert!(d.due(t + ms(5000), room(6)).is_empty());
+    assert_eq!(d.next_deadline(room(6)), None);
     let end = t + ms(3000);
     d.finished(&repo(), end);
-    assert_eq!(d.next_deadline(), Some(end + MIN_GAP));
-    assert_eq!(d.due(end + MIN_GAP, 6), vec![(repo(), Need::Local)]);
+    assert_eq!(d.next_deadline(room(6)), Some(end + MIN_GAP));
+    assert_eq!(d.due(end + MIN_GAP, room(6)), vec![(repo(), Need::Local)]);
     d.finished(&repo(), end + MIN_GAP);
-    assert_eq!(d.next_deadline(), None, "one rerun, not a loop");
+    assert_eq!(d.next_deadline(room(6)), None, "one rerun, not a loop");
 }
 
 #[test]
@@ -806,18 +813,18 @@ fn running_check_covers_requests() {
     let t = Instant::now();
     let mut d = Debouncer::default();
     d.request(&repo(), Need::Fetch, t);
-    assert_eq!(d.due(t, 6), vec![(repo(), Need::Fetch)]);
+    assert_eq!(d.due(t, room(6)), vec![(repo(), Need::Fetch)]);
     // A sweep or rescan during a fetch needs nothing more.
     d.request(&repo(), Need::Fetch, t);
     d.request(&repo(), Need::Local, t);
     d.finished(&repo(), t + ms(10));
-    assert_eq!(d.next_deadline(), None);
+    assert_eq!(d.next_deadline(room(6)), None);
     // A fetch requested during a local check runs after it.
     d.request(&repo(), Need::Local, t + MIN_GAP * 2);
-    assert_eq!(d.due(t + MIN_GAP * 2, 6), vec![(repo(), Need::Local)]);
+    assert_eq!(d.due(t + MIN_GAP * 2, room(6)), vec![(repo(), Need::Local)]);
     d.request(&repo(), Need::Fetch, t + MIN_GAP * 2);
     d.finished(&repo(), t + MIN_GAP * 3);
-    assert_eq!(d.due(t + MIN_GAP * 4, 6), vec![(repo(), Need::Fetch)]);
+    assert_eq!(d.due(t + MIN_GAP * 4, room(6)), vec![(repo(), Need::Fetch)]);
 }
 
 #[test]
@@ -827,13 +834,13 @@ fn fetch_absorbs_local() {
     d.on_event(&repo(), Class::Worktree, t);
     d.request(&repo(), Need::Fetch, t + ms(100));
     d.on_event(&repo(), Class::GitMeta, t + ms(200));
-    let due = d.due(t + QUIET_WORKTREE + ms(200), 6);
+    let due = d.due(t + QUIET_WORKTREE + ms(200), room(6));
     assert_eq!(due, vec![(repo(), Need::Fetch)]);
     // A request is due immediately.
     let mut d = Debouncer::default();
     d.request(&repo(), Need::Local, t);
     d.request(&repo(), Need::Fetch, t);
-    assert_eq!(d.due(t, 6), vec![(repo(), Need::Fetch)]);
+    assert_eq!(d.due(t, room(6)), vec![(repo(), Need::Fetch)]);
 }
 
 #[test]
@@ -844,27 +851,30 @@ fn remote_refs_always_count() {
     // the fetch reads may predate it, so a Local check follows.
     let mut d = Debouncer::default();
     d.request(&repo(), Need::Fetch, t);
-    assert_eq!(d.due(t, 6).len(), 1);
+    assert_eq!(d.due(t, room(6)).len(), 1);
     d.on_event(&repo(), Class::RemoteRefs, t + ms(100));
     d.finished(&repo(), end);
-    assert_eq!(d.next_deadline(), Some(end + MIN_GAP));
-    assert_eq!(d.due(end + MIN_GAP, 6), vec![(repo(), Need::Local)]);
+    assert_eq!(d.next_deadline(room(6)), Some(end + MIN_GAP));
+    assert_eq!(d.due(end + MIN_GAP, room(6)), vec![(repo(), Need::Local)]);
     d.finished(&repo(), end + MIN_GAP);
-    assert_eq!(d.next_deadline(), None, "one rerun, not a loop");
+    assert_eq!(d.next_deadline(room(6)), None, "one rerun, not a loop");
     // Just after a fetch too.
     let mut d = Debouncer::default();
     d.request(&repo(), Need::Fetch, t);
-    d.due(t, 6);
+    d.due(t, room(6));
     d.finished(&repo(), end);
     d.on_event(&repo(), Class::RemoteRefs, end + ms(10));
-    assert_eq!(d.next_deadline(), Some(end + MIN_GAP));
+    assert_eq!(d.next_deadline(room(6)), Some(end + MIN_GAP));
     // And during a local check.
     let mut d = Debouncer::default();
     d.request(&repo(), Need::Local, t);
-    d.due(t, 6);
+    d.due(t, room(6));
     d.on_event(&repo(), Class::RemoteRefs, t + ms(100));
     d.finished(&repo(), end);
-    assert_eq!(d.next_deadline(), Some(end + MIN_GAP));
+    assert_eq!(
+        d.next_deadline(room(6)),
+        Some(end + ms(500) * META_GAP_FACTOR)
+    );
 }
 
 #[test]
@@ -873,19 +883,22 @@ fn rescan_reruns_a_running_check() {
     let mut d = Debouncer::default();
     d.retain(&[repo()]);
     d.request(&repo(), Need::Local, t);
-    assert_eq!(d.due(t, 6), vec![(repo(), Need::Local)]);
+    assert_eq!(d.due(t, room(6)), vec![(repo(), Need::Local)]);
     // Events lost while the check runs: it may have read status first.
     assert!(d.rescan(t + ms(100)));
     let end = t + ms(500);
     d.finished(&repo(), end);
-    assert_eq!(d.due(end + MIN_GAP, 6), vec![(repo(), Need::Local)]);
+    assert_eq!(d.due(end + MIN_GAP, room(6)), vec![(repo(), Need::Local)]);
     // `recheck` does the same for one repo, and is plain otherwise.
     d.recheck(&repo(), end + MIN_GAP);
     d.finished(&repo(), end + MIN_GAP * 2);
-    assert_eq!(d.due(end + MIN_GAP * 4, 6), vec![(repo(), Need::Local)]);
+    assert_eq!(
+        d.due(end + MIN_GAP * 4, room(6)),
+        vec![(repo(), Need::Local)]
+    );
     let mut d = Debouncer::default();
     d.recheck(&repo(), t);
-    assert_eq!(d.due(t, 6), vec![(repo(), Need::Local)]);
+    assert_eq!(d.due(t, room(6)), vec![(repo(), Need::Local)]);
 }
 
 #[test]
@@ -905,27 +918,30 @@ fn one_fetch_per_common_dir() {
     for repo in [&r, &wt, &other] {
         d.request(repo, Need::Fetch, t);
     }
-    let first = d.due(t, 6);
+    let first = d.due(t, room(6));
     assert_eq!(first.len(), 2, "{first:?}");
     assert!(first.contains(&(other.clone(), Need::Fetch)));
     let (shared, _) = first.iter().find(|(p, _)| *p != other).unwrap().clone();
     let waiting = if shared == r { wt.clone() } else { r.clone() };
     // Held, not busy-waiting: no deadline until that fetch ends.
-    assert_eq!(d.next_deadline(), None);
-    assert!(d.due(t + ms(5000), 6).is_empty());
+    assert_eq!(d.next_deadline(room(6)), None);
+    assert!(d.due(t + ms(5000), room(6)).is_empty());
     // A local check in the same common dir isn't held.
     d.on_event(&waiting, Class::Worktree, t);
-    assert!(d.due(t + ms(5000), 6).is_empty(), "still a pending fetch");
+    assert!(
+        d.due(t + ms(5000), room(6)).is_empty(),
+        "still a pending fetch"
+    );
     let end = t + ms(6000);
     d.finished(&shared, end);
-    assert_eq!(d.next_deadline(), Some(t + QUIET_WORKTREE));
-    assert_eq!(d.due(end, 6), vec![(waiting, Need::Fetch)]);
+    assert_eq!(d.next_deadline(room(6)), Some(t + QUIET_WORKTREE));
+    assert_eq!(d.due(end, room(6)), vec![(waiting, Need::Fetch)]);
 
     // Without groups (or in different ones) fetches run side by side.
     let mut d = Debouncer::default();
     d.request(&r, Need::Fetch, t);
     d.request(&wt, Need::Fetch, t);
-    assert_eq!(d.due(t, 6).len(), 2);
+    assert_eq!(d.due(t, room(6)).len(), 2);
 }
 
 #[test]
@@ -935,10 +951,10 @@ fn root_change_waits_for_old_checks() {
     let mut d = Debouncer::default();
     d.request(&a, Need::Fetch, t);
     d.request(&b, Need::Local, t + ms(1));
-    assert_eq!(d.due(t, 1), vec![(a.clone(), Need::Fetch)]);
+    assert_eq!(d.due(t, room(1)), vec![(a.clone(), Need::Fetch)]);
     d.next_root();
     assert_eq!(
-        d.next_deadline(),
+        d.next_deadline(room(6)),
         None,
         "b's pending check was the old root's"
     );
@@ -946,19 +962,22 @@ fn root_change_waits_for_old_checks() {
     // start a second fetch while the old one runs, nor count on it.
     d.retain(std::slice::from_ref(&a));
     d.request(&a, Need::Fetch, t + ms(10));
-    assert!(d.due(t + ms(10), 6).is_empty());
+    assert!(d.due(t + ms(10), room(6)).is_empty());
     let end = t + ms(100);
     d.finished(&a, end);
-    assert_eq!(d.due(end + MIN_GAP, 6), vec![(a.clone(), Need::Fetch)]);
+    assert_eq!(
+        d.due(end + MIN_GAP, room(6)),
+        vec![(a.clone(), Need::Fetch)]
+    );
     // A new-root check is covered as usual.
     d.request(&a, Need::Fetch, end + MIN_GAP);
     d.finished(&a, end + MIN_GAP);
-    assert_eq!(d.next_deadline(), None);
+    assert_eq!(d.next_deadline(room(6)), None);
 
     // An old check of a repo the new root doesn't have just ends.
     let mut d = Debouncer::default();
     d.request(&a, Need::Local, t);
-    d.due(t, 6);
+    d.due(t, room(6));
     d.next_root();
     d.retain(&[]);
     d.finished(&a, t + ms(100));
@@ -978,10 +997,10 @@ fn rescan_is_rate_limited() {
     // A second overflow soon after is deferred, not dropped.
     assert!(!d.rescan(t + ms(1000)));
     assert!(!d.rescan(t + ms(2000)));
-    assert_eq!(d.next_deadline(), Some(t + RESCAN_MIN_GAP));
-    assert!(d.due(t + RESCAN_MIN_GAP - ms(1), 6).is_empty());
-    assert_eq!(d.due(t + RESCAN_MIN_GAP, 6).len(), 2);
-    assert_eq!(d.next_deadline(), None);
+    assert_eq!(d.next_deadline(room(6)), Some(t + RESCAN_MIN_GAP));
+    assert!(d.due(t + RESCAN_MIN_GAP - ms(1), room(6)).is_empty());
+    assert_eq!(d.due(t + RESCAN_MIN_GAP, room(6)).len(), 2);
+    assert_eq!(d.next_deadline(room(6)), None);
 }
 
 #[test]
@@ -1014,10 +1033,10 @@ fn free_slots_limit_and_order() {
     let b = PathBuf::from("/dev/b");
     d.request(&b, Need::Local, t);
     d.request(&a, Need::Local, t + ms(1));
-    assert!(d.due(t + ms(5), 0).is_empty());
-    assert_eq!(d.due(t + ms(5), 1), vec![(b.clone(), Need::Local)]);
-    assert_eq!(d.next_deadline(), Some(t + ms(1)));
-    assert_eq!(d.due(t + ms(5), 1), vec![(a, Need::Local)]);
+    assert!(d.due(t + ms(5), room(0)).is_empty());
+    assert_eq!(d.due(t + ms(5), room(1)), vec![(b.clone(), Need::Local)]);
+    assert_eq!(d.next_deadline(room(6)), Some(t + ms(1)));
+    assert_eq!(d.due(t + ms(5), room(1)), vec![(a, Need::Local)]);
 }
 
 #[test]
@@ -1028,22 +1047,138 @@ fn retain_keeps_in_flight_slots() {
     let mut d = Debouncer::default();
     d.request(&a, Need::Local, t);
     d.request(&b, Need::Local, t);
-    assert_eq!(d.due(t, 1), vec![(a.clone(), Need::Local)]);
+    assert_eq!(d.due(t, room(1)), vec![(a.clone(), Need::Local)]);
     d.retain(&[]);
-    assert_eq!(d.next_deadline(), None, "b was idle and is gone");
+    assert_eq!(d.next_deadline(room(6)), None, "b was idle and is gone");
     // `a` is still running: it comes back and must not start twice.
     d.on_event(&a, Class::Worktree, t);
     d.retain(std::slice::from_ref(&a));
     d.request(&a, Need::Local, t);
-    assert!(d.due(t + ms(100), 6).is_empty());
+    assert!(d.due(t + ms(100), room(6)).is_empty());
     d.finished(&a, t + ms(100));
-    assert_eq!(d.next_deadline(), Some(t + ms(100) + MIN_GAP));
+    assert_eq!(d.next_deadline(room(6)), Some(t + ms(100) + MIN_GAP));
 
     // Removed for good: its slot goes when the check ends.
     let mut d = Debouncer::default();
     d.request(&a, Need::Local, t);
-    d.due(t, 6);
+    d.due(t, room(6));
     d.retain(&[]);
     d.finished(&a, t + ms(100));
     assert!(d.slots.is_empty());
+}
+
+/// A git-dir event waits for the last check's length a few times over, and
+/// not for the files being written beside it.
+#[test]
+fn a_commit_jumps_the_queue() {
+    let t = Instant::now();
+    let mut d = Debouncer::default();
+    // An agent writing files without a pause, and then a commit.
+    for i in 0..5 {
+        d.on_event(&repo(), Class::Worktree, t + ms(i * 200));
+    }
+    d.on_event(&repo(), Class::GitMeta, t + ms(850));
+    d.on_event(&repo(), Class::Worktree, t + ms(900));
+    let at = t + ms(850) + QUIET_META;
+    assert_eq!(d.next_deadline(room(6)), Some(at));
+    assert_eq!(d.due(at, room(6)), vec![(repo(), Need::Local)]);
+    // The next one, after a quick check, a slow one and a very slow one.
+    let mut now = at;
+    for (took, gap) in [
+        (ms(20), MIN_META_GAP),
+        (ms(200), ms(600)),
+        (ms(3000), MIN_GAP),
+    ] {
+        d.on_event(&repo(), Class::GitMeta, now + ms(1));
+        d.finished(&repo(), now + took);
+        assert_eq!(d.next_deadline(room(6)), Some(now + took + gap));
+        now += took + gap;
+        assert_eq!(d.due(now, room(6)).len(), 1);
+    }
+    // One during a check, with files written too: the commit decides.
+    d.on_event(&repo(), Class::Worktree, now + ms(1));
+    d.on_event(&repo(), Class::GitMeta, now + ms(2));
+    d.finished(&repo(), now + ms(20));
+    assert_eq!(d.next_deadline(room(6)), Some(now + ms(20) + MIN_META_GAP));
+}
+
+/// A rebase never pauses for long: it is still looked at while it runs.
+#[test]
+fn max_wait_under_continuous_git_events() {
+    let t = Instant::now();
+    let mut d = Debouncer::default();
+    let first = (0..1000).map(|i| t + ms(i * 50)).find(|&now| {
+        d.on_event(&repo(), Class::GitMeta, now);
+        !d.due(now, room(6)).is_empty()
+    });
+    assert_eq!(first, Some(t + MAX_WAIT));
+}
+
+#[test]
+fn fetches_leave_room_for_local_checks() {
+    let t = Instant::now();
+    let mut d = Debouncer::default();
+    let paths: Vec<PathBuf> = (0..8).map(|i| PathBuf::from(format!("/dev/{i}"))).collect();
+    for p in &paths[..7] {
+        d.request(p, Need::Fetch, t);
+    }
+    assert_eq!(d.due(t, room(6)).len(), 6);
+    let full = Room { local: 4, fetch: 0 };
+    assert_eq!(d.next_deadline(full), None, "the seventh fetch waits");
+    // A commit in another repo starts though every fetch place is taken...
+    d.request(&paths[7], Need::Local, t);
+    assert_eq!(d.next_deadline(full), Some(t));
+    assert_eq!(d.due(t, full), vec![(paths[7].clone(), Need::Local)]);
+    // ...and so does one in the repo whose fetch is waiting for a place.
+    d.on_event(&paths[6], Class::GitMeta, t);
+    let at = t + QUIET_META;
+    assert_eq!(d.next_deadline(full), Some(at));
+    assert_eq!(d.due(at, full), vec![(paths[6].clone(), Need::Local)]);
+    d.finished(&paths[6], at + ms(20));
+    assert_eq!(d.next_deadline(full), None);
+    let later = at + ms(20) + MIN_GAP;
+    assert_eq!(d.due(later, room(1)), vec![(paths[6].clone(), Need::Fetch)]);
+}
+
+/// Only when nothing but shared refs moved may a check skip the files.
+#[test]
+fn a_shared_ref_alone_leaves_the_files() {
+    let t = Instant::now();
+    let whole = |ask: &dyn Fn(&mut Debouncer)| {
+        let mut d = Debouncer::default();
+        ask(&mut d);
+        assert_eq!(d.due(t + MAX_WAIT, room(6)).len(), 1);
+        d.whole(&repo())
+    };
+    assert!(!whole(&|d| d.on_ref_event(&repo(), Class::GitMeta, t)));
+    assert!(whole(&|d| d.on_event(&repo(), Class::GitMeta, t)));
+    assert!(whole(&|d| d.request(&repo(), Need::Local, t)));
+    assert!(whole(&|d| {
+        d.on_event(&repo(), Class::Worktree, t);
+        d.on_ref_event(&repo(), Class::GitMeta, t);
+    }));
+    // A file saved during a check that skips them: the next one looks.
+    let mut d = Debouncer::default();
+    d.on_ref_event(&repo(), Class::GitMeta, t);
+    let now = t + QUIET_META;
+    d.due(now, room(6));
+    d.on_event(&repo(), Class::Worktree, now);
+    d.on_ref_event(&repo(), Class::GitMeta, now);
+    d.finished(&repo(), now);
+    assert_eq!(d.due(now + MIN_GAP, room(6)).len(), 1);
+    assert!(d.whole(&repo()));
+}
+
+#[test]
+fn tells_shared_refs_from_a_worktrees_own_files() {
+    let r = router();
+    let only_refs = |path: &str| r.moves_only_refs(Path::new(path));
+    let common = r.routes().next().unwrap().common_dir.clone();
+    let common = common.to_str().unwrap();
+    for shared in ["packed-refs", "refs/heads/a/b", "refs/tags/v1"] {
+        assert!(only_refs(&format!("{common}/{shared}")), "{shared}");
+    }
+    for own in ["HEAD", "index", "config", "refs/stash", "MERGE_HEAD"] {
+        assert!(!only_refs(&format!("{common}/{own}")), "{own}");
+    }
 }

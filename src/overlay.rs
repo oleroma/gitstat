@@ -44,6 +44,7 @@ use crate::config::Corner;
 use crate::git::RepoStatus;
 use crate::icon::{self, Badge};
 use crate::layout::{self, Drag, Rect};
+use crate::motion::{PLACE_EPS, Spring};
 use crate::panel::{self, Anchor};
 use crate::scene::float as place;
 use crate::scene::paint;
@@ -273,13 +274,14 @@ const PLATE_FADE: f32 = 0.15;
 
 impl Render for OverlayView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::motion::begin_frame(cx);
         let hwnd = win::hwnd(window);
         let p = Palette::for_appearance(window.appearance());
         let font = view::caption_font(cx);
         let slot = cx.default_global::<OverlaySlot>();
         let (g, moving) = slot.growth();
         let pose = pose(g);
-        let scroll = slot.scroll;
+        let (scroll, rolling) = slot.scrolled(crate::motion::now());
         let spot = slot.spot;
         let plate_alpha = slot.plate_alpha();
         let held_lists = slot.lists.clone();
@@ -310,7 +312,7 @@ impl Render for OverlayView {
         let health = cfg
             .float
             .health
-            .then(|| (view::tone_counts(&state.statuses), state.sweeping));
+            .then(|| (view::tone_counts(state.checked_statuses()), state.sweeping));
         let mut rows = Vec::new();
         let mut tips = Vec::new();
         let mut names = Vec::new();
@@ -341,8 +343,8 @@ impl Render for OverlayView {
                         (
                             Some(strip.graph),
                             Some(strip.label),
-                            strip.checkout,
-                            strip.status,
+                            strip.words.checkout,
+                            strip.words.status,
                         )
                     }
                     None => (None, None, String::new(), s.label()),
@@ -410,7 +412,7 @@ impl Render for OverlayView {
             fill,
             text: text.into(),
             pose,
-            moving: moving || rows_moving || plate_moving,
+            moving: moving || rows_moving || plate_moving || rolling,
             badge: local(badge),
             frame: local(frame),
             radius,
@@ -503,6 +505,8 @@ pub struct OverlaySlot {
     anim: Option<(f32, Option<Instant>)>,
     /// How far the view's rows are scrolled, physical px.
     scroll: i32,
+    /// On its way there, by the wheel.
+    rolling: Option<Spring>,
     /// What of the view the mouse is on, and the button it went down on.
     spot: Spot,
     armed: Option<Spot>,
@@ -630,6 +634,24 @@ impl OverlaySlot {
             .iter()
             .find(|(p, _)| p == path)
             .map_or(0, |(_, d)| d.round() as i32)
+    }
+
+    /// How far the rows are scrolled at `now`, and whether they still move.
+    fn scrolled(&self, now: Instant) -> (i32, bool) {
+        match self.rolling.map(|r| r.shown(now, PLACE_EPS)) {
+            Some((at, true)) => (at.round() as i32, true),
+            _ => (self.scroll, false),
+        }
+    }
+
+    /// The wheel took the rows to `to`: they glide there.
+    fn roll(&mut self, to: i32, settle: Duration, now: Instant) {
+        let mut rolling = self
+            .rolling
+            .unwrap_or_else(|| Spring::at_rest(self.scroll as f32));
+        rolling.go(to as f32, settle, PLACE_EPS, now);
+        self.rolling = Some(rolling);
+        self.scroll = to;
     }
 
     /// Moves each row a step nearer to where it belongs: its own place,
@@ -1032,8 +1054,11 @@ fn open(
                 // Only read the HWND here; styling sends messages, so it
                 // runs in a task once this update has returned.
                 hwnd = win::hwnd(window);
-                if let Some(h) = hwnd.filter(|_| cloaked) {
-                    win::cloak(h);
+                if let Some(h) = hwnd {
+                    win::keep_refresh(h);
+                    if cloaked {
+                        win::cloak(h);
+                    }
                 }
                 cx.new(|cx| OverlayView::new(state, cx))
             },

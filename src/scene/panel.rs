@@ -6,9 +6,11 @@
 //! the panel's corner, so neighbours share their edge: no gap and no
 //! overlap at any scale.
 
+use super::day;
 pub use super::px;
 use crate::config::Section;
 use crate::layout::Rect;
+use gitstat_core::day::BARS;
 
 /// The panel's width, logical px: wide enough for a timeline strip next to
 /// each repo's name.
@@ -69,6 +71,12 @@ pub struct Spec {
     pub max_height: i32,
     /// The health row's three counts' widths, when it shows.
     pub health: Option<[i32; 3]>,
+    /// The width of the words beside the day's strip, when it shows, and how
+    /// far its room is open, 0 to 1.
+    pub day: Option<(i32, f32)>,
+    /// The widths of how many things in flight need you and are worked on,
+    /// when there are any.
+    pub flight: Option<[i32; 2]>,
     /// How many buttons the top bar has.
     pub buttons: usize,
     pub sections: Vec<SectionSpec>,
@@ -80,6 +88,9 @@ pub struct Spec {
     pub scroll: i32,
     /// The label column's width, logical px: `LABEL` when 0.
     pub label: f32,
+    /// How tall what came in since you looked is under the top bar, logical
+    /// px: 0 while it doesn't show.
+    pub digest: f32,
     /// How tall the time ruler under the top bar is, logical px: 0 while
     /// no row is open into its chronology.
     pub ruler: f32,
@@ -128,6 +139,10 @@ pub struct Header {
     /// The health bar, and its counts' line boxes.
     pub bar: Option<Rect>,
     pub counts: [Rect; 3],
+    pub day: Option<day::Place>,
+    /// How many things in flight need you and are worked on, at the end of
+    /// the subline; none when that leaves too little of it.
+    pub flight: Option<[Rect; 2]>,
     /// The buttons, left to right.
     pub buttons: Vec<Rect>,
 }
@@ -179,11 +194,49 @@ pub struct Layout {
     pub max_scroll: i32,
     pub headings: Vec<Heading>,
     pub rows: Vec<Row>,
+    pub digest: Option<Rect>,
     /// The time ruler across the panel under its top bar, when it shows:
     /// its time runs over the trees, its words over their labels.
     pub ruler: Option<Rect>,
     pub tail: Vec<Rect>,
     pub footer: Option<Rect>,
+}
+
+impl Heading {
+    /// Moves all of it `d` down.
+    pub fn down(&mut self, d: i32) {
+        for r in [&mut self.rect, &mut self.label, &mut self.arrow] {
+            *r = r.down(d);
+        }
+    }
+}
+
+impl Row {
+    /// Moves all of it `d` down.
+    pub fn down(&mut self, d: i32) {
+        let words = [&mut self.name, &mut self.checkout, &mut self.status];
+        let boxes = [
+            &mut self.rect,
+            &mut self.strip,
+            &mut self.band,
+            &mut self.label,
+            &mut self.icon,
+        ];
+        for r in words.into_iter().chain(boxes).chain(&mut self.edge) {
+            *r = r.down(d);
+        }
+    }
+}
+
+impl Layout {
+    /// The panel `d` taller, its list with it: what it holds stays, and the
+    /// bottom bar goes down.
+    pub fn stretch(&mut self, d: i32) {
+        let d = d.max(-self.list.height());
+        self.size.1 += d;
+        self.list.bottom += d;
+        self.footer = self.footer.map(|r| r.down(d));
+    }
 }
 
 /// Lays out the top bar: the titles, then the buttons at its right. Gives
@@ -197,7 +250,10 @@ fn lay_header(spec: &Spec, s: f32, w: i32) -> (Header, f32) {
         } else {
             0.0
         };
-    let header_h = PAD_Y + titles_h + PAD_Y + 1.0;
+    // The day's strip lies under the titles and the buttons, which stay
+    // where they are without it.
+    let day_h = spec.day.map_or(0.0, |(_, open)| day::room(open, s));
+    let header_h = PAD_Y + titles_h + day_h + PAD_Y + 1.0;
     let n = spec.buttons as i32;
     let button = e(BUTTON);
     let buttons_left = w - e(PAD_X) - n * button - (n - 1).max(0) * e(GAP);
@@ -219,7 +275,7 @@ fn lay_header(spec: &Spec, s: f32, w: i32) -> (Header, f32) {
         )
     };
     let mut counts = [Rect::new(0, 0, 0, 0); 3];
-    let (headline, subline, bar) = {
+    let (headline, bar) = {
         let health_top = PAD_Y + line_height(HEADLINE) + line_height(TINY) + 4.0;
         let bar = spec.health.map(|widths| {
             let taken: i32 = widths.iter().map(|cw| cw + e(GAP)).sum();
@@ -238,19 +294,37 @@ fn lay_header(spec: &Spec, s: f32, w: i32) -> (Header, f32) {
             let top = e(health_top + (line_height(TINY) - 4.0) / 2.0);
             Rect::new(titles_left, top, right, top + e(4.0))
         });
-        (
-            line_box(PAD_Y, HEADLINE),
-            line_box(PAD_Y + line_height(HEADLINE), TINY),
-            bar,
-        )
+        (line_box(PAD_Y, HEADLINE), bar)
     };
+    let line = line_box(PAD_Y + line_height(HEADLINE), TINY);
+    let flight = spec
+        .flight
+        .filter(|[a, b]| a + b <= line.width() / 2)
+        .map(|[need, working]| {
+            let middle = line.right - working;
+            [
+                Rect::new(middle - need, line.top, middle, line.bottom),
+                Rect::new(middle, line.top, line.right, line.bottom),
+            ]
+        });
+    let subline = Rect::new(
+        line.left,
+        line.top,
+        flight.map_or(line.right, |[need, _]| need.left - e(GAP)),
+        line.bottom,
+    );
     let header = Header {
+        flight,
         rect: Rect::new(0, 0, w, e(header_h)),
         line: Rect::new(0, e(header_h - 1.0), w, e(header_h)),
         headline,
         subline,
         bar,
         counts,
+        day: spec.day.map(|(words, _)| {
+            let top = e(PAD_Y + titles_h + day::OVER);
+            day::place(titles_left, w - e(PAD_X), top, words, BARS, s)
+        }),
         buttons,
     };
     (header, header_h)
@@ -301,10 +375,11 @@ pub fn layout(spec: &Spec) -> Layout {
             top
         })
         .collect();
-    // The time ruler, while rows are open into their chronology: under the
-    // top bar, over the list.
+    // What came in since you looked, and the time ruler while rows are open
+    // into their chronology: under the top bar, over the list.
+    let digest_h = spec.digest.max(0.0);
     let ruler_h = spec.ruler.max(0.0);
-    let top_h = header_h + ruler_h;
+    let top_h = header_h + digest_h + ruler_h;
     let content = e(top_h + y) - e(top_h);
 
     // The bottom bar, and the list between the bars: as tall as what it
@@ -325,7 +400,9 @@ pub fn layout(spec: &Spec) -> Layout {
     let label_l = if spec.label > 0.0 { spec.label } else { LABEL };
     let label_w = e(label_l).min((w - e(TREES_MIN)).max(e(LABEL_MIN)));
     let label_left = (w - label_w).max(0);
-    let ruler = (ruler_h > 0.0).then(|| Rect::new(0, e(header_h), w, list_top));
+    let digest_bottom = e(header_h + digest_h);
+    let digest = (digest_h > 0.0).then(|| Rect::new(0, e(header_h), w, digest_bottom));
+    let ruler = (ruler_h > 0.0).then(|| Rect::new(0, digest_bottom, w, list_top));
     let mut headings = Vec::new();
     let mut rows = Vec::new();
     for p in &placed {
@@ -435,6 +512,7 @@ pub fn layout(spec: &Spec) -> Layout {
         max_scroll,
         headings,
         rows,
+        digest,
         ruler,
         tail,
         footer,
@@ -445,6 +523,30 @@ pub fn layout(spec: &Spec) -> Layout {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_row_moves_with_all_its_parts_and_a_taller_panel_keeps_its_rows() {
+        let l = layout(&spec(1.5));
+        let mut row = l.rows[0].clone();
+        row.down(7);
+        row.down(-7);
+        assert_eq!(row, l.rows[0]);
+        row.down(7);
+        for (r, was) in [
+            (row.rect, l.rows[0].rect),
+            (row.icon, l.rows[0].icon),
+            (row.status, l.rows[0].status),
+        ] {
+            assert_eq!(r, was.down(7));
+        }
+        let mut tall = l.clone();
+        tall.stretch(20);
+        assert_eq!(tall.rows, l.rows);
+        assert_eq!(tall.footer.unwrap().bottom, tall.size.1);
+        assert_eq!(tall.footer.unwrap().top, tall.list.bottom);
+        tall.stretch(-20);
+        assert_eq!(tall, l);
+    }
+
     const SCALES: [f32; 6] = [1.0, 1.25, 1.5, 1.75, 2.0, 2.5];
 
     fn spec(scale: f32) -> Spec {
@@ -454,6 +556,8 @@ mod tests {
             width: e(WIDTH),
             max_height: e(900.0),
             health: Some([e(22.0), e(20.0), e(14.0)]),
+            day: None,
+            flight: None,
             buttons: 3,
             sections: vec![
                 SectionSpec {
@@ -493,6 +597,7 @@ mod tests {
             footer: Some(e(36.0)),
             scroll: 0,
             label: LABEL,
+            digest: 0.0,
             ruler: 0.0,
         }
     }
@@ -624,6 +729,82 @@ mod tests {
             assert_eq!(unscrolled.footer, scrolled.footer);
             s.scroll = 1_000_000;
             assert_eq!(layout(&s).scroll, unscrolled.max_scroll);
+        }
+    }
+
+    #[test]
+    fn the_days_room_opens_by_whole_px_and_the_rows_keep_together() {
+        for scale in SCALES {
+            let of = |open: f32| {
+                layout(&Spec {
+                    day: Some((px(28.0, scale), open)),
+                    ..spec(scale)
+                })
+            };
+            let whole = layout(&spec(scale));
+            let mut last = whole.list.top;
+            assert_eq!(of(0.0).list, whole.list, "scale {scale}");
+            for i in 0..=100 {
+                let l = of(i as f32 / 100.0);
+                assert!(l.list.top >= last);
+                last = l.list.top;
+                for (row, was) in l.rows.iter().zip(&whole.rows) {
+                    assert_eq!(row.rect.top - l.list.top, was.rect.top - whole.list.top);
+                    assert_eq!(row.rect.height(), was.rect.height());
+                }
+            }
+            assert_eq!(last, whole.list.top + px(day::OVER + day::TALL, scale));
+        }
+    }
+
+    #[test]
+    fn what_is_in_flight_ends_the_subline_where_there_is_room() {
+        for scale in SCALES {
+            let e = |v: f32| px(v, scale);
+            let plain = layout(&spec(scale)).header;
+            let with = |w: f32| {
+                let flight = Some([e(w), e(60.0)]);
+                layout(&Spec {
+                    flight,
+                    ..spec(scale)
+                })
+                .header
+            };
+            let h = with(70.0);
+            let [need, working] = h.flight.unwrap();
+            assert_eq!(need.right, working.left);
+            assert_eq!(working.right, plain.subline.right);
+            assert!(h.subline.right < need.left && h.subline.left == plain.subline.left);
+            assert_eq!((h.headline, h.bar), (plain.headline, plain.bar));
+            // Too long: the subline has it all.
+            assert_eq!(with(400.0), plain);
+        }
+    }
+
+    #[test]
+    fn the_day_and_the_digest_push_the_list_down_and_move_nothing_else() {
+        for scale in SCALES {
+            let plain = layout(&spec(scale));
+            let l = layout(&Spec {
+                day: Some((px(28.0, scale), 1.0)),
+                digest: 35.0,
+                ruler: 22.0,
+                ..spec(scale)
+            });
+            let (h, was) = (&l.header, &plain.header);
+            assert_eq!(
+                (&h.buttons, h.bar, h.headline),
+                (&was.buttons, was.bar, was.headline)
+            );
+            let day = h.day.unwrap();
+            assert!(day.strip.top >= h.counts[0].bottom, "scale {scale}");
+            assert!(inside(day.strip, h.rect) && inside(day.words, h.rect));
+            assert!(day.strip.bottom < h.line.top);
+            let (digest, ruler) = (l.digest.unwrap(), l.ruler.unwrap());
+            assert_eq!(digest.top, h.rect.bottom);
+            assert_eq!(digest.bottom, ruler.top);
+            assert_eq!(ruler.bottom, l.list.top);
+            assert_eq!(l.rows.len(), plain.rows.len());
         }
     }
 }

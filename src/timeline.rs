@@ -9,6 +9,7 @@
 //! canvas that paints only the dots and noodles in view and hit-tests the
 //! mouse against the dots it painted.
 
+mod alive;
 mod card;
 mod chrono;
 mod column;
@@ -35,15 +36,16 @@ pub use turn::{Turning, paint_turning, turned};
 use crate::git::RepoStatus;
 use crate::graph::{self, Class, PrColors, PrState, Seg};
 use crate::history::{self, Ref, Stat};
-use crate::repo_graph::{More, RepoGraph};
+use crate::motion::{self, Rolling, Spring};
+use crate::repo_graph::{Load, More, Places, RepoGraph, next_load};
 use crate::state::AppState;
 use crate::view::Palette;
 use gpui::{
-    Animation, AnimationExt, AnyElement, App, AppContext, BorderStyle, Bounds, ContentMask,
-    Context, Corner, DispatchPhase, Entity, HitboxBehavior, Hsla, IntoElement, MouseButton,
-    MouseMoveEvent, ParentElement, PathBuilder, Pixels, Point, ScrollWheelEvent, Styled, Window,
-    anchored, canvas, deferred, div, fill, linear_color_stop, linear_gradient, outline, point,
-    prelude::*, px, rgb, size,
+    Animation, AnimationExt, AnyElement, App, AppContext, AsyncApp, BorderStyle, Bounds,
+    ContentMask, Context, Corner, DispatchPhase, Entity, HitboxBehavior, Hsla, IntoElement,
+    MouseButton, MouseMoveEvent, ParentElement, PathBuilder, Pixels, Point, ScrollWheelEvent,
+    Styled, WeakEntity, Window, anchored, canvas, deferred, div, fill, linear_color_stop,
+    linear_gradient, outline, point, prelude::*, px, rgb, size,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -84,7 +86,7 @@ const CARD_DELAY: Duration = Duration::from_millis(150);
 const COPIED_FOR: Duration = Duration::from_millis(900);
 /// Px between a hovered dot and its card.
 const CARD_GAP: f32 = 8.0;
-/// A wheel step glides the strip to its new place over this long.
+/// An open row's own scroll glides to its new place over this long.
 const GLIDE: Duration = Duration::from_millis(140);
 /// A dot grows into its hover size, and back, over this long.
 const GROW: Duration = Duration::from_millis(110);
@@ -125,6 +127,8 @@ fn on_float_tip(cx: &App) -> bool {
 fn on_float_tip(_: &App) -> bool {
     false
 }
+/// Histories read from GitHub at once.
+const MAX_REMOTE: usize = 4;
 /// How long a failed page of older history waits before it is asked again.
 const MORE_RETRY: Duration = Duration::from_secs(10);
 
@@ -139,20 +143,65 @@ struct Slot {
     checks: Option<u64>,
     /// A reload is queued or running.
     loading: bool,
+    /// The last reload failed, so the graph is older than `checks` says.
+    failed: bool,
     loading_more: bool,
     /// When a page of older history last failed: the next waits a while.
     more_failed: Option<Instant>,
     /// Px the strip is scrolled into the past from the newest row; HEAD's
     /// row, `RepoGraph::home`, is where it rests.
     scroll: f32,
-    /// Where the strip was shown when the wheel last moved it, and when:
-    /// it glides from there to `scroll`.
-    glide: Option<(f32, Instant, Duration)>,
+    /// How it gets there, while it is on its way.
+    glide: Option<Scroll>,
     /// Big mode's column scrolls on its own, apart from the strip: the row
     /// at its top, 0 for the newest.
     top: f32,
     /// Like `glide`, for `top`.
-    top_glide: Option<(f32, Instant, Duration)>,
+    top_glide: Option<Scroll>,
+    /// New commits landing: how far from there the tree still shows.
+    landing: motion::Landing,
+    /// Whether it had uncommitted changes when last heard.
+    dirty: Option<bool>,
+}
+
+/// How a strip or a column gets to where it goes.
+#[derive(Clone, Copy)]
+enum Scroll {
+    /// As the wheel or a drag let go sent it: on from its own speed.
+    Rolling(Spring),
+    /// From a place, since then, over that long: the way home before a
+    /// flip, which is planned to the ms.
+    Timed(f32, Instant, Duration),
+}
+
+/// Nearer to its place than this, a column's top row is at it: a quarter
+/// px, in rows.
+const ROW_EPS: f32 = motion::PLACE_EPS / column::ROW;
+
+/// Where a scroll to `to` is at `now`, and whether it is still going.
+fn scrolled(to: f32, on: Option<Scroll>, eps: f32, now: Instant) -> (f32, bool) {
+    match on {
+        Some(Scroll::Rolling(spring)) => spring.shown(now, eps),
+        Some(Scroll::Timed(from, start, over)) => glided(to, Some((from, start, over)), now),
+        None => (to, false),
+    }
+}
+
+/// The spring that takes a scroll from where it shows now, at the speed it
+/// has, to `to`.
+fn rolled(
+    to: f32,
+    was: (f32, Option<Scroll>),
+    eps: f32,
+    step: motion::Step,
+    now: Instant,
+) -> Option<Scroll> {
+    let mut spring = match was.1 {
+        Some(Scroll::Rolling(spring)) => spring,
+        on => Spring::at_rest(scrolled(was.0, on, eps, now).0),
+    };
+    spring.go(to, step.settle(), eps, now);
+    Some(Scroll::Rolling(spring))
 }
 
 /// Where a glide from `glide` to `to` is at `now`, and whether it is still
@@ -171,35 +220,62 @@ impl Slot {
     /// The scroll to draw at `now`, part way along a glide, and whether
     /// the glide is still going.
     fn shown_scroll(&self, now: Instant) -> (f32, bool) {
-        glided(self.scroll, self.glide, now)
+        scrolled(self.scroll, self.glide, motion::PLACE_EPS, now)
     }
 
-    /// Moves the scroll to `to`, gliding from wherever it shows now.
-    fn glide_to(&mut self, to: f32, now: Instant) {
-        self.glide_over(to, now, GLIDE);
+    /// Moves the scroll to `to`, on from wherever it shows now and however
+    /// fast it goes.
+    fn glide_to(&mut self, to: f32, step: motion::Step, now: Instant) {
+        let was = (self.scroll, self.glide);
+        self.glide = rolled(to, was, motion::PLACE_EPS, step, now);
+        self.scroll = to;
     }
 
     /// Moves the scroll to `to` over `over`, gliding from wherever it
     /// shows now.
     fn glide_over(&mut self, to: f32, now: Instant, over: Duration) {
         let (shown, _) = self.shown_scroll(now);
-        self.glide = Some((shown, now, over));
+        self.glide = Some(Scroll::Timed(shown, now, over));
         self.scroll = to;
     }
 
     /// The column's top row to draw at `now`, and whether it is gliding.
     fn shown_top(&self, now: Instant) -> (f32, bool) {
-        glided(self.top, self.top_glide, now)
+        scrolled(self.top, self.top_glide, ROW_EPS, now)
     }
 
-    /// Moves the column's top to `to`, gliding from wherever it shows now.
-    fn glide_top_to(&mut self, to: f32, now: Instant) {
-        self.glide_top_over(to, now, GLIDE);
+    /// Moves the column's top to `to`, on from wherever it shows now and
+    /// however fast it goes.
+    fn glide_top_to(&mut self, to: f32, step: motion::Step, now: Instant) {
+        self.top_glide = rolled(to, (self.top, self.top_glide), ROW_EPS, step, now);
+        self.top = to;
+    }
+
+    /// The column carries on to `to` from the `speed` (rows a second) a
+    /// drag let it go at.
+    fn coast_top_to(&mut self, to: f32, speed: f32, now: Instant) {
+        // Too near to go anywhere: it is there.
+        self.top_glide = ((to - self.top).abs() >= ROW_EPS)
+            .then(|| Scroll::Rolling(Spring::coast(self.top, to, speed, now)));
+        self.top = to;
+    }
+
+    /// The column, rolling, stays where it shows now.
+    fn hold_top(&mut self, now: Instant) {
+        if let Some(Scroll::Rolling(_)) = self.top_glide {
+            self.top = self.shown_top(now).0;
+            self.top_glide = None;
+        }
+    }
+
+    /// A drag let go has the column still going.
+    fn coasting(&self) -> bool {
+        matches!(self.top_glide, Some(Scroll::Rolling(s)) if s.coasting())
     }
 
     fn glide_top_over(&mut self, to: f32, now: Instant, over: Duration) {
         let (shown, _) = self.shown_top(now);
-        self.top_glide = Some((shown, now, over));
+        self.top_glide = Some(Scroll::Timed(shown, now, over));
         self.top = to;
     }
 }
@@ -212,32 +288,45 @@ fn progress(start: Instant, now: Instant, over: Duration) -> f32 {
 }
 
 /// How far each dot has grown toward its hover size: the hovered one up,
-/// the one the mouse just left down.
-#[derive(Clone, Copy, Default)]
+/// the ones the mouse left down.
+#[derive(Clone, Default)]
 struct Grow {
-    hovered: Option<(Dot, f32)>,
-    left: Option<(Dot, f32)>,
+    dots: Vec<(Dot, f32)>,
+    going: bool,
+    /// The new commits' dots, by row, as far as they have come.
+    born: Vec<(usize, motion::Size)>,
+    halos: alive::Halos,
 }
 
 impl Grow {
     /// 0 at rest, 1 at full hover size.
     fn of(&self, dot: Dot) -> f32 {
-        match (self.hovered, self.left) {
-            (Some((d, k)), _) if d == dot => k,
-            (_, Some((d, k))) if d == dot => k,
-            _ => 0.0,
-        }
+        self.dots
+            .iter()
+            .find(|(d, _)| *d == dot)
+            .map_or(0.0, |(_, k)| *k)
     }
 
     fn going(&self) -> bool {
-        let moving = |g: Option<(Dot, f32)>| g.is_some_and(|(_, k)| k > 0.0 && k < 1.0);
-        moving(self.hovered) || moving(self.left)
+        self.going
     }
 
     /// The radius of a dot between `rest` and `hover`.
     fn radius(&self, dot: Dot, rest: f32, hover: f32) -> f32 {
         rest + (hover - rest) * self.of(dot)
     }
+}
+
+/// A dot that has been under the mouse: how far it has grown, on its way
+/// up while the mouse is on it and back down once it isn't.
+struct Grown {
+    repo: PathBuf,
+    dot: Dot,
+    /// The hover's `dirty`: another state of the tree, another dot.
+    dirty: bool,
+    /// The mouse is, or was, on its row in the table: that lights too.
+    row: bool,
+    size: Spring,
 }
 
 /// A dot on a strip: a commit's row, or the uncommitted changes.
@@ -265,13 +354,6 @@ pub struct Hover {
     pub card: bool,
 }
 
-/// What a queued load reads.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Load {
-    Reload,
-    More,
-}
-
 /// What a load read.
 enum Loaded {
     Graph(Option<Box<RepoGraph>>),
@@ -281,19 +363,19 @@ enum Loaded {
 pub struct Timelines {
     state: Entity<AppState>,
     slots: HashMap<PathBuf, Slot>,
-    /// Loads waiting for one of the `git::MAX_PARALLEL` places, so a
-    /// panel of many repos doesn't tie up every background thread, nor a
-    /// Shift+wheel paging them all at once.
+    /// Loads waiting for one of the free places, so a panel of many repos
+    /// doesn't tie up every background thread, nor a Shift+wheel paging
+    /// them all at once.
     queue: VecDeque<(PathBuf, Load)>,
-    running: usize,
+    free: Places,
+    /// Each repo's place in the panel: the queue goes by it.
+    order: HashMap<PathBuf, usize>,
     /// Only ever grows, so a load for a slot since dropped and made again
     /// can't pass for the new slot's.
     generation: u64,
     hover: Option<Hover>,
-    /// When `hover` began, so its dot grows.
-    hover_since: Instant,
-    /// The dot the mouse last left, and when, so it shrinks back.
-    left: Option<(PathBuf, Dot, Instant)>,
+    /// The dots growing under the mouse, and shrinking back after it.
+    grown: Vec<Grown>,
     /// The hover has lasted `CARD_DELAY`, so its card shows.
     card: bool,
     /// Bumped each time a card comes up, so it fades in once rather than
@@ -310,6 +392,12 @@ pub struct Timelines {
     /// Line stats by commit id, read on first hover.
     stats: HashMap<String, Stat>,
     stats_pending: HashSet<String>,
+    /// The commits that came since the last look; a flip has the next
+    /// reading of them wait.
+    unseen: alive::Unseen,
+    unseen_waits: bool,
+    /// The commit to glide to once its history is read.
+    seek_commit: Option<alive::Seek>,
     /// A repo whose column big mode should bring into view.
     focus: Option<PathBuf>,
     /// Each repo's GitHub PRs by branch, given to its graph as it lands.
@@ -318,6 +406,8 @@ pub struct Timelines {
     /// the repo's health in place of its commits. Whether it is open, and
     /// the fade there: from how far, since when, over how long.
     expanded: HashMap<PathBuf, (bool, f32, Instant, Duration)>,
+    /// How far each repo's health is scrolled, since it was opened.
+    health_scrolls: std::cell::RefCell<HashMap<PathBuf, Rolling>>,
     /// Rows past home that big mode's columns were last scrolled to
     /// together; a column with fewer rows stops at its last.
     table_top: f32,
@@ -471,12 +561,24 @@ pub enum StripIn {
     Float,
 }
 
+/// The time of day, or the day and time when that isn't today: `14:05`.
+pub fn clock(time: i64) -> String {
+    let here = |t: i64| t + chrono::offset_at(t as f64);
+    history::clock(here(time), here(crate::state::unix_now()))
+}
+
 /// A repo's strip in the panel ([`Timelines::strip`]).
 pub struct Strip {
     /// Its tree, as big as the row's graph box.
     pub graph: AnyElement,
     /// Where the mouse finds its label, as big as that.
     pub label: AnyElement,
+    pub words: StripWords,
+}
+
+/// What a row says of its repo, and how tall that makes it: told without
+/// making its strip ([`Timelines::strip_words`]).
+pub struct StripWords {
     /// Its label's second line: what is checked out, and how it stands.
     pub checkout: String,
     pub status: String,
@@ -513,11 +615,14 @@ impl Timelines {
             state: state.clone(),
             slots: HashMap::new(),
             queue: VecDeque::new(),
-            running: 0,
+            free: Places {
+                local: crate::git::MAX_PARALLEL,
+                remote: MAX_REMOTE,
+            },
+            order: HashMap::new(),
             generation: 0,
             hover: None,
-            hover_since: Instant::now(),
-            left: None,
+            grown: Vec::new(),
             card: false,
             card_shown: 0,
             hover_generation: 0,
@@ -526,9 +631,13 @@ impl Timelines {
             copied_generation: 0,
             stats: HashMap::new(),
             stats_pending: HashSet::new(),
+            unseen: Default::default(),
+            unseen_waits: false,
+            seek_commit: None,
             focus: None,
             prs: HashMap::new(),
             expanded: HashMap::new(),
+            health_scrolls: std::cell::RefCell::default(),
             table_top: 0.0,
             messages: HashMap::new(),
             messages_pending: HashSet::new(),
@@ -609,8 +718,12 @@ impl Timelines {
     /// Shows `path`'s health in its column, or its commits again, fading
     /// over `over`.
     fn set_header(&mut self, path: &Path, open: bool, over: Duration) {
-        let now = Instant::now();
+        let now = motion::now();
         let (from, _) = self.health_shown(path, now);
+        if open && from == 0.0 {
+            // It opens at its top.
+            self.health_scrolls.borrow_mut().remove(path);
+        }
         self.expanded
             .insert(path.to_path_buf(), (open, from, now, over));
     }
@@ -625,6 +738,28 @@ impl Timelines {
     /// The repo's GitHub page, once its graph has loaded.
     pub fn web(&self, path: &Path) -> Option<String> {
         self.slots.get(path)?.graph.as_ref()?.info.web.clone()
+    }
+
+    /// How `status`'s repo stands, in words: first that its default branch's
+    /// checks fail, when they do.
+    fn standing(&self, status: &RepoStatus, cx: &App) -> String {
+        let label = status.label();
+        match self.state.read(cx).fleet.main_failing.get(&status.path) {
+            Some(red) => red.label(&label, status.is_synced()),
+            None => label,
+        }
+    }
+
+    /// The same at length, for its tooltip.
+    fn main_failing(&self, status: &RepoStatus, cx: &App) -> Option<String> {
+        let red = self.state.read(cx).fleet.main_failing.get(&status.path)?;
+        Some(red.detail(crate::state::unix_now()))
+    }
+
+    /// The page of the agent's session that made the commit checked out in `path`.
+    pub fn session(&self, path: &Path) -> Option<String> {
+        let g = self.slots.get(path)?.graph.as_ref()?;
+        g.commits.get(g.head_row?)?.session.clone()
     }
 
     /// Sets the PR states `path`'s graph colours its branches by. Cheap
@@ -658,6 +793,9 @@ impl Timelines {
         self.chrono.retain(|p, _| listed.contains(p.as_path()));
         self.chrono_parked.retain(|p| listed.contains(p.as_path()));
         self.expanded.retain(|p, _| listed.contains(p.as_path()));
+        self.health_scrolls
+            .borrow_mut()
+            .retain(|p, _| listed.contains(p.as_path()));
         self.maxed.take_if(|m| !listed.contains(m.path.as_path()));
         self.prs.retain(|p, _| listed.contains(p.as_path()));
         self.queue.retain(|(p, _)| listed.contains(p.as_path()));
@@ -670,9 +808,37 @@ impl Timelines {
         if !s.folded(crate::config::Section::GithubOnly) {
             wanted.extend(s.remote_statuses.iter().map(|s| s.path.clone()));
         }
+        self.order = wanted.iter().cloned().zip(0..).collect();
         for path in wanted {
             self.shown(&path, cx);
         }
+        self.note_dirty(&state.read(cx).statuses, cx);
+        self.read_unseen(state, cx);
+    }
+
+    /// Takes in the trees as the last run left them (snapshot.rs). A repo's
+    /// first check has its tree compared with the repo.
+    pub fn restore(&mut self, trees: Vec<(PathBuf, Arc<RepoGraph>)>) {
+        for (path, graph) in trees {
+            let slot = Slot {
+                graph: Some(graph),
+                checks: Some(0),
+                ..Default::default()
+            };
+            self.slots.insert(path, slot);
+        }
+    }
+
+    /// `path`'s tree for the snapshot: one from GitHub only while it is what
+    /// the last push left, as nothing compares it with GitHub later.
+    pub fn graph_to_save(&self, path: &Path, cx: &App) -> Option<Arc<RepoGraph>> {
+        let slot = self.slots.get(path)?;
+        let current = || {
+            let checks = self.state.read(cx).checks(path);
+            !slot.loading && !slot.failed && slot.checks == Some(checks)
+        };
+        let good = crate::github::remote_slug(path).is_none() || current();
+        slot.graph.clone().filter(|_| good)
     }
 
     /// `path`'s strip is on screen: loads it if it never was, or reloads it
@@ -680,8 +846,10 @@ impl Timelines {
     fn shown(&mut self, path: &Path, cx: &mut Context<Self>) {
         let checks = self.state.read(cx).checks(path);
         let slot = self.slots.entry(path.to_path_buf()).or_default();
+        // Its first check comes first, and leaves the refs it read.
+        let unchecked = checks == 0 && crate::github::remote_slug(path).is_none();
         // A load under way finishes first; its redraw comes back here.
-        if slot.loading || slot.checks == Some(checks) {
+        if slot.loading || unchecked || slot.checks == Some(checks) {
             return;
         }
         slot.checks = Some(checks);
@@ -706,8 +874,8 @@ impl Timelines {
 
     /// Starts queued loads while there is room.
     fn start_loads(&mut self, cx: &mut Context<Self>) {
-        while self.running < crate::git::MAX_PARALLEL {
-            let Some((path, load)) = self.queue.pop_front() else {
+        while let Some(at) = next_load(&self.queue, &self.order, self.free) {
+            let Some((path, load)) = self.queue.remove(at) else {
                 return;
             };
             let Some(slot) = self.slots.get_mut(&path) else {
@@ -716,18 +884,18 @@ impl Timelines {
             let generation = slot.generation;
             let prev = slot.graph.clone();
             let repo = path.clone();
+            let remote = crate::github::remote_slug(&repo).is_some();
             let task = match (load, prev) {
                 // A GitHub repo with no clone: its history comes from GitHub,
                 // all of it at once.
-                (Load::Reload, _) if crate::github::remote_slug(&repo).is_some() => cx
-                    .background_spawn(async move {
-                        let slug = crate::github::remote_slug(&repo).unwrap_or_default();
-                        let h = crate::github::remote_history(slug)?;
-                        let web = format!("https://github.com/{slug}");
-                        Ok(Loaded::Graph(Some(Box::new(RepoGraph::from_remote(
-                            h, web,
-                        )))))
-                    }),
+                (Load::Reload, _) if remote => cx.background_spawn(async move {
+                    let slug = crate::github::remote_slug(&repo).unwrap_or_default();
+                    let h = crate::github::remote_history(slug)?;
+                    let web = format!("https://github.com/{slug}");
+                    Ok(Loaded::Graph(Some(Box::new(RepoGraph::from_remote(
+                        h, web,
+                    )))))
+                }),
                 (Load::Reload, prev) => cx.background_spawn(async move {
                     RepoGraph::load(&repo, prev.as_deref(), history::PAGE_SIZE)
                         .map(|g| Loaded::Graph(g.map(Box::new)))
@@ -740,18 +908,44 @@ impl Timelines {
                     continue;
                 }
             };
-            self.running += 1;
+            *self.places(remote) -= 1;
             cx.spawn(async move |this, cx| {
                 let result = task.await;
                 this.update(cx, |this, cx| {
-                    this.running -= 1;
+                    *this.places(remote) += 1;
                     this.start_loads(cx);
-                    this.landed(path, generation, result, cx);
                 })
                 .ok();
+                // Never under a flip, or the glide home before one: the
+                // trees it turns stay as it planned them, and the new ones
+                // land after.
+                Self::land(this, cx, move |this, cx| {
+                    this.landed(path, generation, result, cx)
+                });
             })
             .detach();
         }
+    }
+
+    fn places(&mut self, remote: bool) -> &mut usize {
+        match remote {
+            true => &mut self.free.remote,
+            false => &mut self.free.local,
+        }
+    }
+
+    /// Takes in what was read: at once, or once the flip under way is over.
+    fn land(
+        this: WeakEntity<Self>,
+        cx: &mut AsyncApp,
+        then: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
+    ) {
+        cx.update(|cx| {
+            crate::flip::when_still(cx, move |cx| {
+                this.update(cx, then).ok();
+            })
+        })
+        .ok();
     }
 
     fn landed(
@@ -761,24 +955,6 @@ impl Timelines {
         result: Result<Loaded, String>,
         cx: &mut Context<Self>,
     ) {
-        // Never under a flip, or the glide home before one: the trees it
-        // turns stay as it planned them, and the new ones land after.
-        if crate::flip::running(cx) {
-            cx.spawn(async move |this, cx| {
-                loop {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(50))
-                        .await;
-                    if !cx.update(|cx| crate::flip::running(cx)).unwrap_or(false) {
-                        break;
-                    }
-                }
-                this.update(cx, |this, cx| this.landed(path, generation, result, cx))
-                    .ok();
-            })
-            .detach();
-            return;
-        }
         if self
             .slots
             .get(&path)
@@ -799,12 +975,16 @@ impl Timelines {
             .filter(|_| reload)
             .map(|a| (a, self.before(a)))
             .collect();
+        if let Ok(Loaded::Graph(Some(g))) = &result {
+            self.land_new(&path, g, motion::now());
+        }
         let Some(slot) = self.slots.get_mut(&path) else {
             return;
         };
         match result {
             Ok(Loaded::Graph(Some(g))) => {
                 slot.loading = false;
+                slot.failed = false;
                 // Rows shift under a reload; the view keeps its commit.
                 let at = slot.scroll / STEP;
                 // A first load starts at the newest commits.
@@ -833,10 +1013,14 @@ impl Timelines {
                     self.open_month(a, false);
                     self.follow(a, was);
                 }
+                self.go_on_seeking(&path, cx);
             }
             Ok(Loaded::Graph(None)) => {
+                slot.landing.slide((0.0, 0.0), motion::now());
                 slot.loading = false;
+                slot.failed = false;
                 slot.error = None;
+                self.go_on_seeking(&path, cx);
             }
             // The last frame's paint has let go of the graph, so this
             // appends in place rather than copying it all.
@@ -849,24 +1033,32 @@ impl Timelines {
                 if let Some(a) = self.seek_oldest {
                     self.seek_end(a, true, cx);
                 }
+                self.go_on_seeking(&path, cx);
             }
-            Ok(Loaded::Page(More::Reload)) => self.reload(path, cx),
+            Ok(Loaded::Page(More::Reload)) => self.reload(path.clone(), cx),
             // A repo with a graph keeps it, and its status label: a page
             // of older history that failed (or a reload) is no reason to
             // call the whole history unreadable.
             Err(_) if slot.graph.is_some() => {
+                slot.landing.slide((0.0, 0.0), motion::now());
                 if slot.loading_more && !slot.loading {
                     slot.more_failed = Some(Instant::now());
                 }
+                slot.failed |= slot.loading;
                 slot.loading = false;
                 slot.loading_more = false;
+                self.stop_seeking(&path);
             }
             Err(e) => {
                 slot.loading = false;
                 slot.loading_more = false;
                 slot.error = Some(e);
+                self.stop_seeking(&path);
             }
         }
+        // A check that ended during the load has news this one may have
+        // missed.
+        self.shown(&path, cx);
         cx.notify();
     }
 
@@ -891,8 +1083,16 @@ impl Timelines {
 
     /// Scrolls one strip, or every strip with `all`, by `dx` px into the
     /// past (negative: toward HEAD), loading more history near the end.
-    fn scroll(&mut self, path: &Path, dx: f32, all: bool, within: StripIn, cx: &mut Context<Self>) {
-        let now = Instant::now();
+    fn scroll(
+        &mut self,
+        path: &Path,
+        dx: f32,
+        (all, step): (bool, motion::Step),
+        within: StripIn,
+        cx: &mut Context<Self>,
+    ) {
+        self.seek_commit = None;
+        let now = motion::now();
         let mut more = Vec::new();
         let width = match within {
             StripIn::Panel => self.chrono_width,
@@ -903,10 +1103,17 @@ impl Timelines {
             let repos = s.statuses.iter().filter(|s| s.dirty);
             repos.map(|s| s.path.clone()).collect()
         };
-        // Every strip at once: one scroll for all, as far as the longest
-        // goes; each stops at its oldest commit, and the ones stopped
-        // grey out.
+        // Every strip at once: one scroll for all, on from the one under the
+        // mouse, as far as the longest goes; each stops at its oldest
+        // commit, and the ones stopped grey out.
         if all {
+            let own = self.slots.get(path).and_then(|s| {
+                let g = s.graph.as_deref()?;
+                Some((s.scroll, scroll_max(g, width, dirty.contains(path))))
+            });
+            if let Some(own) = own {
+                self.all_scroll = motion::scrolled_from(self.all_scroll, own, motion::PLACE_EPS);
+            }
             let top = self
                 .slots
                 .iter()
@@ -931,7 +1138,7 @@ impl Timelines {
             if !g.end && rows * STEP - to < PRELOAD {
                 more.push(p.clone());
             }
-            slot.glide_to(to, now);
+            slot.glide_to(to, step, now);
         }
         for p in more {
             self.load_more(&p, cx);
@@ -959,8 +1166,8 @@ impl Timelines {
 
     fn unhover(&mut self) {
         self.letting_go = false;
-        self.leave(Instant::now());
         self.hover = None;
+        self.regrow(motion::now());
         self.card = false;
         self.hover_generation += 1;
     }
@@ -973,7 +1180,9 @@ impl Timelines {
             slot.glide = None;
             slot.top = 0.0;
             slot.top_glide = None;
+            slot.landing = Default::default();
         }
+        self.seek_commit = None;
         self.table_top = 0.0;
         self.all_scroll = 0.0;
         self.open.clear();
@@ -988,9 +1197,11 @@ impl Timelines {
 
     /// Whether any strip or column is gliding now.
     pub fn gliding(&self) -> bool {
-        let now = Instant::now();
+        let now = motion::now();
         self.open_moving(now)
+            || self.maxed_moving(now)
             || self.chrono_moving(now)
+            || self.alive(now)
             || self.expanded.keys().any(|p| self.health_shown(p, now).1)
             || self
                 .slots
@@ -1002,9 +1213,11 @@ impl Timelines {
     /// `over`, as the flip starts from them: true when any had to, false
     /// when all are there already.
     pub fn glide_newest(&mut self, over: Duration, cx: &mut Context<Self>) -> bool {
-        let now = Instant::now();
+        let now = motion::now();
+        self.seek_commit = None;
         let mut moving = false;
         for slot in self.slots.values_mut() {
+            slot.landing.hurry(now);
             if slot.shown_scroll(now).0.abs() > 0.5 {
                 slot.glide_over(0.0, now, over);
                 moving = true;
@@ -1020,6 +1233,7 @@ impl Timelines {
                 slot.top_glide = None;
             }
         }
+        moving |= self.alive(now);
         self.table_top = 0.0;
         self.all_scroll = 0.0;
         // Open rows close with the glide, so the flip starts from rows at
@@ -1054,33 +1268,58 @@ impl Timelines {
     pub fn scroll_home(&mut self, path: &Path, cx: &mut Context<Self>) {
         if let Some(slot) = self.slots.get_mut(path) {
             let home = slot.graph.as_ref().map_or(0.0, |g| g.home() * STEP);
-            slot.glide_to(home, Instant::now());
+            slot.glide_to(home, motion::Step::Notch, motion::now());
             cx.notify();
         }
     }
 
-    /// The hovered dot, if any, starts shrinking back.
-    fn leave(&mut self, now: Instant) {
-        if let Some(h) = &self.hover {
-            self.left = Some((h.repo.clone(), h.dot, now));
+    /// The hovered dot grows, from the size it has, and every other shrinks
+    /// back from its own.
+    fn regrow(&mut self, now: Instant) {
+        let eps = motion::STRENGTH_EPS;
+        let hover = self.hover.as_ref();
+        let hovered = |d: &Grown| {
+            hover.is_some_and(|h| d.repo == h.repo && d.dot == h.dot && d.dirty == h.dirty)
+        };
+        if let Some(h) = hover
+            && !self.grown.iter().any(hovered)
+        {
+            self.grown.push(Grown {
+                repo: h.repo.clone(),
+                dot: h.dot,
+                dirty: h.dirty,
+                row: false,
+                size: Spring::at_rest(0.0),
+            });
         }
+        for d in &mut self.grown {
+            // Only a strip's dots have a card.
+            d.row = match hover.filter(|_| hovered(d)) {
+                Some(h) => !h.card,
+                None => d.row,
+            };
+            let to = if hovered(d) { 1.0 } else { 0.0 };
+            d.size.go(to, GROW, eps, now);
+        }
+        self.grown
+            .retain(|d| d.size.shown(now, eps) != (0.0, false));
     }
 
     /// How far `path`'s dots have grown into their hover size at `now`.
     fn grow(&self, path: &Path, dirty: bool, now: Instant) -> Grow {
-        Grow {
-            hovered: self
-                .hover
-                .as_ref()
-                .filter(|h| h.repo == path && h.dirty == dirty)
-                .map(|h| (h.dot, progress(self.hover_since, now, GROW))),
-            left: self
-                .left
-                .as_ref()
-                .filter(|(p, ..)| p == path)
-                .map(|&(_, dot, at)| (dot, 1.0 - progress(at, now, GROW)))
-                .filter(|&(_, k)| k > 0.0),
-        }
+        let shown: Vec<(Dot, (f32, bool))> = self
+            .grown
+            .iter()
+            .filter(|d| d.repo == path && d.dirty == dirty)
+            .map(|d| (d.dot, d.size.shown(now, motion::STRENGTH_EPS)))
+            .collect();
+        let mut grow = Grow {
+            going: shown.iter().any(|(_, (_, moving))| *moving),
+            dots: shown.into_iter().map(|(dot, (k, _))| (dot, k)).collect(),
+            ..Default::default()
+        };
+        self.liven(path, &mut grow, now);
+        grow
     }
 
     /// The mouse moved to `pos` over `path`'s strip, onto a dot (`hit`) or
@@ -1170,22 +1409,28 @@ impl Timelines {
         if sliding {
             self.request_hovered_stat(new.as_ref(), cx);
         }
-        let now = Instant::now();
+        let now = motion::now();
         self.letting_go = false;
-        self.leave(now);
-        self.hover_since = now;
         self.hover = new;
+        self.regrow(now);
         self.hover_generation += 1;
         self.card = sliding;
+        if sliding {
+            self.rested();
+        }
         if self.hover.is_some() && !sliding {
             let generation = self.hover_generation;
             let timer = cx.background_executor().timer(CARD_DELAY);
             cx.spawn(async move |this, cx| {
                 timer.await;
                 this.update(cx, |this, cx| {
-                    if this.hover_generation == generation
-                        && this.hover.as_ref().is_some_and(|h| h.card)
-                    {
+                    if this.hover_generation != generation {
+                        return;
+                    }
+                    if this.rested() {
+                        cx.notify();
+                    }
+                    if this.hover.as_ref().is_some_and(|h| h.card) {
                         this.card = true;
                         this.card_shown += 1;
                         let hover = this.hover.clone();
@@ -1249,14 +1494,13 @@ impl Timelines {
         let task = cx.background_spawn(async move { history::message(&repo, &key) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
-            this.update(cx, |this, cx| {
+            Self::land(this, cx, move |this, cx| {
                 this.messages_pending.remove(&id);
                 if let Ok(message) = result {
                     this.keep_message(id, message.into());
                     cx.notify();
                 }
-            })
-            .ok();
+            });
         })
         .detach();
     }
@@ -1277,14 +1521,13 @@ impl Timelines {
         let task = cx.background_spawn(async move { history::stat(&repo, &key) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
-            this.update(cx, |this, cx| {
+            Self::land(this, cx, move |this, cx| {
                 this.stats_pending.remove(&id);
                 if let Ok(stat) = result {
                     this.keep_stat(id, stat);
                     cx.notify();
                 }
-            })
-            .ok();
+            });
         })
         .detach();
     }

@@ -33,6 +33,9 @@ pub enum Key {
     Subline,
     Health,
     Count(u8),
+    /// The last 24 hours' bars, and the words beside them.
+    Day,
+    DayWords,
     Settings,
     /// A section's wash: its heading's in the panel, its spine's in the
     /// big window.
@@ -62,7 +65,20 @@ pub enum What {
         colors: [Hsla; 3],
         track: Hsla,
         checking: bool,
+        /// Its inner edges, of its length, on their way to other counts.
+        shown: Option<[f32; 2]>,
     },
+    /// The last 24 hours, a bar each quarter or half hour: the commits of
+    /// agents and of others.
+    Day {
+        bars: Arc<[(u32, u32)]>,
+        /// The bar you last looked during: a line goes before it.
+        look: Option<usize>,
+        /// Agents', others', a bar with none, and the line's.
+        colors: [Hsla; 4],
+    },
+    /// One glyph, centred, turned clockwise by `angle` of a turn.
+    Turned { glyph: char, look: Look, angle: f32 },
     /// A repo's icon, `side` logical px square, or a dot in `dot` while
     /// it has none. Part way between two sizes, `ends` are those: the
     /// picture of one is drawn at the size in between.
@@ -217,8 +233,12 @@ pub fn lerp_rect(a: Rect, b: Rect, t: f32) -> Rect {
 }
 
 pub fn lerp_color(a: Hsla, b: Hsla, t: f32) -> Hsla {
-    if a == b {
+    // Its ends exactly, not by way of rgb.
+    if a == b || t <= 0.0 {
         return a;
+    }
+    if t >= 1.0 {
+        return b;
     }
     let (a, b) = (a.to_rgb(), b.to_rgb());
     Rgba {
@@ -248,6 +268,14 @@ fn alike(a: &What, b: &What) -> bool {
             },
         ) => ta == tb && aa == ab && la.family == lb.family,
         (What::Health { counts: ca, .. }, What::Health { counts: cb, .. }) => ca == cb,
+        (
+            What::Day {
+                bars: ba, look: la, ..
+            },
+            What::Day {
+                bars: bb, look: lb, ..
+            },
+        ) => ba == bb && la == lb,
         (What::Icon { status: sa, .. }, What::Icon { status: sb, .. }) => sa.path == sb.path,
         (What::AppIcon, What::AppIcon) => true,
         _ => false,
@@ -294,6 +322,7 @@ fn between_what(a: &What, b: &What, t: f32) -> What {
                 colors: ca,
                 track: ta,
                 checking,
+                ..
             },
             What::Health {
                 colors: cb,
@@ -305,6 +334,7 @@ fn between_what(a: &What, b: &What, t: f32) -> What {
             colors: [0, 1, 2].map(|i| lerp_color(ca[i], cb[i], t)),
             track: lerp_color(*ta, *tb, t),
             checking: *checking,
+            shown: None,
         },
         (
             What::Icon {
@@ -505,8 +535,13 @@ impl Picture {
     /// Paints what lies over them: the words and pictures, and last the
     /// sheet's rim.
     pub fn paint_over(&self, window: &mut Window, cx: &mut App) {
-        let s = window.scale_factor();
         self.paint_layer(window, cx, true);
+        self.paint_rim(window);
+    }
+
+    /// The sheet's rim, over everything.
+    pub fn paint_rim(&self, window: &mut Window) {
+        let s = window.scale_factor();
         if let Some(sheet) = &self.sheet
             && sheet.rim > 0
         {
@@ -521,7 +556,8 @@ impl Picture {
         }
     }
 
-    fn paint_layer(&self, window: &mut Window, cx: &mut App, over: bool) {
+    /// Paints the parts under the view's own elements, or those over them.
+    pub fn paint_layer(&self, window: &mut Window, cx: &mut App, over: bool) {
         let s = window.scale_factor();
         let body = paint::bounds(self.body, (0, 0), s);
         for part in self.parts.iter().filter(|p| p.over == over) {
@@ -595,15 +631,24 @@ fn paint_part(part: &Part, window: &mut Window, cx: &mut App) {
             colors,
             track,
             checking,
+            shown,
         } => paint::health(
             window,
             r,
             (0, 0),
-            *counts,
+            (*counts, *shown),
             colors.map(faded),
             faded(*track),
             *checking,
         ),
+        What::Day { bars, look, colors } => {
+            paint::day(window, r, bars, *look, colors.map(faded));
+        }
+        What::Turned { glyph, look, angle } => {
+            let (x, y) = text::origin(window, *glyph, look, r);
+            let size = look.size * s;
+            crate::timeline::ink::turned(window, *glyph, size, (x, y), *angle, faded(look.color));
+        }
         What::Icon {
             status,
             side,

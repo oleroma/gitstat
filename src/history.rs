@@ -14,6 +14,8 @@
 //! separately, to hang off the commit each one was made on.
 
 use crate::git;
+use crate::repo_refs::RefRead;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
@@ -25,11 +27,16 @@ pub const PAGE_SIZE: usize = 300;
 /// ref name, a hash or a date, and real subjects don't use them.
 const FS: char = '\x1f';
 const RS: char = '\x1e';
-const LOG_FORMAT: &str = "--format=%H%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%s%x1e";
+/// The subject last: a subject that holds a separator then spoils no other field. Before
+/// it, what [`Who::of`] goes by.
+const LOG_FORMAT: &str = "--format=%H%x1f%P%x1f%an%x1f%ae%x1f%at%x1f\
+     %(trailers:key=Claude-Session,valueonly,separator=%x2c)%x1f\
+     %(trailers:key=Co-Authored-By,valueonly,separator=%x2c)%x1f%s%x1e";
 
 pub use gitstat_core::commits::{Commit, Ref, Refs};
+use gitstat_core::who::{Who, first_session};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Stash {
     pub id: String,
     /// The commit the stash was made on.
@@ -56,15 +63,24 @@ pub enum PageError {
     Git(String),
 }
 
-/// The first page. `tips` are extra starting points `--all` misses, such
-/// as the HEADs of other worktrees.
+#[cfg(test)]
 pub fn first_page(repo: &Path, tips: &[String], n: usize) -> Result<Page, String> {
-    let out = log(repo, tips, 0, n)?;
-    let commits = parse_log(&out);
-    Ok(Page {
+    first_page_dated(repo, tips, n).map(|(page, _)| page)
+}
+
+/// The first page. `tips` are extra starting points `--all` misses, such
+/// as the HEADs of other worktrees. Also each commit's commit time.
+pub fn first_page_dated(
+    repo: &Path,
+    tips: &[String],
+    n: usize,
+) -> Result<(Page, HashMap<String, i64>), String> {
+    let (commits, dates) = log(repo, tips, 0, n)?;
+    let page = Page {
         end: commits.len() < n,
         commits,
-    })
+    };
+    Ok((page, dates))
 }
 
 /// The page after `loaded` commits, the last of which was `last`.
@@ -76,8 +92,7 @@ pub fn next_page(
     n: usize,
 ) -> Result<Page, PageError> {
     let skip = loaded.saturating_sub(1);
-    let out = log(repo, tips, skip, n + 1).map_err(PageError::Git)?;
-    let mut commits = parse_log(&out);
+    let (mut commits, _) = log(repo, tips, skip, n + 1).map_err(PageError::Git)?;
     if commits.first().map(|c| c.id.as_str()) != Some(last) {
         return Err(PageError::Moved);
     }
@@ -138,30 +153,171 @@ pub fn new_since(fresh: &Page, loaded: &[Commit], old: &Refs, new: &Refs) -> Opt
     Some(added.to_vec())
 }
 
+#[cfg(test)]
 pub fn refs(repo: &Path) -> Result<Refs, String> {
-    let out = git::git(
-        repo,
-        &[
-            "for-each-ref",
-            "--format=%(objectname)%1f%(*objectname)%1f%(refname)",
-            "refs/heads",
-            "refs/remotes",
-            "refs/tags",
-        ],
-        git::LOCAL_TIMEOUT,
-    )?;
-    if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
-    }
-    let mut refs = parse_refs(&String::from_utf8_lossy(&out.stdout));
-    let rev = |args: &[&str]| -> Option<String> {
-        let out = git::git(repo, args, git::LOCAL_TIMEOUT).ok()?;
-        let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        (out.status.success() && !text.is_empty()).then_some(text)
+    RefRead::whole(repo).map(|r| r.refs)
+}
+
+/// The commits new since `old`, newest first, when they simply go on top of
+/// `loaded`, as [`new_since`] says of a whole page; else `None`, and the page
+/// is read as usual. git walks only the new ones, so this costs the same in
+/// a repo of any size. `dates` are the commit times of `old`'s tips, and
+/// gain those of the new ones.
+pub fn grown(
+    repo: &Path,
+    (old, new): (&Tips, &Tips),
+    loaded: &[Commit],
+    dates: &mut HashMap<String, i64>,
+    page: usize,
+) -> Option<Vec<Commit>> {
+    let newest = loaded.first()?.id.as_str();
+    let (was, now) = (old.ids(), new.ids());
+    let fresh: Vec<&str> = now.difference(&was).copied().collect();
+    let (added, times) = if fresh.is_empty() {
+        Default::default()
+    } else {
+        read_added(repo, &fresh, old, new, page)?
     };
-    refs.head = rev(&["rev-parse", "-q", "--verify", "HEAD^{commit}"]);
-    refs.head_branch = rev(&["symbolic-ref", "-q", "--short", "HEAD"]);
-    Ok(refs)
+    let known: HashMap<&str, &Commit> = added
+        .iter()
+        .chain(loaded)
+        .map(|c| (c.id.as_str(), c))
+        .collect();
+    // Every tip is one of these, and none was loaded already: else a ref
+    // moved after the refs were read.
+    if known.len() != added.len() + loaded.len() || !fresh.iter().all(|t| known.contains_key(t)) {
+        return None;
+    }
+    let parents: HashSet<&str> = added
+        .iter()
+        .flat_map(|c| &c.parents)
+        .map(String::as_str)
+        .collect();
+    if !parents.iter().all(|p| known.contains_key(p)) {
+        return None;
+    }
+    // A tip that is gone must still be reached, or loaded commits went too.
+    let gone: Vec<&str> = was.difference(&now).copied().collect();
+    if !gone.iter().all(|t| parents.contains(t)) {
+        let reached = reached(&now, &known);
+        if !gone.iter().all(|t| reached.contains(t)) {
+            return None;
+        }
+    }
+    // By date they all come before the loaded ones. Of those only a tip
+    // with no new commit on it could come first.
+    if let Some(oldest) = times.values().min() {
+        let before = |id: &str| dates.get(id).is_some_and(|d| d < oldest);
+        let on_top = dates.get(newest).is_some_and(|d| d <= oldest)
+            && was.contains(newest)
+            && was.iter().all(|t| parents.contains(t) || before(t));
+        if !on_top {
+            return None;
+        }
+    }
+    dates.extend(times);
+    Some(added)
+}
+
+/// `git log` of what `fresh` reaches and `old` doesn't, with commit times.
+/// `None` for a page or more, or when git fails.
+fn read_added(
+    repo: &Path,
+    fresh: &[&str],
+    old: &Tips,
+    new: &Tips,
+    page: usize,
+) -> Option<(Vec<Commit>, HashMap<String, i64>)> {
+    /// More ids than this don't fit a command line on Windows.
+    const MAX_IDS: usize = 500;
+    // Tags and remote branches that haven't moved needn't be spelled out.
+    let same = |kind: &str| old.lines(kind).eq(new.lines(kind));
+    let (tags, remotes) = (same("refs/tags/"), same("refs/remotes/"));
+    let mut known: Vec<&str> = old.ids_but(|name| {
+        (tags && name.starts_with("refs/tags/")) || (remotes && name.starts_with("refs/remotes/"))
+    });
+    known.sort_unstable();
+    if known.len() + fresh.len() > MAX_IDS {
+        return None;
+    }
+    let format = dated_format();
+    let max = format!("--max-count={page}");
+    let mut args = vec!["log", "--no-color", "--date-order", &format, &max];
+    args.extend(fresh);
+    args.push("--not");
+    args.extend(known);
+    args.extend(tags.then_some("--tags"));
+    args.extend(remotes.then_some("--remotes"));
+    args.push("--");
+    // An old tip may be gone since, and a partial clone would ask its remote for it.
+    let out = git::git_offline(repo, &args, git::LOCAL_TIMEOUT).ok()?;
+    let (commits, times) = parse_dated(&String::from_utf8_lossy(&out.stdout));
+    (out.status.success() && commits.len() < page).then_some((commits, times))
+}
+
+/// Everything `tips` lead to among the commits in `known`, the first ones
+/// past them included.
+fn reached<'a>(tips: &HashSet<&'a str>, known: &HashMap<&str, &'a Commit>) -> HashSet<&'a str> {
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut stack: Vec<&str> = tips.iter().copied().collect();
+    while let Some(id) = stack.pop() {
+        if seen.insert(id)
+            && let Some(c) = known.get(id)
+        {
+            stack.extend(c.parents.iter().map(String::as_str));
+        }
+    }
+    seen
+}
+
+/// Where a walk of a repo's history starts: its refs, HEAD, and the other
+/// worktrees' HEADs.
+pub struct Tips<'a> {
+    pub refs: &'a RefRead,
+    pub worktrees: &'a [String],
+}
+
+impl Tips<'_> {
+    fn ids(&self) -> HashSet<&str> {
+        self.ids_but(|_| false).into_iter().collect()
+    }
+
+    /// The tips, without those of the refs `skip` names. A tag on a file or
+    /// a folder leads to no commit.
+    fn ids_but(&self, skip: impl Fn(&str) -> bool) -> Vec<&str> {
+        let refs = self.refs.lines.iter();
+        let ids: HashSet<&str> = refs
+            .filter(|l| l.time.is_some() && !skip(&l.name))
+            .map(|l| l.target.as_str())
+            .chain(self.refs.refs.head.as_deref())
+            .chain(self.worktrees.iter().map(String::as_str))
+            .collect();
+        ids.into_iter().collect()
+    }
+
+    fn lines(&self, kind: &str) -> impl Iterator<Item = &crate::repo_refs::Line> {
+        self.refs
+            .lines
+            .iter()
+            .filter(move |l| l.name.starts_with(kind))
+    }
+
+    /// The commit times known without a walk.
+    pub fn dates(&self) -> HashMap<String, i64> {
+        self.refs
+            .lines
+            .iter()
+            .filter_map(|l| Some((l.target.clone(), l.time?)))
+            .collect()
+    }
+
+    /// Of the commit times in `all`, those of the tips.
+    pub fn dates_of(&self, all: HashMap<String, i64>) -> HashMap<String, i64> {
+        let ids = self.ids();
+        let mut dates = self.dates();
+        dates.extend(all.into_iter().filter(|(id, _)| ids.contains(id.as_str())));
+        dates
+    }
 }
 
 pub fn stashes(repo: &Path) -> Result<Vec<Stash>, String> {
@@ -383,6 +539,22 @@ pub fn ago(now: i64, time: i64) -> String {
     }
 }
 
+/// `14:05`, and the day before it unless it is today: `yesterday 14:05`, `Mon 14:05`, or the
+/// date. Both are local times, in seconds.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn clock(time: i64, now: i64) -> String {
+    const DAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
+    let day = |t: i64| t.div_euclid(86_400);
+    let at = utc(time);
+    let (date, clock) = at.split_at(10);
+    match day(now) - day(time) {
+        0 => clock.trim_start().to_string(),
+        1 => format!("yesterday{clock}"),
+        2..7 => format!("{}{clock}", DAYS[day(time).rem_euclid(7) as usize]),
+        _ => date.to_string(),
+    }
+}
+
 /// `2026-10-21 18:35` UTC.
 pub fn utc(time: i64) -> String {
     let days = time.div_euclid(86_400);
@@ -404,14 +576,20 @@ pub fn utc(time: i64) -> String {
     )
 }
 
-fn log(repo: &Path, tips: &[String], skip: usize, n: usize) -> Result<String, String> {
+fn log(
+    repo: &Path,
+    tips: &[String],
+    skip: usize,
+    n: usize,
+) -> Result<(Vec<Commit>, HashMap<String, i64>), String> {
+    let format = dated_format();
     let skip = format!("--skip={skip}");
     let max = format!("--max-count={n}");
     let mut args = vec![
         "log",
         "--no-color",
         "--date-order",
-        LOG_FORMAT,
+        &format,
         &skip,
         &max,
         // Before --all, which it applies to.
@@ -430,11 +608,33 @@ fn log(repo: &Path, tips: &[String], skip: usize, n: usize) -> Result<String, St
         let err = String::from_utf8_lossy(&out.stderr);
         // A repo with no commits yet has an empty history, not an error.
         if err.contains("does not have any commits") || err.contains("bad default revision") {
-            return Ok(String::new());
+            return Ok(Default::default());
         }
         return Err(err.trim().to_string());
     }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    Ok(parse_dated(&String::from_utf8_lossy(&out.stdout)))
+}
+
+/// [`LOG_FORMAT`] after each commit's id and commit time, which orders the
+/// log but isn't shown.
+fn dated_format() -> String {
+    let format = LOG_FORMAT.strip_prefix("--format=").unwrap_or_default();
+    format!("--format=%H %ct%x1d{format}")
+}
+
+fn parse_dated(out: &str) -> (Vec<Commit>, HashMap<String, i64>) {
+    let mut dates = HashMap::new();
+    let mut plain = String::with_capacity(out.len());
+    for record in out.split_inclusive(RS) {
+        let Some((dated, rest)) = record.trim_start_matches('\n').split_once('\x1d') else {
+            continue;
+        };
+        if let Some((id, time)) = dated.split_once(' ') {
+            dates.insert(id.to_string(), time.parse().unwrap_or(0));
+        }
+        plain.push_str(rest);
+    }
+    (parse_log(&plain), dates)
 }
 
 fn parse_log(out: &str) -> Vec<Commit> {
@@ -450,11 +650,15 @@ fn parse_log(out: &str) -> Vec<Commit> {
             let author = f.next()?.to_string();
             let email = f.next()?.to_string();
             let time = f.next()?.parse().unwrap_or(0);
+            let session = first_session(f.next()?);
+            let coauthors = f.next()?;
             // The rest, in case a subject holds the separator.
             let subject = f.collect::<Vec<_>>().join("\u{1f}");
             Some(Commit {
                 id,
                 parents,
+                who: Who::of(&author, &email, coauthors, session.as_deref()),
+                session,
                 author,
                 email,
                 time,
@@ -463,34 +667,6 @@ fn parse_log(out: &str) -> Vec<Commit> {
             })
         })
         .collect()
-}
-
-/// `for-each-ref` lines: the ref's object, the commit an annotated tag
-/// points at (empty otherwise), and the full ref name.
-fn parse_refs(out: &str) -> Refs {
-    let mut refs = Refs::default();
-    for line in out.lines() {
-        let mut f = line.split(FS);
-        let (Some(object), Some(peeled), Some(name)) = (f.next(), f.next(), f.next()) else {
-            continue;
-        };
-        let target = if peeled.is_empty() { object } else { peeled };
-        let r = if let Some(n) = name.strip_prefix("refs/heads/") {
-            Ref::Local(n.to_string())
-        } else if let Some(n) = name.strip_prefix("refs/remotes/") {
-            // `origin/HEAD` only repeats the default branch.
-            if n.ends_with("/HEAD") {
-                continue;
-            }
-            Ref::Remote(n.to_string())
-        } else if let Some(n) = name.strip_prefix("refs/tags/") {
-            Ref::Tag(n.to_string())
-        } else {
-            continue;
-        };
-        refs.insert(target, r);
-    }
-    refs
 }
 
 fn parse_stashes(out: &str) -> Vec<Stash> {
@@ -592,8 +768,8 @@ pub(crate) mod tests {
 
     #[test]
     fn parses_log_records() {
-        let out = "aaa\x1fbbb ccc\x1fAnn\x1fa@x\x1f1700000000\x1fMerge it\x1e\n\
-                   bbb\x1f\x1fBob\x1fb@x\x1f1699999999\x1fsubject with \x1f odd\x1e\n";
+        let out = "aaa\x1fbbb ccc\x1fAnn\x1fa@x\x1f1700000000\x1f\x1f\x1fMerge it\x1e\n\
+                   bbb\x1f\x1fBob\x1fb@x\x1f1699999999\x1f\x1f\x1fsubject with \x1f odd\x1e\n";
         let commits = parse_log(out);
         assert_eq!(commits.len(), 2);
         let c = &commits[0];
@@ -604,6 +780,39 @@ pub(crate) mod tests {
         assert!(commits[1].parents.is_empty());
         assert_eq!(commits[1].subject, "subject with \x1f odd");
         assert_eq!(parse_log(""), Vec::new());
+    }
+
+    #[test]
+    fn reads_who_made_a_commit_from_its_trailers() {
+        let dir = temp_repo("trailers");
+        let mut n = 0;
+        let link = "https://claude.ai/code/session_01Ab";
+        commit(
+            &dir,
+            &format!("Agent's\n\nWhy.\n\nClaude-Session: {link}"),
+            &mut n,
+        );
+        commit(&dir, "Forged\n\nClaude-Session: https://evil.com/x", &mut n);
+        commit(
+            &dir,
+            "Pair\n\nCo-authored-by: Ann <a@x>\nCo-Authored-By: Claude <c@x>",
+            &mut n,
+        );
+        commit(&dir, "Claude-Session: not a trailer", &mut n);
+        let got: Vec<(Who, Option<String>)> = first_page(&dir, &[], 10)
+            .unwrap()
+            .commits
+            .into_iter()
+            .map(|c| (c.who, c.session))
+            .collect();
+        let want = [
+            (Who::Person, None),
+            (Who::Agent, None),
+            (Who::Person, None),
+            (Who::Agent, Some(link.to_string())),
+        ];
+        assert_eq!(got, want);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -643,24 +852,6 @@ pub(crate) mod tests {
         assert_eq!(s["aaa"].added, 5);
         assert_eq!(s["bbb"], Stat::default());
         assert_eq!(s["ccc"].removed, 1);
-    }
-
-    #[test]
-    fn parses_refs() {
-        let out = "aaa\x1f\x1frefs/heads/main\n\
-                   aaa\x1f\x1frefs/remotes/origin/main\n\
-                   aaa\x1f\x1frefs/remotes/origin/HEAD\n\
-                   ttt\x1fbbb\x1frefs/tags/v1\n\
-                   bbb\x1f\x1frefs/notes/x\n";
-        let refs = parse_refs(out);
-        assert_eq!(
-            refs.at("aaa"),
-            [Ref::Local("main".into()), Ref::Remote("origin/main".into())]
-        );
-        // An annotated tag is filed under the commit, not the tag object.
-        assert_eq!(refs.at("bbb"), [Ref::Tag("v1".into())]);
-        assert!(refs.at("ttt").is_empty());
-        assert_eq!(refs.tip(&Ref::Tag("v1".into())), Some("bbb"));
     }
 
     #[test]
@@ -849,5 +1040,17 @@ pub(crate) mod tests {
             1
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_time_says_its_day_unless_it_is_today() {
+        // Friday 2 January 1970, 14:05.
+        let time = 86_400 + 14 * 3_600 + 5 * 60;
+        let said = |later: i64| clock(time, time + later);
+        assert_eq!(said(0), "14:05");
+        assert_eq!(said(9 * 3_600), "14:05");
+        assert_eq!(said(10 * 3_600), "yesterday 14:05");
+        assert_eq!(said(3 * 86_400), "Fri 14:05");
+        assert_eq!(said(7 * 86_400), "1970-01-02");
     }
 }

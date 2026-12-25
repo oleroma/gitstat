@@ -155,7 +155,6 @@ pub(super) fn category_label(
     p: &Palette,
 ) -> AnyElement {
     let color = crate::view::tone_color(c.tone, p);
-    let hover = p.hover;
     match editing {
         Some((at, text)) if *at == i => div()
             .flex_1()
@@ -180,7 +179,7 @@ pub(super) fn category_label(
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(color)
             .cursor_text()
-            .hover(|s| s.bg(hover))
+            .child(motion::lit(p.wash(6.0), true))
             .child(format!("{} {}", c.glyph(), c.label))
             .on_click({
                 let view = view.clone();
@@ -255,9 +254,11 @@ pub(super) fn category_place(cfg: &Config, i: usize, n: usize, p: &Palette) -> g
         ))
 }
 
+/// Rounder than any chip is tall: its ends are half circles.
+const CHIP_ROUND: f32 = 100.0;
+
 /// A category's filters, each a chip that turns it on or off.
 pub(super) fn category_chips(cfg: &Config, i: usize, c: &Category, p: &Palette) -> gpui::Div {
-    let hover = p.hover;
     div()
         .flex()
         .flex_wrap()
@@ -292,7 +293,7 @@ pub(super) fn category_chips(cfg: &Config, i: usize, c: &Category, p: &Palette) 
                         .when(!on, |d| {
                             d.border_color(p.border)
                                 .text_color(p.muted)
-                                .hover(|s| s.bg(hover))
+                                .child(motion::lit(p.wash(CHIP_ROUND), true))
                         })
                         .child(words)
                         .on_click(move |_, _, cx| send(action.clone(), cx))
@@ -394,13 +395,12 @@ pub(super) fn category_rows(cfg: &Config, i: usize, c: &Category, p: &Palette) -
                  on: bool,
                  set: fn(&mut Category, bool)| {
         let action = edited(cfg, |v| set(&mut v[i], !on));
-        let hover = p.hover.opacity(0.5);
         row_base()
             .id(("category-show", i * 4 + id))
+            .child(motion::lit(p.wash(0.0).faint(0.5), true))
             .child(row_text(title, desc, p))
             .child(switch(on, p))
             .cursor_pointer()
-            .hover(|s| s.bg(hover))
             .on_click(move |_, _, cx| send(action.clone(), cx))
             .into_any_element()
     };

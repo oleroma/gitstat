@@ -7,8 +7,15 @@
 mod config;
 mod git;
 mod repo_config;
+mod repo_refs;
 
 // Platform-neutral, but only the tray app uses them; tests cover them on Linux.
+#[cfg(any(windows, test))]
+mod clash;
+#[cfg(any(windows, test))]
+mod fleet;
+#[cfg(any(windows, test))]
+mod flight;
 #[cfg(any(windows, test))]
 mod folder_icons;
 #[cfg(any(windows, test))]
@@ -20,9 +27,13 @@ mod history;
 #[cfg(any(windows, test))]
 mod icon;
 #[cfg(any(windows, test))]
+mod journal;
+#[cfg(any(windows, test))]
 mod layout;
 #[cfg(any(windows, test))]
 mod monitor;
+#[cfg(any(windows, test))]
+mod motion;
 #[cfg(any(windows, test))]
 mod notify;
 #[cfg(any(windows, test))]
@@ -35,6 +46,8 @@ mod repo_info;
 mod scene;
 #[cfg(any(windows, test))]
 mod self_update;
+#[cfg(any(windows, test))]
+mod snapshot;
 #[cfg(any(windows, test))]
 mod state;
 #[cfg(any(windows, test))]

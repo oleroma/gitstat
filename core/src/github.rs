@@ -5,6 +5,7 @@
 
 use crate::commits::Commit;
 pub use crate::graph::PrState;
+use crate::who::Who;
 use serde_json::Value;
 use std::collections::HashSet;
 
@@ -91,6 +92,11 @@ pub struct Pr {
     pub mergeable: Mergeable,
     /// ISO 8601, so it sorts as text.
     pub updated_at: String,
+    /// GitHub's own id, to ask for it again without its repo.
+    pub id: String,
+    /// When it was merged, ISO 8601, and the commit it was merged as; empty otherwise.
+    pub merged_at: String,
+    pub merge_oid: String,
 }
 
 impl Pr {
@@ -130,8 +136,8 @@ impl Pr {
 
 /// The `pr` fragment every pull request is read with: append it to a query that spreads
 /// `...pr` on its pull request nodes, and read them with [`pr`].
-pub const PR_FRAGMENT: &str = "fragment pr on PullRequest{number title url state isDraft \
-     updatedAt author{login} headRefName headRefOid isCrossRepository reviewDecision mergeable \
+pub const PR_FRAGMENT: &str = "fragment pr on PullRequest{id number title url state isDraft \
+     updatedAt mergedAt mergeCommit{oid} author{login} headRefName headRefOid isCrossRepository reviewDecision mergeable \
      reviewRequests(first:20){nodes{requestedReviewer{...on User{login}}}} \
      commits(last:1){nodes{commit{statusCheckRollup{state}}}}}";
 
@@ -142,26 +148,12 @@ pub const COMMIT_FIELDS: &str =
 /// A pull request read with [`PR_FRAGMENT`]; `viewer` is the signed-in login.
 pub fn pr(n: &Value, viewer: &str) -> Option<Pr> {
     let s = |v: &Value| v.as_str().unwrap_or("").to_string();
-    let state = match (
-        n["state"].as_str()?,
-        n["isDraft"].as_bool().unwrap_or(false),
-    ) {
-        ("OPEN", true) => PrState::Draft,
-        ("OPEN", false) => PrState::Open,
-        ("MERGED", _) => PrState::Merged,
-        ("CLOSED", _) => PrState::Closed,
-        _ => return None,
-    };
+    let state = pr_state(n)?;
     let review = match n["reviewDecision"].as_str() {
         Some("APPROVED") => Review::Approved,
         Some("CHANGES_REQUESTED") => Review::ChangesRequested,
         Some("REVIEW_REQUIRED") => Review::Required,
         _ => Review::None,
-    };
-    let mergeable = match n["mergeable"].as_str() {
-        Some("MERGEABLE") => Mergeable::Yes,
-        Some("CONFLICTING") => Mergeable::Conflicts,
-        _ => Mergeable::Unknown,
     };
     let reviewers: Vec<String> = nodes(&n["reviewRequests"])
         .filter_map(|r| r["requestedReviewer"]["login"].as_str().map(str::to_string))
@@ -181,9 +173,33 @@ pub fn pr(n: &Value, viewer: &str) -> Option<Pr> {
         checks: Checks::of(
             n["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["state"].as_str(),
         ),
-        mergeable,
+        mergeable: mergeable(&n["mergeable"]),
         updated_at: s(&n["updatedAt"]),
+        id: s(&n["id"]),
+        merged_at: s(&n["mergedAt"]),
+        merge_oid: s(&n["mergeCommit"]["oid"]),
     })
+}
+
+/// A pull request's state, from its `state` and `isDraft`.
+pub fn pr_state(n: &Value) -> Option<PrState> {
+    let draft = n["isDraft"].as_bool().unwrap_or(false);
+    Some(match n["state"].as_str()? {
+        "OPEN" if draft => PrState::Draft,
+        "OPEN" => PrState::Open,
+        "MERGED" => PrState::Merged,
+        "CLOSED" => PrState::Closed,
+        _ => return None,
+    })
+}
+
+/// A pull request's `mergeable`.
+pub fn mergeable(v: &Value) -> Mergeable {
+    match v.as_str() {
+        Some("MERGEABLE") => Mergeable::Yes,
+        Some("CONFLICTING") => Mergeable::Conflicts,
+        _ => Mergeable::Unknown,
+    }
 }
 
 /// A connection's `nodes`, none when it has none.
@@ -195,6 +211,7 @@ pub fn nodes(connection: &Value) -> impl Iterator<Item = &Value> {
 /// not in `seen` to `into`, each with its whole message and its first line as the subject.
 /// (GitHub's `messageHeadline` cuts a long first line at about 70 characters with "…".)
 pub fn commits_of(history: &Value, seen: &mut HashSet<String>, into: &mut Vec<Commit>) {
+    let s = |v: &Value| v.as_str().unwrap_or("").to_string();
     for c in nodes(history) {
         let Some(id) = c["oid"].as_str() else {
             continue;
@@ -203,13 +220,18 @@ pub fn commits_of(history: &Value, seen: &mut HashSet<String>, into: &mut Vec<Co
             continue;
         }
         let message = c["message"].as_str().unwrap_or("").trim();
+        let (author, email) = (s(&c["author"]["name"]), s(&c["author"]["email"]));
+        let (sessions, coauthors) = crate::who::trailers(message);
+        let session = crate::who::first_session(&sessions);
         into.push(Commit {
             id: id.to_string(),
             parents: nodes(&c["parents"])
                 .filter_map(|p| p["oid"].as_str().map(str::to_string))
                 .collect(),
-            author: c["author"]["name"].as_str().unwrap_or("").to_string(),
-            email: c["author"]["email"].as_str().unwrap_or("").to_string(),
+            who: Who::of(&author, &email, &coauthors, session.as_deref()),
+            session,
+            author,
+            email,
             time: c["committedDate"].as_str().and_then(unix_time).unwrap_or(0),
             subject: subject_of(message).to_string(),
             message: message.to_string(),
@@ -341,6 +363,9 @@ pub fn tests_pr() -> Pr {
         checks: Checks::None,
         mergeable: Mergeable::Unknown,
         updated_at: "2026-11-01T00:00:00Z".into(),
+        id: String::new(),
+        merged_at: String::new(),
+        merge_oid: String::new(),
     }
 }
 
@@ -462,7 +487,7 @@ mod tests {
             email: String::new(),
             time,
             subject: String::new(),
-            message: String::new(),
+            ..Default::default()
         };
         // The child f1 has a clock before its parent root, but still comes first.
         let out = date_order(vec![
