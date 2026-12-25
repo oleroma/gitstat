@@ -418,7 +418,7 @@ pub unsafe fn click_through(h: isize, through: bool) {
 pub fn window_scale(h: isize) -> Option<f32> {
     let hwnd = live(h)?;
     let dpi = unsafe { GetDpiForWindow(hwnd) };
-    (dpi > 0).then(|| dpi as f32 / 96.0)
+    (dpi > 0).then_some(dpi as f32 / 96.0)
 }
 
 /// Makes `h` the foreground window unless it is already. During a flip a
