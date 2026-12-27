@@ -19,6 +19,7 @@ on:
 permissions:
   contents: write # the build number step pushes a build/<n> tag
   statuses: write # marks the commit checked
+  id-token: write # signs in to Google for a few minutes to ping Pipe; no key is stored
 
 concurrency:
   group: fallback-${{ github.ref }}
@@ -33,6 +34,23 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      # Pipe on the phone and the PC looks at this run at once instead of at its 15-minute check (.agents/ping).
+      - name: Tools for pings
+        id: google
+        continue-on-error: true
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
+        with:
+          workload_identity_provider: projects/568512907653/locations/global/workloadIdentityPools/github/providers/oleroma
+          service_account: ci-pings@pipe-ec25f.iam.gserviceaccount.com
+          token_format: access_token
+          access_token_scopes: https://www.googleapis.com/auth/firebase.messaging,https://www.googleapis.com/auth/firebase.database,https://www.googleapis.com/auth/userinfo.email
+          create_credentials_file: false
+      - name: Run ping, started
+        if: ${{ steps.google.outcome == 'success' }}
+        shell: bash
+        env:
+          PING_TOKEN: ${{ steps.google.outputs.access_token }}
+        run: bash .agents/ping started
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           components: clippy
@@ -112,3 +130,10 @@ jobs:
           gh api -X POST "repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA"
           -f state=success -f context=full-check -f description="Passed in CI"
           -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+
+      - name: Post ping, ended
+        if: ${{ always() && steps.google.outcome == 'success' }}
+        shell: bash
+        env:
+          PING_TOKEN: ${{ steps.google.outputs.access_token }}
+        run: bash .agents/ping ended
