@@ -13,7 +13,7 @@ export CARGO_TARGET_DIR=build/target
 # agent-build pc and fallback.yml set BUILD_NUMBER; the APK's versionCode is that number.
 n="${BUILD_NUMBER:?Set by agent-build pc and fallback.yml from .agents/build-number}"
 version="$(sed -nE 's/^version = "([^"]+)"/\1/p' Cargo.toml | head -n 1)-$n"
-parts="$(bash .agents/hooks/parts)"
+parts="$(bash .agents/python parts)"
 
 if grep -qx exe <<<"$parts"; then
   cargo build --release --locked

@@ -4,7 +4,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 export CARGO_TARGET_DIR=build/target
-parts="$(bash .agents/hooks/parts)"
+parts="$(bash .agents/python parts)"
 
 if grep -qx exe <<<"$parts"; then cargo test --locked; fi
 if grep -qx apk <<<"$parts"; then bash .agents/hooks/phone-gradle :core:test; fi
