@@ -1,13 +1,10 @@
 name: Fallback build
 
-# The fallback for a PC build (AGENTS.md step 3), started by agent-build ci on a feature branch:
+# The CI build of a feature branch (AGENTS.md step 3), started by agent-build ci:
 #   gh workflow run fallback.yml --ref <branch> -f checks=false
-# It does what a PC build does, with the same hooks in .agents/hooks/: quick tests, build,
-# publish (a pre-release on its build/<n> tag, where agent-build takes its links and files),
-# then marks the commit ci-build. With checks=true (agent-check ci, before the merge) it only
-# runs the full checks and marks the commit checked, as agent-check pc does. It never runs on a push.
-# Every job has a timeout-minutes. Keep its actions on the Node 24 runtime.
-# gitstat.exe builds only on Windows, so everything runs there.
+# With checks=true (agent-check ci, before the merge) it only runs the full checks. It never runs on a push.
+# What it does is in build.yml, the same in every repo; this file says on which machine.
+# gitstat.exe builds only on Windows, so everything runs there, the phone app too.
 on:
   workflow_dispatch:
     inputs:
@@ -17,8 +14,8 @@ on:
         default: false
 
 permissions:
-  contents: write # the build number step pushes a build/<n> tag
-  statuses: write # marks the commit checked
+  contents: write # the build/<n> tag and the pre-release
+  statuses: write # marks the commit built or checked
   id-token: write # signs in to Google for a few minutes to ping Pipe; no key is stored
 
 concurrency:
@@ -26,114 +23,10 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  windows:
-    runs-on: windows-latest
-    timeout-minutes: 45
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      # Pipe on the phone and the PC looks at this run at once instead of at its 15-minute check (.agents/ping).
-      - name: Tools for pings
-        id: google
-        continue-on-error: true
-        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
-        with:
-          workload_identity_provider: projects/568512907653/locations/global/workloadIdentityPools/github/providers/oleroma
-          service_account: ci-pings@pipe-ec25f.iam.gserviceaccount.com
-          token_format: access_token
-          access_token_scopes: https://www.googleapis.com/auth/firebase.messaging,https://www.googleapis.com/auth/firebase.database,https://www.googleapis.com/auth/userinfo.email
-          create_credentials_file: false
-      - name: Run ping, started
-        if: ${{ steps.google.outcome == 'success' }}
-        shell: bash
-        env:
-          PING_TOKEN: ${{ steps.google.outputs.access_token }}
-        run: bash .agents/ping started
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-        with:
-          components: clippy
-          targets: aarch64-linux-android
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          workspaces: ". -> build/target"
-
-      # Builds the phone app's Rust library; the runner has the Android NDK it needs.
-      - name: cargo-ndk
-        run: cargo install cargo-ndk --version 4.1.2 --locked
-
-      - name: Quick tests
-        if: ${{ !inputs.checks }}
-        run: bash .agents/hooks/quick-test
-
-      - name: Build number
-        if: ${{ !inputs.checks }}
-        run: n="$(bash .agents/build-number)" && echo "BUILD_NUMBER=$n" >> "$GITHUB_ENV"
-
-      - name: Build
-        if: ${{ !inputs.checks }}
-        id: build
-        env:
-          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
-          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        run: |
-          set -o pipefail
-          # The phone app's private signing key (.agents/hooks/phone-sign).
-          if [ -n "$ANDROID_KEYSTORE_B64" ]; then
-            export ANDROID_KEYSTORE="$RUNNER_TEMP/signing.jks"
-            printf '%s' "$ANDROID_KEYSTORE_B64" | base64 -d >"$ANDROID_KEYSTORE"
-          fi
-          unset ANDROID_KEYSTORE_B64
-          bash .agents/hooks/build | tee "$RUNNER_TEMP/build.out"
-          # Every build file goes on the pre-release (such as gitstat.exe and the phone APK); they share one version.
-          tr -d '\r' <"$RUNNER_TEMP/build.out" | sed -n 's/^build-file: \([^ ]*\) .*/\1/p' >"$RUNNER_TEMP/build-files"
-          test -s "$RUNNER_TEMP/build-files"
-          echo "version=$(tr -d '\r' <"$RUNNER_TEMP/build.out" | sed -n 's/^build-file: [^ ]* \([^ ]*\)$/\1/p' | head -n 1)" >> "$GITHUB_OUTPUT"
-          while IFS= read -r file; do
-            echo "$(basename "$file")  SHA-256 \`$(sha256sum "$file" | cut -d' ' -f1)\`" >> "$GITHUB_STEP_SUMMARY"
-          done <"$RUNNER_TEMP/build-files"
-
-      - name: Publish the build
-        if: ${{ !inputs.checks }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ steps.build.outputs.version }}
-        run: |
-          mapfile -t files <"$RUNNER_TEMP/build-files"
-          gh release create "build/$BUILD_NUMBER" "${files[@]}" --verify-tag --prerelease \
-            --title "$VERSION" --notes "$(bash .agents/release-notes "$GITHUB_SHA" "$BUILD_NUMBER" "CI fallback build of $GITHUB_REF_NAME ($GITHUB_SHA)")"
-
-      - name: Full checks
-        if: ${{ inputs.checks }}
-        run: bash .agents/hooks/full-check
-
-      # agent-build pc reuses this build's pre-release when this status says CI built it.
-      - name: Mark the commit built
-        if: ${{ !inputs.checks }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ steps.build.outputs.version }}
-        run: >-
-          test -n "$VERSION" &&
-          gh api -X POST "repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA"
-          -f state=success -f context=ci-build -f description="Built in CI: version $VERSION"
-          -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
-
-      - name: Mark the commit checked
-        if: ${{ inputs.checks }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: >-
-          gh api -X POST "repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA"
-          -f state=success -f context=full-check -f description="Passed in CI"
-          -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
-
-      - name: Post ping, ended
-        if: ${{ always() && steps.google.outcome == 'success' }}
-        shell: bash
-        env:
-          PING_TOKEN: ${{ steps.google.outputs.access_token }}
-        run: bash .agents/ping ended
+  build:
+    uses: ./.github/workflows/build.yml
+    with:
+      checks: ${{ inputs.checks }}
+      runner: windows-latest
+      timeout: 45
+    secrets: inherit

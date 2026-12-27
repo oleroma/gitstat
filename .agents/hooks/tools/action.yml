@@ -1,0 +1,22 @@
+name: Tools
+description: What the CI machine needs before the hooks run, for fallback.yml and cache.yml
+inputs:
+  part:
+    description: The part this machine builds, in a repo that shares a build among several
+    default: ""
+runs:
+  using: composite
+  steps:
+    - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      with:
+        components: clippy
+        targets: aarch64-linux-android
+    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      with:
+        shared-key: ci # the same cache for fallback.yml and cache.yml, which name their jobs differently
+        workspaces: ". -> build/target"
+
+    # Builds the phone app's Rust library; the runner has the Android NDK it needs.
+    - name: cargo-ndk
+      shell: bash
+      run: cargo install cargo-ndk --version 4.1.2 --locked
