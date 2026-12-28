@@ -143,40 +143,34 @@ fn roots_drop_blanks_duplicates_and_overlaps() {
 }
 
 #[test]
-fn sort_defaults_to_name() {
+fn missing_settings_default_and_only_known_words_are_read() {
     let parse = |text: &str| serde_json::from_str::<Config>(text);
-    assert_eq!(parse("{}").unwrap().sort, RepoSort::Name);
-    let s = parse(r#"{ "sort": "last-worked" }"#).unwrap();
-    assert_eq!(s.sort, RepoSort::LastWorked);
-    assert!(parse(r#"{ "sort": "newest" }"#).is_err());
-}
+    let c = Config::default();
+    assert_eq!(parse("{}").unwrap(), c);
+    assert!(c.scroll_together && c.flip_animation && c.github_repos);
+    assert_eq!(c.flip_ms, 560);
+    assert_eq!(c.sort, RepoSort::Name);
+    assert_eq!(c.badge_number, BadgeNumber::Unsynced);
+    assert_eq!(c.repo_click, RepoClick::Folder);
 
-#[test]
-fn badge_number_defaults_to_unsynced() {
-    let parse = |text: &str| serde_json::from_str::<Config>(text);
-    assert_eq!(parse("{}").unwrap().badge_number, BadgeNumber::Unsynced);
-    let n = parse(r#"{ "badge_number": "pull-requests-for-you" }"#).unwrap();
-    assert_eq!(n.badge_number, BadgeNumber::PullRequestsForYou);
-    assert!(parse(r#"{ "badge_number": "prs" }"#).is_err());
-}
+    let set = parse(
+        r#"{ "scroll_together": false, "flip_animation": false, "github_repos": false,
+            "sort": "last-worked", "badge_number": "pull-requests-for-you",
+            "repo_click": "github" }"#,
+    )
+    .unwrap();
+    assert!(!set.scroll_together && !set.flip_animation && !set.github_repos);
+    assert_eq!(set.sort, RepoSort::LastWorked);
+    assert_eq!(set.badge_number, BadgeNumber::PullRequestsForYou);
+    assert_eq!(set.repo_click, RepoClick::Github);
 
-#[test]
-fn scroll_together_default_on() {
-    let parse = |text: &str| serde_json::from_str::<Config>(text);
-    assert!(Config::default().scroll_together);
-    assert!(parse("{}").unwrap().scroll_together);
-    let off = parse(r#"{ "scroll_together": false }"#).unwrap();
-    assert!(!off.scroll_together);
-}
-
-#[test]
-fn flip_animation_default_on() {
-    let parse = |text: &str| serde_json::from_str::<Config>(text);
-    assert!(Config::default().flip_animation);
-    assert!(parse("{}").unwrap().flip_animation);
-    let off = parse(r#"{ "flip_animation": false }"#).unwrap();
-    assert!(!off.flip_animation);
-    assert_eq!(parse("{}").unwrap().flip_ms, 560);
+    for unknown in [
+        r#"{ "sort": "newest" }"#,
+        r#"{ "badge_number": "prs" }"#,
+        r#"{ "repo_click": "web" }"#,
+    ] {
+        assert!(parse(unknown).is_err(), "{unknown}");
+    }
 }
 
 #[test]
@@ -211,24 +205,6 @@ fn categories_read_and_badge_counts_one() {
     assert_eq!(cat.filters, vec![Filter::Ahead, Filter::Dirty]);
     assert!(cat.all && cat.float && cat.panel && cat.window);
     assert_eq!(c.badge_number, BadgeNumber::Category(0));
-}
-
-#[test]
-fn github_repos_default_on() {
-    let parse = |text: &str| serde_json::from_str::<Config>(text);
-    assert!(Config::default().github_repos);
-    assert!(parse("{}").unwrap().github_repos);
-    assert!(!parse(r#"{ "github_repos": false }"#).unwrap().github_repos);
-}
-
-#[test]
-fn repo_click_defaults_to_folder() {
-    let parse = |text: &str| serde_json::from_str::<Config>(text);
-    assert_eq!(Config::default().repo_click, RepoClick::Folder);
-    assert_eq!(parse("{}").unwrap().repo_click, RepoClick::Folder);
-    let gh = parse(r#"{ "repo_click": "github" }"#).unwrap();
-    assert_eq!(gh.repo_click, RepoClick::Github);
-    assert!(parse(r#"{ "repo_click": "web" }"#).is_err());
 }
 
 #[test]

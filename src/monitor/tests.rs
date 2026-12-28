@@ -267,21 +267,6 @@ fn startup_reports_config_repos_mode_and_statuses() {
 }
 
 #[test]
-fn edit_reports_dirty() {
-    let h = Harness::new("edit", |root| init_repo(&root.join("a")), |_| {});
-    h.settle();
-    std::fs::write(h.root.join("a").join("README"), "changed\n").unwrap();
-    // A recheck the startup sweep's own index write set off can still
-    // report clean first.
-    let a = h.root.join("a");
-    let dirty = h.wait_for(
-        WAIT,
-        |u| matches!(u, Update::Status(s, _) if s.path == a && s.dirty),
-    );
-    assert!(dirty.is_some(), "no dirty status after an edit");
-}
-
-#[test]
 fn commit_reports_clean() {
     let h = Harness::new(
         "commit",

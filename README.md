@@ -821,7 +821,7 @@ folder-icon tests. They also run on Linux, where only `--once` is available.
   phone's app builds that library with cargo-ndk (arm64), and its `:core`
   tests build it for the machine they run on.
 - `spec/` holds the cases the PC and the phone must agree on (tree layout,
-  status text), tested on both sides; see `spec/README.md`.
+  status text); see `spec/README.md`.
 - `android/core` is the phone app's model, GitHub transport and clones
   (`GitHub.kt` sends the core's queries, `Tree.kt` lays trees out through the
   core, `Local.kt` reads clones with JGit); `android/app` is its screens, widget and background

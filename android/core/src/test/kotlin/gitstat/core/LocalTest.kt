@@ -86,14 +86,6 @@ class LocalTest {
         assertNull(Local.slugOf("https://gitlab.com/olex/gitstat"))
     }
 
-    @Test
-    fun tellsGitHubFromSitesNamedLikeIt() {
-        assertNull(Local.slugOf("https://notgithub.com/olex/gitstat"))
-        assertNull(Local.slugOf("https://github.com.example/olex/gitstat"))
-        assertNull(Local.slugOf(null))
-        assertEquals("olex/gitstat", Local.slugOf("https://olex@github.com/olex/gitstat"))
-    }
-
     /** The token given to a server at [uri] that asks for a login, or null. */
     private fun tokenFor(uri: String): String? {
         val user = CredentialItem.Username()

@@ -57,7 +57,8 @@ class TreeTest {
 
     @Test
     fun huesAreStable() {
-        assertEquals(Tree.hue("feature", 6), Tree.hue("feature", 6))
+        // The same names and numbers as the PC's test, so a branch has one colour on both.
+        assertEquals(listOf(0, 5, 3), listOf("main", "feature", "é").map { Tree.hue(it, 6) })
         assertTrue((0 until 50).map { Tree.hue("b$it", 6) }.all { it in 0..5 })
     }
 }

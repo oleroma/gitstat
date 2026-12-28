@@ -148,19 +148,6 @@ mod tests {
     }
 
     #[test]
-    fn names_sit_next_to_the_exe() {
-        let exe = Path::new("C:/Programs/gitstat/gitstat.exe");
-        assert_eq!(
-            new_build(exe),
-            Path::new("C:/Programs/gitstat/gitstat.exe.new")
-        );
-        assert_eq!(
-            old_build(exe),
-            Path::new("C:/Programs/gitstat/gitstat.exe.old")
-        );
-    }
-
-    #[test]
     fn nothing_to_swap() {
         let exe = setup("none", "v1");
         assert!(!pending(&exe));

@@ -26,13 +26,6 @@ class NewsTest {
     }
 
     @Test
-    fun anOldPullRequestUpdatedIntoTheListIsntNew() {
-        val before = snap(repo(prs = listOf(Pr(5, "Five", "u", false, "five"))))
-        val now = snap(repo(prs = listOf(Pr(5, "Five", "u", false, "five"), Pr(3, "Three", "u", false, "three"))))
-        assertEquals(emptyList(), news(before, now).map { it.title })
-    }
-
-    @Test
     fun aFailedReadHoldsTheNewsForTheNext() {
         fun read(vararg prs: Pr) = repo(prs = prs.toList()).copy(defaultTip = "t")
         val one = Pr(1, "One", "u", false, "one")

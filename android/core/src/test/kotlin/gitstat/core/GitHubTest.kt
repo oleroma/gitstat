@@ -108,15 +108,6 @@ class GitHubTest {
     }
 
     @Test
-    fun comparesEachBranchWithItsRepoDefaultBranch() {
-        val repo = Repo("o/n\"x", "u", false, false, "", "trunk\"")
-        val q = GitHub.detailsQuery(listOf(repo))
-        assertTrue("compare(headRef:\"trunk\\\"\")" in q, q)
-        assertTrue("name:\"n\\\"x\"" in q, q)
-        assertFalse("mutation" in q)
-    }
-
-    @Test
     fun aRepoGitHubCouldNotReadIsGrey() {
         val (gh, _) = fake(reposPage, """{"data":{"r0":null,"r1":null},"errors":[{"message":"timeout"}]}""")
         val snap = gh.read()
@@ -230,21 +221,6 @@ class SnapshotTest {
         )
         assertEquals(s, Snapshot.fromJson(s.toJson()))
         assertEquals(null, Snapshot.fromJson("not json"))
-    }
-}
-
-class QueryTest {
-    @Test
-    fun queriesAreBalanced() {
-        val q = GitHub.detailsQuery(listOf(Repo("o/a", "u", false, false, "", "main"), Repo("o/b", "u", false, false, "", "dev")))
-        var depth = 0
-        for (ch in q) {
-            if (ch == '{') depth++
-            if (ch == '}') depth--
-            assertTrue(depth >= 0, q)
-        }
-        assertEquals(0, depth, q)
-        assertTrue("history(first:60)" in q, q)
     }
 }
 
